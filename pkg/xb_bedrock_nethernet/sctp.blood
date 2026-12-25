@@ -1,0 +1,636 @@
+/// Minimal WebRTC SCTP (RFC 4960) association over DTLS for NetherNet DataChannels.
+///
+/// Supports the server side of the SCTP four-way handshake, ordered/unordered
+/// DATA with fragmentation/reassembly, SACK generation and processing, RTO
+/// retransmission, HEARTBEAT, ABORT/SHUTDOWN and FORWARD-TSN.  All buffers are
+/// bounded and packet/TSN order is preserved.
+namespace xb_bedrock_nethernet
+
+pub const SCTP_PORT: u16 = 5000u16
+pub const MAX_PAYLOAD: u64 = 1000u64
+pub const MAX_MESSAGE: u64 = 262144u64
+pub const MAX_RX_BUFFER: u64 = 1048576u64
+pub const MAX_OUTSTANDING_CHUNKS: u64 = 4096u64
+pub const MAX_OUTSTANDING_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const MAX_RECV_CHUNKS: u64 = 2048u64
+pub const MAX_STREAMS: u64 = 1024u64
+pub const RTO_NS: u64 = 200_000_000u64
+pub const MAX_RETRANSMITS: u32 = 8u32
+
+pub const CT_DATA: u8 = 0u8
+pub const CT_INIT: u8 = 1u8
+pub const CT_INIT_ACK: u8 = 2u8
+pub const CT_SACK: u8 = 3u8
+pub const CT_HEARTBEAT: u8 = 4u8
+pub const CT_HEARTBEAT_ACK: u8 = 5u8
+pub const CT_ABORT: u8 = 6u8
+pub const CT_SHUTDOWN: u8 = 7u8
+pub const CT_SHUTDOWN_ACK: u8 = 8u8
+pub const CT_COOKIE_ECHO: u8 = 10u8
+pub const CT_COOKIE_ACK: u8 = 11u8
+pub const CT_FORWARD_TSN: u8 = 192u8
+
+pub const PPID_DCEP: u32 = 50u32
+pub const PPID_STRING: u32 = 51u32
+pub const PPID_BINARY: u32 = 53u32
+pub const PPID_STRING_EMPTY: u32 = 56u32
+pub const PPID_BINARY_EMPTY: u32 = 57u32
+
+@overflow(wrap)
+pub fn u32_add(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+pub fn u32_sub(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+@overflow(wrap)
+pub fn u16_add(a: u16, b: u16) -> u16 {
+    a + b
+}
+
+/// Serial-number comparison: `a` is at or after `b` in TSN space.
+pub fn tsn_ge(a: u32, b: u32) -> bool {
+    u32_sub(a, b) < 0x80000000u32
+}
+
+pub fn tsn_gt(a: u32, b: u32) -> bool {
+    a != b && tsn_ge(a, b)
+}
+
+pub fn tsn_le(a: u32, b: u32) -> bool {
+    !tsn_gt(a, b)
+}
+
+pub enum SctpEvent {
+    Packet { data: Vec<u8> }
+    Established
+    Message { stream: u16, ppid: u32, data: Vec<u8> }
+    Closed
+}
+
+pub struct OutChunk {
+    pub tsn: u32,
+    pub packet: Vec<u8>,
+    pub sent_ns: u64,
+    pub tries: u32,
+}
+
+pub fn OutChunk.empty() -> OutChunk {
+    OutChunk {
+        tsn: 0u32,
+        packet: Vec.new(),
+        sent_ns: 0u64,
+        tries: 0u32,
+    }
+}
+
+pub struct RxChunk {
+    pub tsn: u32,
+    pub stream: u16,
+    pub ssn: u16,
+    pub ppid: u32,
+    pub flags: u8,
+    pub data: Vec<u8>,
+}
+
+pub struct StreamReasm {
+    pub active: bool,
+    pub ppid: u32,
+    pub data: Vec<u8>,
+}
+
+pub fn StreamReasm.new() -> StreamReasm {
+    StreamReasm {
+        active: false,
+        ppid: 0u32,
+        data: Vec.new(),
+    }
+}
+
+pub struct SctpAssoc {
+    pub established: bool,
+    pub closed: bool,
+    pub local_port: u16,
+    pub remote_port: u16,
+    pub local_tag: u32,
+    pub remote_tag: u32,
+    pub local_tsn: u32,
+    pub expected_tsn: u32,
+    pub cum_ack: u32,
+    pub peer_rwnd: u32,
+    pub cookie: Vec<u8>,
+    pub init_received: bool,
+    pub init_ack_packet: Vec<u8>,
+    pub outstanding: Vec<OutChunk>,
+    pub outstanding_bytes: u64,
+    pub recv_buf: Map<u32, RxChunk>,
+    pub recv_bytes: u64,
+    pub streams: Map<u16, StreamReasm>,
+    pub stream_ssn: Map<u16, u16>,
+    pub reliable_stream: Option<u16>,
+    pub unreliable_stream: Option<u16>,
+    pub rto_ns: u64,
+}
+
+pub fn SctpAssoc.new() -> SctpAssoc needs { xb_ossl.Ossl } {
+    let cookie = random_bytes(16u64)
+    if cookie.len() != 16u64 {
+        let fallback: Vec<u8> = Vec.with_capacity(16u64)
+        for i in 0..16u64 {
+            fallback.push((i * 17u64).to_u8())
+        }
+        cookie = fallback
+    }
+    SctpAssoc {
+        established: false,
+        closed: false,
+        local_port: SCTP_PORT,
+        remote_port: 0u16,
+        local_tag: random_u32_nonzero(),
+        remote_tag: 0u32,
+        local_tsn: random_u32_nonzero(),
+        expected_tsn: 0u32,
+        cum_ack: 0u32,
+        peer_rwnd: 0u32,
+        cookie: cookie,
+        init_received: false,
+        init_ack_packet: Vec.new(),
+        outstanding: Vec.new(),
+        outstanding_bytes: 0u64,
+        recv_buf: Map.new(),
+        recv_bytes: 0u64,
+        streams: Map.new(),
+        stream_ssn: Map.new(),
+        reliable_stream: .None,
+        unreliable_stream: .None,
+        rto_ns: RTO_NS,
+    }
+}
+
+pub fn build_packet(src_port: u16, dst_port: u16, vtag: u32, chunk: [u8]) -> Vec<u8> {
+    let pkt = std.bytes.Bytes.with_capacity(12u64 + chunk.len())
+    pkt.push_u16_be(src_port)
+    pkt.push_u16_be(dst_port)
+    pkt.push_u32_be(vtag)
+    pkt.push_u32_be(0u32)
+    pkt.push_bytes(chunk)
+    let crc = crc32c_packet(pkt.view_of())
+    pkt.put_u32_le(8u64, crc)
+    std.bytes.Bytes.into_vec(move pkt)
+}
+
+pub fn build_init_ack_chunk(a: SctpAssoc, peer_out: u16, peer_in: u16) -> Vec<u8> {
+    let out_streams = if peer_in == 0u16 { 1u16 } else if peer_in > 1024u16 { 1024u16 } else { peer_in }
+    let in_streams = if peer_out == 0u16 { 1u16 } else if peer_out > 1024u16 { 1024u16 } else { peer_out }
+    let body = std.bytes.Bytes.with_capacity(64u64)
+    body.push_u32_be(a.local_tag)
+    body.push_u32_be(MAX_RX_BUFFER.to_u32())
+    body.push_u16_be(out_streams)
+    body.push_u16_be(in_streams)
+    body.push_u32_be(a.local_tsn)
+    body.push_u16_be(7u16)
+    body.push_u16_be((4u64 + a.cookie.len()).to_u16())
+    body.push_bytes(a.cookie.view_of())
+    body.push_u16_be(0x8008u16)
+    body.push_u16_be(6u16)
+    body.push_byte(0x82u8)
+    body.push_byte(0xC0u8)
+    body.push_byte(0u8)
+    body.push_byte(0u8)
+    let chunk = std.bytes.Bytes.with_capacity(4u64 + body.len())
+    chunk.push_byte(CT_INIT_ACK)
+    chunk.push_byte(0u8)
+    chunk.push_u16_be((4u64 + body.len()).to_u16())
+    chunk.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move chunk)
+}
+
+pub fn build_cookie_ack_chunk() -> Vec<u8> {
+    let c: Vec<u8> = Vec.with_capacity(4u64)
+    c.push(CT_COOKIE_ACK)
+    c.push(0u8)
+    c.push(0u8)
+    c.push(4u8)
+    c
+}
+
+pub fn build_abort_chunk() -> Vec<u8> {
+    let c: Vec<u8> = Vec.with_capacity(4u64)
+    c.push(CT_ABORT)
+    c.push(0u8)
+    c.push(0u8)
+    c.push(4u8)
+    c
+}
+
+pub fn build_heartbeat_ack_chunk(body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64 + body.len())
+    out.push_byte(CT_HEARTBEAT_ACK)
+    out.push_byte(0u8)
+    out.push_u16_be((4u64 + body.len()).to_u16())
+    out.push_bytes(body)
+    let pad = (4u64 - ((4u64 + body.len()) % 4u64)) % 4u64
+    for _ in 0..pad {
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_data_chunk(tsn: u32, stream: u16, ssn: u16, ppid: u32, flags: u8, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(20u64 + data.len())
+    out.push_byte(CT_DATA)
+    out.push_byte(flags)
+    out.push_u16_be((16u64 + data.len()).to_u16())
+    out.push_u32_be(tsn)
+    out.push_u16_be(stream)
+    out.push_u16_be(ssn)
+    out.push_u32_be(ppid)
+    out.push_bytes(data)
+    let pad = (4u64 - ((16u64 + data.len()) % 4u64)) % 4u64
+    for _ in 0..pad {
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_sack_chunk(a: SctpAssoc) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(64u64)
+    body.push_u32_be(a.cum_ack)
+    let avail = if a.recv_bytes >= MAX_RX_BUFFER { 0u64 } else { MAX_RX_BUFFER - a.recv_bytes }
+    body.push_u32_be(avail.to_u32())
+    let rels: Vec<u32> = Vec.new()
+    let rx_keys = a.recv_buf.keys_view()
+    for i in 0..rx_keys.len() {
+        let k = rx_keys[i]
+        if tsn_gt(k, a.cum_ack) {
+            let rel = u32_sub(k, a.cum_ack)
+            if rel > 0u32 && rel <= 65535u32 {
+                rels.push(rel)
+            }
+        }
+    }
+    rels.sort()
+    let gstarts: Vec<u32> = Vec.new()
+    let gends: Vec<u32> = Vec.new()
+    for i in 0..rels.len() {
+        let r = rels[i]
+        if gstarts.len() == 0u64 || r != gends[gends.len() - 1u64] + 1u32 {
+            gstarts.push(r)
+            gends.push(r)
+        } else {
+            gends[gends.len() - 1u64] = r
+        }
+        if gstarts.len() >= 32u64 {
+            break
+        }
+    }
+    body.push_u16_be(gstarts.len().to_u16())
+    body.push_u16_be(0u16)
+    for i in 0..gstarts.len() {
+        body.push_u16_be(gstarts[i].to_u16())
+        body.push_u16_be(gends[i].to_u16())
+    }
+    let chunk = std.bytes.Bytes.with_capacity(4u64 + body.len())
+    chunk.push_byte(CT_SACK)
+    chunk.push_byte(0u8)
+    chunk.push_u16_be((4u64 + body.len()).to_u16())
+    chunk.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move chunk)
+}
+
+priv fn sack_covers(value: [u8], cum_ack: u32, tsn: u32, ngaps: u64) -> bool {
+    if tsn_le(tsn, cum_ack) {
+        return true
+    }
+    let rel = u32_sub(tsn, cum_ack).to_u64()
+    for g in 0..ngaps {
+        let base = 12u64 + g * 4u64
+        let start = std.bytes.load_u16_be(value, base).to_u64()
+        let end = std.bytes.load_u16_be(value, base + 2u64).to_u64()
+        if rel >= start && rel <= end {
+            return true
+        }
+    }
+    false
+}
+
+pub fn SctpAssoc.note_dcep(mut a: SctpAssoc, stream: u16, data: [u8]) {
+    if data.len() < 12u64 || data[0] != 0x03u8 {
+        return
+    }
+    let label_len = std.bytes.load_u16_be(data, 8u64).to_u64()
+    let proto_len = std.bytes.load_u16_be(data, 10u64).to_u64()
+    if 12u64 + label_len + proto_len > data.len() {
+        return
+    }
+    let label = std.text.from_utf8_lossy(data[12u64..12u64 + label_len])
+    if contains_ignore_ascii_case(label, "UnreliableDataChannel") {
+        a.unreliable_stream = .Some(stream)
+    } else if contains_ignore_ascii_case(label, "ReliableDataChannel") || a.reliable_stream is .None {
+        a.reliable_stream = .Some(stream)
+    }
+}
+
+pub fn SctpAssoc.on_packet(mut a: SctpAssoc, pkt: [u8], now_ns: u64) -> Vec<SctpEvent> {
+    let events: Vec<SctpEvent> = Vec.new()
+    if a.closed || pkt.len() < 12u64 || pkt.len() > 4096u64 {
+        return events
+    }
+    let stored = std.bytes.load_u32_le(pkt, 8u64)
+    if stored != crc32c_packet(pkt) {
+        return events
+    }
+    let src_port = std.bytes.load_u16_be(pkt, 0u64)
+    let dst_port = std.bytes.load_u16_be(pkt, 2u64)
+    let vtag = std.bytes.load_u32_be(pkt, 4u64)
+    if dst_port != a.local_port || src_port == 0u16 {
+        return events
+    }
+    let offset: u64 = 12u64
+    let total = pkt.len()
+    loop {
+        if offset + 4u64 > total {
+            break
+        }
+        let ctype = pkt[offset]
+        let flags = pkt[offset + 1u64]
+        let clen = std.bytes.load_u16_be(pkt, offset + 2u64).to_u64()
+        if clen < 4u64 || offset + clen > total {
+            break
+        }
+        let vstart = offset + 4u64
+        let vlen = clen - 4u64
+        let value = pkt[vstart..vstart + vlen]
+        let advance = ((clen + 3u64) / 4u64) * 4u64
+
+        if ctype == CT_INIT {
+            if vlen < 16u64 {
+                break
+            }
+            let initiate_tag = std.bytes.load_u32_be(value, 0u64)
+            let a_rwnd = std.bytes.load_u32_be(value, 4u64)
+            let out_streams = std.bytes.load_u16_be(value, 8u64)
+            let in_streams = std.bytes.load_u16_be(value, 10u64)
+            let init_tsn = std.bytes.load_u32_be(value, 12u64)
+            if initiate_tag == 0u32 || init_tsn == 0u32 {
+                break
+            }
+            a.remote_port = src_port
+            if a.established {
+                if a.init_ack_packet.len() > 0u64 {
+                    events.push(.Packet { data: a.init_ack_packet.clone() })
+                }
+                break
+            }
+            a.remote_tag = initiate_tag
+            a.expected_tsn = init_tsn
+            a.cum_ack = u32_sub(init_tsn, 1u32)
+            a.peer_rwnd = a_rwnd
+            a.init_received = true
+            let chunk = build_init_ack_chunk(a, out_streams, in_streams)
+            let packet = build_packet(a.local_port, a.remote_port, a.remote_tag, chunk.view_of())
+            a.init_ack_packet = packet.clone()
+            events.push(.Packet { data: move packet })
+            break
+        }
+        if vtag != a.local_tag {
+            break
+        }
+        if ctype == CT_COOKIE_ECHO {
+            if !a.init_received || !bytes_eq(value, a.cookie.view_of()) {
+                let abort_chunk = build_abort_chunk()
+                let packet = build_packet(a.local_port, a.remote_port, a.remote_tag, abort_chunk.view_of())
+                events.push(.Packet { data: move packet })
+                a.closed = true
+                events.push(.Closed)
+                break
+            }
+            a.established = true
+            let chunk = build_cookie_ack_chunk()
+            let packet = build_packet(a.local_port, a.remote_port, a.remote_tag, chunk.view_of())
+            events.push(.Packet { data: move packet })
+            events.push(.Established)
+        } else if ctype == CT_DATA {
+            if a.established && vlen >= 12u64 {
+                let tsn = std.bytes.load_u32_be(value, 0u64)
+                let stream = std.bytes.load_u16_be(value, 4u64)
+                let ssn = std.bytes.load_u16_be(value, 6u64)
+                let ppid = std.bytes.load_u32_be(value, 8u64)
+                let data = value[12u64..vlen]
+                if data.len() <= MAX_MESSAGE && !a.recv_buf.contains(tsn) && tsn_ge(tsn, a.expected_tsn) {
+                    let ahead = u32_sub(tsn, a.expected_tsn).to_u64()
+                    if ahead < MAX_RECV_CHUNKS && a.recv_buf.len() < MAX_RECV_CHUNKS &&
+                        a.recv_bytes + data.len() <= MAX_RX_BUFFER {
+                        let copied: Vec<u8> = Vec.with_capacity(data.len())
+                        if data.len() > 0u64 {
+                            copied.push_bytes(data)
+                        }
+                        a.recv_buf.insert(tsn, RxChunk {
+                            tsn: tsn,
+                            stream: stream,
+                            ssn: ssn,
+                            ppid: ppid,
+                            flags: flags,
+                            data: copied,
+                        })
+                        a.recv_bytes += data.len()
+                    }
+                }
+                loop {
+                    let .Some(rx) = a.recv_buf.remove(a.expected_tsn) else { break }
+                    a.recv_bytes = a.recv_bytes - rx.data.len()
+                    a.expected_tsn = u32_add(a.expected_tsn, 1u32)
+                    a.cum_ack = u32_sub(a.expected_tsn, 1u32)
+                    let reasm_opt = a.streams.remove(rx.stream)
+                    let reasm = match reasm_opt {
+                        .Some(v) => v,
+                        .None => StreamReasm.new(),
+                    }
+                    let is_begin = (rx.flags & 0x02u8) != 0u8
+                    let is_end = (rx.flags & 0x01u8) != 0u8
+                    let complete = false
+                    if is_begin {
+                        reasm.active = true
+                        reasm.ppid = rx.ppid
+                        reasm.data.clear()
+                    }
+                    if reasm.active {
+                        if reasm.data.len() + rx.data.len() <= MAX_MESSAGE {
+                            if rx.data.len() > 0u64 {
+                                reasm.data.push_bytes(rx.data.view_of())
+                            }
+                            if is_end {
+                                complete = true
+                            }
+                        } else {
+                            reasm.active = false
+                            reasm.data.clear()
+                        }
+                    }
+                    if complete {
+                        reasm.active = false
+                        let full = std.mem.take(mut reasm.data)
+                        if reasm.ppid == PPID_DCEP {
+                            a.note_dcep(rx.stream, full.view_of())
+                        }
+                        events.push(.Message { stream: rx.stream, ppid: reasm.ppid, data: move full })
+                    }
+                    if reasm.active {
+                        a.streams.insert(rx.stream, move reasm)
+                    }
+                }
+                let sack = build_sack_chunk(a)
+                let packet = build_packet(a.local_port, a.remote_port, a.remote_tag, sack.view_of())
+                events.push(.Packet { data: move packet })
+            }
+        } else if ctype == CT_SACK {
+            if a.established && vlen >= 12u64 {
+                let cum_ack = std.bytes.load_u32_be(value, 0u64)
+                let rwnd = std.bytes.load_u32_be(value, 4u64)
+                let ngaps = std.bytes.load_u16_be(value, 8u64).to_u64()
+                let ndups = std.bytes.load_u16_be(value, 10u64).to_u64()
+                if ngaps <= 64u64 && ndups <= 64u64 && vlen >= 12u64 + 4u64 * (ngaps + ndups) {
+                    a.peer_rwnd = rwnd
+                    let kept: Vec<OutChunk> = Vec.with_capacity(a.outstanding.len())
+                    let kept_bytes: u64 = 0u64
+                    for i in 0..a.outstanding.len() {
+                        let ch_tsn = a.outstanding[i].tsn
+                        let acked = sack_covers(value, cum_ack, ch_tsn, ngaps)
+                        if !acked {
+                            kept_bytes += a.outstanding[i].packet.len()
+                            kept.push(std.mem.replace(mut a.outstanding[i], OutChunk.empty()))
+                        }
+                    }
+                    a.outstanding = kept
+                    a.outstanding_bytes = kept_bytes
+                }
+            }
+        } else if ctype == CT_HEARTBEAT {
+            let ack = build_heartbeat_ack_chunk(value)
+            let packet = build_packet(a.local_port, a.remote_port, a.remote_tag, ack.view_of())
+            events.push(.Packet { data: move packet })
+        } else if ctype == CT_ABORT || ctype == CT_SHUTDOWN {
+            a.closed = true
+            events.push(.Closed)
+            break
+        } else if ctype == CT_FORWARD_TSN {
+            if vlen >= 4u64 && a.established {
+                let new_cum = std.bytes.load_u32_be(value, 0u64)
+                if tsn_gt(new_cum, a.cum_ack) {
+                    let keys: Vec<u32> = Vec.new()
+                    let rx_keys = a.recv_buf.keys_view()
+                    for j in 0..rx_keys.len() {
+                        keys.push(rx_keys[j])
+                    }
+                    for i in 0..keys.len() {
+                        if tsn_le(keys[i], new_cum) {
+                            if a.recv_buf.remove(keys[i]) is .Some(rx) {
+                                a.recv_bytes = a.recv_bytes - rx.data.len()
+                            }
+                        }
+                    }
+                    let next = u32_add(new_cum, 1u32)
+                    if tsn_gt(next, a.expected_tsn) {
+                        a.expected_tsn = next
+                        a.cum_ack = new_cum
+                    }
+                }
+            }
+        }
+        offset += advance
+        if offset >= total {
+            break
+        }
+    }
+    events
+}
+
+pub fn SctpAssoc.send_message(mut a: SctpAssoc, stream: u16, ppid: u32, payload: [u8], unordered: bool, now_ns: u64) -> Option<Vec<Vec<u8>>> {
+    if !a.established || a.closed || a.remote_port == 0u16 {
+        return .None
+    }
+    if payload.len() > MAX_MESSAGE {
+        return .None
+    }
+    if a.outstanding.len() >= MAX_OUTSTANDING_CHUNKS ||
+        a.outstanding_bytes + payload.len() + 64u64 > MAX_OUTSTANDING_BYTES {
+        return .None
+    }
+    if a.peer_rwnd > 0u32 && a.outstanding.len() > 0u64 &&
+        a.outstanding_bytes + payload.len() > a.peer_rwnd.to_u64() {
+        return .None
+    }
+    let packets: Vec<Vec<u8>> = Vec.new()
+    let ssn = a.stream_ssn.lookup(stream) ?? 0u16
+    a.stream_ssn.insert(stream, u16_add(ssn, 1u16))
+    let total_chunks = if payload.len() == 0u64 { 1u64 } else { (payload.len() + MAX_PAYLOAD - 1u64) / MAX_PAYLOAD }
+    let idx: u64 = 0u64
+    loop {
+        if idx >= total_chunks {
+            break
+        }
+        let start = idx * MAX_PAYLOAD
+        let end = if payload.len() == 0u64 { 0u64 } else { std.num.min(start + MAX_PAYLOAD, payload.len()) }
+        let data = payload[start..end]
+        let first = idx == 0u64
+        let last = idx + 1u64 == total_chunks
+        let flags: u8 = 0u8
+        if first {
+            flags = flags | 0x02u8
+        }
+        if last {
+            flags = flags | 0x01u8
+        }
+        if unordered {
+            flags = flags | 0x04u8
+        }
+        let tsn = a.local_tsn
+        a.local_tsn = u32_add(a.local_tsn, 1u32)
+        let chunk = build_data_chunk(tsn, stream, ssn, ppid, flags, data)
+        let packet = build_packet(a.local_port, a.remote_port, a.remote_tag, chunk.view_of())
+        a.outstanding.push(OutChunk {
+            tsn: tsn,
+            packet: packet.clone(),
+            sent_ns: now_ns,
+            tries: 0u32,
+        })
+        a.outstanding_bytes += packet.len()
+        packets.push(move packet)
+        idx += 1u64
+    }
+    .Some(packets)
+}
+
+pub fn SctpAssoc.tick(mut a: SctpAssoc, now_ns: u64) -> Vec<Vec<u8>> {
+    let packets: Vec<Vec<u8>> = Vec.new()
+    if a.closed || !a.established {
+        return packets
+    }
+    for i in 0..a.outstanding.len() {
+        let tries = a.outstanding[i].tries
+        let shift = if tries > 5u32 { 5u32 } else { tries }
+        let wait = a.rto_ns * (1u64 << shift.to_u64())
+        let sent = a.outstanding[i].sent_ns
+        if now_ns >= sent && now_ns - sent >= wait {
+            if tries >= MAX_RETRANSMITS {
+                a.closed = true
+                return packets
+            }
+            a.outstanding[i].tries = tries + 1u32
+            a.outstanding[i].sent_ns = now_ns
+            packets.push(a.outstanding[i].packet.clone())
+        }
+    }
+    packets
+}
+
+pub fn SctpAssoc.build_abort_packet(a: SctpAssoc) -> Vec<u8> {
+    if a.remote_port == 0u16 || a.remote_tag == 0u32 {
+        return Vec.new()
+    }
+    let chunk = build_abort_chunk()
+    build_packet(a.local_port, a.remote_port, a.remote_tag, chunk.view_of())
+}

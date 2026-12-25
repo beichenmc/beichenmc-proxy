@@ -1,0 +1,1451 @@
+/// Java 1.21.9+ (`protocol 778`) dialog packets to Bedrock forms and
+/// Bedrock `ModalFormResponse` back to Java serverbound actions.
+namespace xb_geyser
+
+priv const DIALOG_NOTICE: u8 = 0u8
+priv const DIALOG_CONFIRMATION: u8 = 1u8
+priv const DIALOG_MULTI_ACTION: u8 = 2u8
+priv const DIALOG_SERVER_LINKS: u8 = 3u8
+priv const DIALOG_LIST: u8 = 4u8
+
+priv const ACT_NONE: u8 = 0u8
+priv const ACT_CUSTOM: u8 = 1u8
+priv const ACT_RUN_COMMAND: u8 = 2u8
+priv const ACT_DYNAMIC_RUN_COMMAND: u8 = 3u8
+
+priv struct DialogButton {
+    label: str
+    action_kind: u8
+    action_id: str
+    action_payload: Vec<u8>
+    action_command: str
+}
+
+priv struct DialogInputSpec {
+    key: str
+    kind: u8
+    label: str
+    initial_bool: bool
+    initial_text: str
+    on_true: str
+    on_false: str
+    option_labels: Vec<str>
+    option_ids: Vec<str>
+    default_option: u64
+    min: f32
+    max: f32
+    step: f32
+    default_value: f32
+}
+
+priv struct DialogSpec {
+    dtype: u8
+    title: str
+    body: Vec<str>
+    inputs: Vec<DialogInputSpec>
+    buttons: Vec<DialogButton>
+}
+
+priv struct OptionEntry {
+    id: str
+    label: str
+    initial: bool
+}
+
+priv fn none_button(label: str) -> DialogButton {
+    DialogButton {
+        label: label.clone(),
+        action_kind: ACT_NONE,
+        action_id: "",
+        action_payload: Vec.new(),
+        action_command: "",
+    }
+}
+
+priv fn read_text_payload(mut r: R, tag: u8, depth: u64) -> Option<str> {
+    if tag != 8u8 && tag != 9u8 && tag != 10u8 {
+        return .None
+    }
+    let out: str = ""
+    java_nbt_text_payload(mut r, tag, depth, mut out)?
+    .Some(out)
+}
+
+priv fn read_f32_tag(mut r: R, tag: u8) -> Option<f32> {
+    if tag == 5u8 {
+        return r.f32_be()
+    }
+    if tag == 6u8 {
+        let v = r.f64_be()?
+        return .Some(v.to_f32())
+    }
+    .None
+}
+
+priv fn capture_tag(mut r: R, body: [u8], tag: u8, depth: u64) -> Option<Vec<u8>> {
+    let start = r.pos()
+    java_nbt_skip_payload(mut r, tag, depth)?
+    let end = r.pos()
+    if end < start || end > body.len() {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(1u64 + (end - start))
+    out.push_byte(tag)
+    out.push_bytes(body[start..end])
+    .Some(out)
+}
+
+priv fn parse_option_entry_payload(mut r: R, depth: u64) -> Option<OptionEntry> {
+    if depth > 64u64 {
+        return .None
+    }
+    let id: str = ""
+    let has_id = false
+    let display: str = ""
+    let initial = false
+    loop {
+        let t = r.u8()?
+        if t == 0u8 {
+            break
+        }
+        let name = java_nbt_read_str(mut r, 65_535u64)?
+        if name == "id" {
+            if t != 8u8 {
+                return .None
+            }
+            id = java_nbt_read_str(mut r, 1024u64)?
+            has_id = true
+        } else if name == "display" {
+            display = read_text_payload(mut r, t, depth + 1u64)?
+        } else if name == "initial" {
+            if t != 1u8 {
+                return .None
+            }
+            initial = r.i8()? != 0i8
+        } else {
+            java_nbt_skip_payload(mut r, t, depth + 1u64)?
+        }
+    }
+    if !has_id {
+        return .None
+    }
+    let label = if display.is_empty() { id.clone() } else { display }
+    .Some(OptionEntry { id: id, label: label, initial: initial })
+}
+
+priv fn parse_options_list(mut r: R, depth: u64) -> Option<(Vec<str>, Vec<str>, u64)> {
+    let elem = r.u8()?
+    let count = r.i32_be()?
+    if count < 0 || count.to_u64() > 1024u64 {
+        return .None
+    }
+    if count > 0 && elem != 10u8 && elem != 8u8 {
+        return .None
+    }
+    let labels: Vec<str> = Vec.with_capacity(count.to_u64())
+    let ids: Vec<str> = Vec.with_capacity(count.to_u64())
+    let default_idx = 0u64
+    for i in 0..count.to_u64() {
+        if elem == 8u8 {
+            let id = java_nbt_read_str(mut r, 1024u64)?
+            labels.push(id.clone())
+            ids.push(id)
+        } else {
+            let entry_opt = parse_option_entry_payload(mut r, depth + 1u64)
+            let .Some(entry) = entry_opt else { return .None }
+            if entry.initial {
+                default_idx = i
+            }
+            labels.push(entry.label)
+            ids.push(entry.id)
+        }
+    }
+    .Some((labels, ids, default_idx))
+}
+
+priv fn parse_input_payload(mut r: R, depth: u64) -> Option<DialogInputSpec> {
+    if depth > 64u64 {
+        return .None
+    }
+    let key: str = ""
+    let has_key = false
+    let itype: str = ""
+    let has_itype = false
+    let label: str = ""
+    let has_label = false
+    let has_options = false
+    let initial_bool = false
+    let initial_text: str = ""
+    let initial_f32 = 0.0f32
+    let has_initial_f32 = false
+    let on_true: str = ""
+    let has_on_true = false
+    let on_false: str = ""
+    let has_on_false = false
+    let option_labels: Vec<str> = Vec.new()
+    let option_ids: Vec<str> = Vec.new()
+    let default_option = 0u64
+    let start = 0.0f32
+    let end = 0.0f32
+    let has_start = false
+    let has_end = false
+    let step_raw = 1.0f32
+    let has_step = false
+    loop {
+        let t = r.u8()?
+        if t == 0u8 {
+            break
+        }
+        let name = java_nbt_read_str(mut r, 65_535u64)?
+        if name == "key" {
+            if t != 8u8 {
+                return .None
+            }
+            key = java_nbt_read_str(mut r, 1024u64)?
+            has_key = true
+        } else if name == "type" {
+            if t != 8u8 {
+                return .None
+            }
+            itype = java_nbt_read_str(mut r, 128u64)?
+            has_itype = true
+        } else if name == "label" {
+            label = read_text_payload(mut r, t, depth + 1u64)?
+            has_label = true
+        } else if name == "initial" {
+            if t == 1u8 {
+                initial_bool = r.i8()? != 0i8
+            } else if t == 8u8 {
+                initial_text = java_nbt_read_str(mut r, 65_535u64)?
+            } else if t == 5u8 || t == 6u8 {
+                initial_f32 = read_f32_tag(mut r, t)?
+                has_initial_f32 = true
+            } else {
+                return .None
+            }
+        } else if name == "on_true" {
+            if t != 8u8 {
+                return .None
+            }
+            on_true = java_nbt_read_str(mut r, 65_535u64)?
+            has_on_true = true
+        } else if name == "on_false" {
+            if t != 8u8 {
+                return .None
+            }
+            on_false = java_nbt_read_str(mut r, 65_535u64)?
+            has_on_false = true
+        } else if name == "options" {
+            if t != 9u8 {
+                return .None
+            }
+            let parsed_opt = parse_options_list(mut r, depth + 1u64)
+            let .Some(parsed) = parsed_opt else { return .None }
+            option_labels = parsed.0
+            option_ids = parsed.1
+            default_option = parsed.2
+            has_options = true
+        } else if name == "start" {
+            start = read_f32_tag(mut r, t)?
+            has_start = true
+        } else if name == "end" {
+            end = read_f32_tag(mut r, t)?
+            has_end = true
+        } else if name == "step" {
+            step_raw = read_f32_tag(mut r, t)?
+            has_step = true
+        } else {
+            java_nbt_skip_payload(mut r, t, depth + 1u64)?
+        }
+    }
+    if !has_key || !has_itype || !has_label {
+        return .None
+    }
+    if itype == "minecraft:boolean" {
+        let tval = if has_on_true { on_true } else { "true" }
+        let fval = if has_on_false { on_false } else { "false" }
+        return .Some(DialogInputSpec {
+            key: key,
+            kind: 0u8,
+            label: label,
+            initial_bool: initial_bool,
+            initial_text: "",
+            on_true: tval,
+            on_false: fval,
+            option_labels: Vec.new(),
+            option_ids: Vec.new(),
+            default_option: 0u64,
+            min: 0.0f32,
+            max: 0.0f32,
+            step: 0.0f32,
+            default_value: 0.0f32,
+        })
+    }
+    if itype == "minecraft:text" {
+        return .Some(DialogInputSpec {
+            key: key,
+            kind: 1u8,
+            label: label,
+            initial_bool: false,
+            initial_text: initial_text,
+            on_true: "",
+            on_false: "",
+            option_labels: Vec.new(),
+            option_ids: Vec.new(),
+            default_option: 0u64,
+            min: 0.0f32,
+            max: 0.0f32,
+            step: 0.0f32,
+            default_value: 0.0f32,
+        })
+    }
+    if itype == "minecraft:single_option" {
+        if !has_options {
+            return .None
+        }
+        return .Some(DialogInputSpec {
+            key: key,
+            kind: 2u8,
+            label: label,
+            initial_bool: false,
+            initial_text: "",
+            on_true: "",
+            on_false: "",
+            option_labels: option_labels,
+            option_ids: option_ids,
+            default_option: default_option,
+            min: 0.0f32,
+            max: 0.0f32,
+            step: 0.0f32,
+            default_value: 0.0f32,
+        })
+    }
+    if itype == "minecraft:number_range" {
+        if !has_start || !has_end {
+            return .None
+        }
+        let min_v = start
+        let max_v = if end > min_v { end } else { min_v }
+        let step_v = if has_step {
+            if step_raw < 0.01f32 { 0.01f32 } else { step_raw }
+        } else {
+            1.0f32
+        }
+        let raw_def = if has_initial_f32 { initial_f32 } else { min_v }
+        let def_v = if raw_def < min_v {
+            min_v
+        } else if raw_def > max_v {
+            max_v
+        } else {
+            raw_def
+        }
+        return .Some(DialogInputSpec {
+            key: key,
+            kind: 3u8,
+            label: label,
+            initial_bool: false,
+            initial_text: "",
+            on_true: "",
+            on_false: "",
+            option_labels: Vec.new(),
+            option_ids: Vec.new(),
+            default_option: 0u64,
+            min: min_v,
+            max: max_v,
+            step: step_v,
+            default_value: def_v,
+        })
+    }
+    .None
+}
+
+priv fn parse_inputs_list(mut r: R, depth: u64, mut out: Vec<DialogInputSpec>) -> Option<()> {
+    let elem = r.u8()?
+    let count = r.i32_be()?
+    if count < 0 || count.to_u64() > 1024u64 {
+        return .None
+    }
+    if count > 0 && elem != 10u8 {
+        return .None
+    }
+    for _ in 0..count.to_u64() {
+        let inp_opt = parse_input_payload(mut r, depth + 1u64)
+        let .Some(inp) = inp_opt else { return .None }
+        out.push(inp)
+    }
+    .Some(())
+}
+
+priv fn parse_plain_message_payload(mut r: R, depth: u64) -> Option<str> {
+    if depth > 64u64 {
+        return .None
+    }
+    let contents: str = ""
+    let has_contents = false
+    loop {
+        let t = r.u8()?
+        if t == 0u8 {
+            break
+        }
+        let name = java_nbt_read_str(mut r, 65_535u64)?
+        if name == "contents" {
+            contents = read_text_payload(mut r, t, depth + 1u64)?
+            has_contents = true
+        } else {
+            java_nbt_skip_payload(mut r, t, depth + 1u64)?
+        }
+    }
+    if !has_contents {
+        return .None
+    }
+    .Some(contents)
+}
+
+priv fn parse_body_payload(mut r: R, depth: u64) -> Option<str> {
+    if depth > 64u64 {
+        return .None
+    }
+    let btype: str = ""
+    let has_type = false
+    let contents: str = ""
+    let has_contents = false
+    let description: str = ""
+    loop {
+        let t = r.u8()?
+        if t == 0u8 {
+            break
+        }
+        let name = java_nbt_read_str(mut r, 65_535u64)?
+        if name == "type" {
+            if t != 8u8 {
+                return .None
+            }
+            btype = java_nbt_read_str(mut r, 128u64)?
+            has_type = true
+        } else if name == "contents" {
+            contents = read_text_payload(mut r, t, depth + 1u64)?
+            has_contents = true
+        } else if name == "description" {
+            if t != 10u8 {
+                return .None
+            }
+            description = parse_plain_message_payload(mut r, depth + 1u64)?
+        } else {
+            java_nbt_skip_payload(mut r, t, depth + 1u64)?
+        }
+    }
+    if !has_type {
+        return .None
+    }
+    if btype == "minecraft:plain_message" {
+        if !has_contents {
+            return .None
+        }
+        return .Some(contents)
+    }
+    if btype == "minecraft:item" {
+        return .Some(description)
+    }
+    .None
+}
+
+priv fn parse_body_field(mut r: R, tag: u8, depth: u64, mut parts: Vec<str>) -> Option<()> {
+    if tag == 10u8 {
+        let s = parse_body_payload(mut r, depth + 1u64)?
+        if !s.is_empty() {
+            parts.push(s)
+        }
+        return .Some(())
+    }
+    if tag != 9u8 {
+        return .None
+    }
+    let elem = r.u8()?
+    let count = r.i32_be()?
+    if count < 0 || count.to_u64() > 1024u64 {
+        return .None
+    }
+    if count > 0 && elem != 10u8 {
+        return .None
+    }
+    for _ in 0..count.to_u64() {
+        let s = parse_body_payload(mut r, depth + 1u64)?
+        if !s.is_empty() {
+            parts.push(s)
+        }
+    }
+    .Some(())
+}
+
+priv fn parse_action_payload(mut r: R, body: [u8], depth: u64) -> Option<DialogButton> {
+    if depth > 64u64 {
+        return .None
+    }
+    let atype: str = ""
+    let has_type = false
+    let id: str = ""
+    let has_id = false
+    let command: str = ""
+    let has_command = false
+    let template: str = ""
+    let has_template = false
+    let has_url = false
+    let has_value = false
+    let has_page = false
+    let payload_raw: Vec<u8> = Vec.new()
+    let has_payload = false
+    let additions_raw: Vec<u8> = Vec.new()
+    let has_additions = false
+    let has_dialog = false
+    loop {
+        let t = r.u8()?
+        if t == 0u8 {
+            break
+        }
+        let name = java_nbt_read_str(mut r, 65_535u64)?
+        if name == "type" {
+            if t != 8u8 {
+                return .None
+            }
+            atype = java_nbt_read_str(mut r, 128u64)?
+            has_type = true
+        } else if name == "id" {
+            if t != 8u8 {
+                return .None
+            }
+            id = java_nbt_read_str(mut r, 1024u64)?
+            has_id = true
+        } else if name == "command" {
+            if t != 8u8 {
+                return .None
+            }
+            command = java_nbt_read_str(mut r, 65_535u64)?
+            has_command = true
+        } else if name == "template" {
+            if t != 8u8 {
+                return .None
+            }
+            template = java_nbt_read_str(mut r, 65_535u64)?
+            has_template = true
+        } else if name == "url" {
+            if t != 8u8 {
+                return .None
+            }
+            let _ = java_nbt_read_str(mut r, 65_535u64)?
+            has_url = true
+        } else if name == "value" {
+            if t != 8u8 {
+                return .None
+            }
+            let _ = java_nbt_read_str(mut r, 65_535u64)?
+            has_value = true
+        } else if name == "page" {
+            if t != 3u8 {
+                return .None
+            }
+            let page = r.i32_be()?
+            if page <= 0 {
+                return .None
+            }
+            has_page = true
+        } else if name == "payload" {
+            let raw_opt = capture_tag(mut r, body, t, depth + 1u64)
+            let .Some(raw) = raw_opt else { return .None }
+            payload_raw = raw
+            has_payload = true
+        } else if name == "additions" {
+            if t != 10u8 {
+                return .None
+            }
+            let raw_opt = capture_tag(mut r, body, t, depth + 1u64)
+            let .Some(raw) = raw_opt else { return .None }
+            additions_raw = raw
+            has_additions = true
+        } else if name == "dialog" {
+            if t == 8u8 {
+                let _ = java_nbt_read_str(mut r, 1024u64)?
+            } else if t == 10u8 {
+                let nested_opt = parse_dialog_payload(mut r, body, depth + 1u64)
+                let .Some(_nested) = nested_opt else { return .None }
+            } else {
+                return .None
+            }
+            has_dialog = true
+        } else {
+            java_nbt_skip_payload(mut r, t, depth + 1u64)?
+        }
+    }
+    if !has_type || atype.is_empty() {
+        return .None
+    }
+    if atype == "minecraft:custom" {
+        if !has_id || id.is_empty() {
+            return .None
+        }
+        let payload: Vec<u8> = if has_payload { payload_raw } else { Vec.new() }
+        return .Some(DialogButton {
+            label: "",
+            action_kind: ACT_CUSTOM,
+            action_id: id,
+            action_payload: payload,
+            action_command: "",
+        })
+    }
+    if atype == "minecraft:dynamic/custom" {
+        if !has_id || id.is_empty() {
+            return .None
+        }
+        let payload: Vec<u8> = if has_additions {
+            additions_raw
+        } else {
+            let empty: Vec<u8> = Vec.with_capacity(2u64)
+            empty.push_byte(10u8)
+            empty.push_byte(0u8)
+            empty
+        }
+        return .Some(DialogButton {
+            label: "",
+            action_kind: ACT_CUSTOM,
+            action_id: id,
+            action_payload: payload,
+            action_command: "",
+        })
+    }
+    if atype == "minecraft:run_command" {
+        if !has_command {
+            return .None
+        }
+        return .Some(DialogButton {
+            label: "",
+            action_kind: ACT_RUN_COMMAND,
+            action_id: "",
+            action_payload: Vec.new(),
+            action_command: command,
+        })
+    }
+    if atype == "minecraft:dynamic/run_command" {
+        if !has_template {
+            return .None
+        }
+        return .Some(DialogButton {
+            label: "",
+            action_kind: ACT_DYNAMIC_RUN_COMMAND,
+            action_id: "",
+            action_payload: Vec.new(),
+            action_command: template,
+        })
+    }
+    if atype == "minecraft:open_url" {
+        if !has_url {
+            return .None
+        }
+        return .Some(none_button(""))
+    }
+    if atype == "minecraft:suggest_command" {
+        if !has_command {
+            return .None
+        }
+        return .Some(none_button(""))
+    }
+    if atype == "minecraft:copy_to_clipboard" {
+        if !has_value {
+            return .None
+        }
+        return .Some(none_button(""))
+    }
+    if atype == "minecraft:change_page" {
+        if !has_page {
+            return .None
+        }
+        return .Some(none_button(""))
+    }
+    if atype == "minecraft:show_dialog" {
+        if !has_dialog {
+            return .None
+        }
+        return .Some(none_button(""))
+    }
+    .None
+}
+
+priv fn parse_button_payload(mut r: R, body: [u8], depth: u64) -> Option<DialogButton> {
+    if depth > 64u64 {
+        return .None
+    }
+    let label: str = ""
+    let has_label = false
+    let action = none_button("")
+    loop {
+        let t = r.u8()?
+        if t == 0u8 {
+            break
+        }
+        let name = java_nbt_read_str(mut r, 65_535u64)?
+        if name == "label" {
+            label = read_text_payload(mut r, t, depth + 1u64)?
+            has_label = true
+        } else if name == "action" {
+            if t != 10u8 {
+                return .None
+            }
+            let act_opt = parse_action_payload(mut r, body, depth + 1u64)
+            let .Some(act) = act_opt else { return .None }
+            action = act
+        } else {
+            java_nbt_skip_payload(mut r, t, depth + 1u64)?
+        }
+    }
+    if !has_label {
+        return .None
+    }
+    let final_label = if label.is_empty() { "OK" } else { label }
+    action.label = final_label
+    .Some(action)
+}
+
+priv fn parse_buttons_list(
+    mut r: R,
+    body: [u8],
+    depth: u64,
+    mut out: Vec<DialogButton>,
+) -> Option<()> {
+    let elem = r.u8()?
+    let count = r.i32_be()?
+    if count < 0 || count.to_u64() > 1024u64 {
+        return .None
+    }
+    if count > 0 && elem != 10u8 {
+        return .None
+    }
+    for _ in 0..count.to_u64() {
+        let b_opt = parse_button_payload(mut r, body, depth + 1u64)
+        let .Some(b) = b_opt else { return .None }
+        out.push(b)
+    }
+    .Some(())
+}
+
+priv fn parse_dialogs_field(
+    mut r: R,
+    tag: u8,
+    body: [u8],
+    depth: u64,
+    mut out: Vec<DialogButton>,
+) -> Option<()> {
+    if tag == 8u8 {
+        let path = java_nbt_read_str(mut r, 1024u64)?
+        let label: str = if path.starts_with("#") {
+            path.clone()
+        } else {
+            "#${path}"
+        }
+        let id: str = if path.starts_with("#") {
+            path[1u64..path.len()].clone()
+        } else {
+            path
+        }
+        out.push(DialogButton {
+            label: label,
+            action_kind: ACT_CUSTOM,
+            action_id: id,
+            action_payload: Vec.new(),
+            action_command: "",
+        })
+        return .Some(())
+    }
+    if tag != 9u8 {
+        return .None
+    }
+    let elem = r.u8()?
+    let count = r.i32_be()?
+    if count < 0 || count.to_u64() > 1024u64 {
+        return .None
+    }
+    if count > 0 && elem != 8u8 && elem != 10u8 {
+        return .None
+    }
+    for i in 0..count.to_u64() {
+        if elem == 8u8 {
+            let id = java_nbt_read_str(mut r, 1024u64)?
+            out.push(DialogButton {
+                label: id.clone(),
+                action_kind: ACT_CUSTOM,
+                action_id: id,
+                action_payload: Vec.new(),
+                action_command: "",
+            })
+        } else {
+            let nested_opt = parse_dialog_payload(mut r, body, depth + 1u64)
+            let .Some(nested) = nested_opt else { return .None }
+            let label = if nested.title.is_empty() {
+                let s = "Dialog "
+                std.text.push_u64(mut s, i + 1u64)
+                s
+            } else {
+                nested.title
+            }
+            out.push(DialogButton {
+                label: label,
+                action_kind: ACT_NONE,
+                action_id: "",
+                action_payload: Vec.new(),
+                action_command: "",
+            })
+        }
+    }
+    .Some(())
+}
+
+priv fn parse_dialog_payload(mut r: R, body: [u8], depth: u64) -> Option<DialogSpec> {
+    if depth > 64u64 {
+        return .None
+    }
+    let dtype_s: str = ""
+    let title: str = ""
+    let has_title = false
+    let body_parts: Vec<str> = Vec.new()
+    let inputs: Vec<DialogInputSpec> = Vec.new()
+    let notice_action = none_button("")
+    let has_notice_action = false
+    let yes_btn = none_button("")
+    let has_yes = false
+    let no_btn = none_button("")
+    let has_no = false
+    let actions: Vec<DialogButton> = Vec.new()
+    let has_actions = false
+    let exit_btn = none_button("")
+    let has_exit = false
+    let dialog_buttons: Vec<DialogButton> = Vec.new()
+    let has_dialogs = false
+    loop {
+        let t = r.u8()?
+        if t == 0u8 {
+            break
+        }
+        let name = java_nbt_read_str(mut r, 65_535u64)?
+        if name == "type" {
+            if t != 8u8 {
+                return .None
+            }
+            dtype_s = java_nbt_read_str(mut r, 128u64)?
+        } else if name == "title" {
+            title = read_text_payload(mut r, t, depth + 1u64)?
+            has_title = true
+        } else if name == "body" {
+            parse_body_field(mut r, t, depth + 1u64, mut body_parts)?
+        } else if name == "inputs" {
+            if t != 9u8 {
+                return .None
+            }
+            parse_inputs_list(mut r, depth + 1u64, mut inputs)?
+        } else if name == "action" {
+            if t != 10u8 {
+                return .None
+            }
+            let b_opt = parse_button_payload(mut r, body, depth + 1u64)
+            let .Some(b) = b_opt else { return .None }
+            notice_action = b
+            has_notice_action = true
+        } else if name == "yes" {
+            if t != 10u8 {
+                return .None
+            }
+            let b_opt = parse_button_payload(mut r, body, depth + 1u64)
+            let .Some(b) = b_opt else { return .None }
+            yes_btn = b
+            has_yes = true
+        } else if name == "no" {
+            if t != 10u8 {
+                return .None
+            }
+            let b_opt = parse_button_payload(mut r, body, depth + 1u64)
+            let .Some(b) = b_opt else { return .None }
+            no_btn = b
+            has_no = true
+        } else if name == "actions" {
+            if t != 9u8 {
+                return .None
+            }
+            parse_buttons_list(mut r, body, depth + 1u64, mut actions)?
+            has_actions = true
+        } else if name == "exit_action" {
+            if t != 10u8 {
+                return .None
+            }
+            let b_opt = parse_button_payload(mut r, body, depth + 1u64)
+            let .Some(b) = b_opt else { return .None }
+            exit_btn = b
+            has_exit = true
+        } else if name == "dialogs" {
+            parse_dialogs_field(mut r, t, body, depth + 1u64, mut dialog_buttons)?
+            has_dialogs = true
+        } else {
+            java_nbt_skip_payload(mut r, t, depth + 1u64)?
+        }
+    }
+    if !has_title {
+        return .None
+    }
+    let dtype: u8 = if dtype_s == "minecraft:notice" {
+        DIALOG_NOTICE
+    } else if dtype_s == "minecraft:confirmation" {
+        DIALOG_CONFIRMATION
+    } else if dtype_s == "minecraft:multi_action" {
+        DIALOG_MULTI_ACTION
+    } else if dtype_s == "minecraft:server_links" {
+        DIALOG_SERVER_LINKS
+    } else if dtype_s == "minecraft:dialog_list" {
+        DIALOG_LIST
+    } else {
+        return .None
+    }
+    let buttons: Vec<DialogButton> = if dtype == DIALOG_NOTICE {
+        let bs: Vec<DialogButton> = Vec.with_capacity(1u64)
+        if has_notice_action {
+            bs.push(notice_action)
+        } else {
+            bs.push(none_button("OK"))
+        }
+        bs
+    } else if dtype == DIALOG_CONFIRMATION {
+        if !has_yes || !has_no {
+            return .None
+        }
+        let bs: Vec<DialogButton> = Vec.with_capacity(2u64)
+        bs.push(yes_btn)
+        bs.push(no_btn)
+        bs
+    } else if dtype == DIALOG_MULTI_ACTION {
+        if !has_actions {
+            return .None
+        }
+        let bs = actions
+        if has_exit {
+            bs.push(exit_btn)
+        }
+        bs
+    } else if dtype == DIALOG_SERVER_LINKS {
+        let bs: Vec<DialogButton> = Vec.with_capacity(1u64)
+        if has_exit {
+            bs.push(exit_btn)
+        } else {
+            bs.push(none_button("Close"))
+        }
+        bs
+    } else {
+        if !has_dialogs {
+            return .None
+        }
+        let bs = dialog_buttons
+        if has_exit {
+            bs.push(exit_btn)
+        }
+        bs
+    }
+    .Some(DialogSpec {
+        dtype: dtype,
+        title: title,
+        body: body_parts,
+        inputs: inputs,
+        buttons: buttons,
+    })
+}
+
+priv fn join_body(parts: [str]) -> str {
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn alloc_form_id(mut s: Session) -> u32 {
+    let id = if s.next_form_id == 0u32 { 1u32 } else { s.next_form_id }
+    s.next_form_id = if id == 0xFFFF_FFFFu32 { 1u32 } else { id + 1u32 }
+    id
+}
+
+priv fn show_dialog_spec(
+    mut s: Session,
+    spec: DialogSpec,
+    mut out: Vec<Vec<u8>>,
+) needs { xb_ossl.Ossl } {
+    let title = spec.title.clone()
+    let content = join_body(spec.body.view_of())
+    let has_inputs = spec.inputs.len() > 0u64
+    let is_modal = spec.dtype == DIALOG_CONFIRMATION && !has_inputs
+    let form_kind: u8 = if is_modal { 1u8 } else if has_inputs { 2u8 } else { 0u8 }
+    let form_json: str = ""
+    let label_offset = 0u64
+    let pending_action_kinds: Vec<u8> = Vec.with_capacity(spec.buttons.len())
+    let pending_action_ids: Vec<str> = Vec.with_capacity(spec.buttons.len())
+    let pending_action_payloads: Vec<Vec<u8>> = Vec.with_capacity(spec.buttons.len())
+    let pending_action_commands: Vec<str> = Vec.with_capacity(spec.buttons.len())
+    let pending_input_keys: Vec<str> = Vec.with_capacity(spec.inputs.len())
+    let pending_input_types: Vec<u8> = Vec.with_capacity(spec.inputs.len())
+    let pending_input_true: Vec<str> = Vec.with_capacity(spec.inputs.len())
+    let pending_input_false: Vec<str> = Vec.with_capacity(spec.inputs.len())
+    let pending_input_options: Vec<Vec<str>> = Vec.with_capacity(spec.inputs.len())
+    if form_kind == 0u8 {
+        let labels: Vec<str> = Vec.with_capacity(spec.buttons.len())
+        for i in 0..spec.buttons.len() {
+            let .Some(b) = spec.buttons.get_view(i) else { return }
+            labels.push(b.label.clone())
+            pending_action_kinds.push(b.action_kind)
+            pending_action_ids.push(b.action_id.clone())
+            let payload_copy: Vec<u8> = Vec.with_capacity(b.action_payload.len())
+            payload_copy.push_bytes(b.action_payload.view_of())
+            pending_action_payloads.push(payload_copy)
+            pending_action_commands.push(b.action_command.clone())
+        }
+        form_json = xb_bedrock_proto.simple_form_json(title, content, labels.view_of())
+    } else if form_kind == 1u8 {
+        if spec.buttons.len() < 2u64 {
+            return
+        }
+        let .Some(b1) = spec.buttons.get_view(0u64) else { return }
+        let .Some(b2) = spec.buttons.get_view(1u64) else { return }
+        form_json = xb_bedrock_proto.modal_form_json(
+            title, content, b1.label.clone(), b2.label.clone(),
+        )
+        for i in 0..2u64 {
+            let .Some(b) = spec.buttons.get_view(i) else { return }
+            pending_action_kinds.push(b.action_kind)
+            pending_action_ids.push(b.action_id.clone())
+            let payload_copy: Vec<u8> = Vec.with_capacity(b.action_payload.len())
+            payload_copy.push_bytes(b.action_payload.view_of())
+            pending_action_payloads.push(payload_copy)
+            pending_action_commands.push(b.action_command.clone())
+        }
+    } else {
+        let elements: Vec<str> = Vec.with_capacity(spec.inputs.len() + 2u64)
+        if !content.is_empty() {
+            elements.push(xb_bedrock_proto.custom_label_json(content))
+            label_offset = 1u64
+        }
+        for i in 0..spec.inputs.len() {
+            let .Some(inp) = spec.inputs.get_view(i) else { return }
+            pending_input_keys.push(inp.key.clone())
+            pending_input_types.push(inp.kind)
+            if inp.kind == 0u8 {
+                elements.push(xb_bedrock_proto.custom_toggle_json(
+                    inp.label.clone(), inp.initial_bool,
+                ))
+                pending_input_true.push(inp.on_true.clone())
+                pending_input_false.push(inp.on_false.clone())
+                pending_input_options.push(Vec.new())
+            } else if inp.kind == 1u8 {
+                elements.push(xb_bedrock_proto.custom_input_json(
+                    inp.label.clone(), "", inp.initial_text.clone(),
+                ))
+                pending_input_true.push("")
+                pending_input_false.push("")
+                pending_input_options.push(Vec.new())
+            } else if inp.kind == 2u8 {
+                let opt_labels: Vec<str> = Vec.with_capacity(inp.option_labels.len())
+                let opt_ids: Vec<str> = Vec.with_capacity(inp.option_ids.len())
+                for j in 0..inp.option_labels.len() {
+                    opt_labels.push(inp.option_labels[j].clone())
+                }
+                for j in 0..inp.option_ids.len() {
+                    opt_ids.push(inp.option_ids[j].clone())
+                }
+                elements.push(xb_bedrock_proto.custom_dropdown_json(
+                    inp.label.clone(), opt_labels.view_of(), inp.default_option,
+                ))
+                pending_input_true.push("")
+                pending_input_false.push("")
+                pending_input_options.push(opt_ids)
+            } else {
+                elements.push(xb_bedrock_proto.custom_slider_json(
+                    inp.label.clone(), inp.min, inp.max, inp.step, inp.default_value,
+                ))
+                pending_input_true.push("")
+                pending_input_false.push("")
+                pending_input_options.push(Vec.new())
+            }
+        }
+        let labels: Vec<str> = Vec.with_capacity(spec.buttons.len())
+        for i in 0..spec.buttons.len() {
+            let .Some(b) = spec.buttons.get_view(i) else { return }
+            labels.push(b.label.clone())
+        }
+        if spec.buttons.len() > 1u64 {
+            elements.push(xb_bedrock_proto.custom_dropdown_json(
+                "Action", labels.view_of(), 0u64,
+            ))
+        }
+        for i in 0..spec.buttons.len() {
+            let .Some(b) = spec.buttons.get_view(i) else { return }
+            pending_action_kinds.push(b.action_kind)
+            pending_action_ids.push(b.action_id.clone())
+            let payload_copy: Vec<u8> = Vec.with_capacity(b.action_payload.len())
+            payload_copy.push_bytes(b.action_payload.view_of())
+            pending_action_payloads.push(payload_copy)
+            pending_action_commands.push(b.action_command.clone())
+        }
+        form_json = xb_bedrock_proto.custom_form_json(title, elements.view_of())
+    }
+    s.pending_forms.clear()
+    let form_id = alloc_form_id(mut s)
+    let pending = PendingForm {
+        form_id: form_id,
+        form_kind: form_kind,
+        actions_kind: pending_action_kinds,
+        action_ids: pending_action_ids,
+        action_payloads: pending_action_payloads,
+        action_commands: pending_action_commands,
+        label_offset: label_offset,
+        input_keys: pending_input_keys,
+        input_types: pending_input_types,
+        input_true: pending_input_true,
+        input_false: pending_input_false,
+        input_options: pending_input_options,
+    }
+    s.pending_forms.insert(form_id, move pending)
+    s.send_full(xb_bedrock_proto.modal_form_request(form_id, form_json), mut out)
+}
+
+pub fn handle_show_dialog(
+    mut s: Session,
+    body: [u8],
+    mut out: Vec<Vec<u8>>,
+) needs { std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    let r = R.new(body)
+    let entry_opt = r.var_i32()
+    let .Some(entry) = entry_opt else { return }
+    if entry != 0 {
+        return
+    }
+    let root_opt = r.u8()
+    let .Some(root_tag) = root_opt else { return }
+    if root_tag != 10u8 {
+        return
+    }
+    let spec_opt = parse_dialog_payload(mut r, body, 1u64)
+    let .Some(spec) = spec_opt else { return }
+    show_dialog_spec(mut s, spec, mut out)
+}
+
+pub fn handle_clear_dialog(
+    mut s: Session,
+    mut out: Vec<Vec<u8>>,
+) needs { std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    s.pending_forms.clear()
+    s.send_full(xb_bedrock_proto.clientbound_close_form(), mut out)
+}
+
+priv fn mutf8_len(s: str) -> u64 {
+    let n = 0u64
+    for c in s.chars() {
+        if c == 0u32 {
+            n += 2u64
+        } else if c < 0x80u32 {
+            n += 1u64
+        } else if c < 0x800u32 {
+            n += 2u64
+        } else if c < 0x10000u32 {
+            n += 3u64
+        } else {
+            n += 6u64
+        }
+    }
+    n
+}
+
+priv fn mutf8_push(mut out: Vec<u8>, s: str) {
+    for c in s.chars() {
+        if c == 0u32 {
+            out.push_byte(0xC0u8)
+            out.push_byte(0x80u8)
+        } else if c < 0x80u32 {
+            out.push_byte(c.to_u8())
+        } else if c < 0x800u32 {
+            out.push_byte((0xC0u32 | (c >> 6u32)).to_u8())
+            out.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+        } else if c < 0x10000u32 {
+            out.push_byte((0xE0u32 | (c >> 12u32)).to_u8())
+            out.push_byte((0x80u32 | ((c >> 6u32) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+        } else {
+            let v = c - 0x10000u32
+            let hi = 0xD800u32 | (v >> 10u32)
+            let lo = 0xDC00u32 | (v & 0x3FFu32)
+            out.push_byte((0xE0u32 | (hi >> 12u32)).to_u8())
+            out.push_byte((0x80u32 | ((hi >> 6u32) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | (hi & 0x3Fu32)).to_u8())
+            out.push_byte((0xE0u32 | (lo >> 12u32)).to_u8())
+            out.push_byte((0x80u32 | ((lo >> 6u32) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | (lo & 0x3Fu32)).to_u8())
+        }
+    }
+}
+
+priv fn nbt_push_str(mut out: Vec<u8>, s: str) -> bool {
+    let n = mutf8_len(s)
+    if n > 65_535u64 {
+        return false
+    }
+    out.push_u16_be(n.to_u16())
+    mutf8_push(mut out, s)
+    true
+}
+
+priv fn nbt_push_string_field(mut out: Vec<u8>, key: str, value: str) -> bool {
+    out.push_byte(8u8)
+    if !nbt_push_str(mut out, key) {
+        return false
+    }
+    if !nbt_push_str(mut out, value) {
+        return false
+    }
+    true
+}
+
+priv fn nbt_push_float_field(mut out: Vec<u8>, key: str, value: f32) -> bool {
+    out.push_byte(5u8)
+    if !nbt_push_str(mut out, key) {
+        return false
+    }
+    out.push_u32_be(std.f32.to_bits(value))
+    true
+}
+
+priv fn merge_payload(base: [u8], inputs: [u8]) -> Option<Vec<u8>> {
+    if base.len() == 0u64 {
+        if inputs.len() == 0u64 {
+            return .None
+        }
+        let out: Vec<u8> = Vec.with_capacity(2u64 + inputs.len())
+        out.push_byte(10u8)
+        out.push_bytes(inputs)
+        out.push_byte(0u8)
+        return .Some(out)
+    }
+    if base[0] == 10u8 {
+        if base.len() < 2u64 || base[base.len() - 1u64] != 0u8 {
+            return .None
+        }
+        let out: Vec<u8> = Vec.with_capacity(base.len() + inputs.len())
+        out.push_byte(10u8)
+        out.push_bytes(base[1u64..(base.len() - 1u64)])
+        out.push_bytes(inputs)
+        out.push_byte(0u8)
+        return .Some(out)
+    }
+    let out: Vec<u8> = Vec.with_capacity(base.len() + inputs.len() + 16u64)
+    out.push_byte(10u8)
+    out.push_byte(base[0])
+    if !nbt_push_str(mut out, "payload") {
+        return .None
+    }
+    out.push_bytes(base[1u64..base.len()])
+    out.push_bytes(inputs)
+    out.push_byte(0u8)
+    .Some(out)
+}
+
+priv fn send_custom_click(
+    mut s: Session,
+    id: str,
+    move payload_opt: Option<Vec<u8>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    if !s.has_java || s.java.closed {
+        return
+    }
+    if id.is_empty() || id.len() > 32_767u64 {
+        return
+    }
+    let inner = std.bytes.Bytes.with_capacity(32u64)
+    match payload_opt {
+        .Some(p) => {
+            if p.len() > 65_536u64 {
+                return
+            }
+            inner.push_bytes(p.view_of())
+        },
+        .None => {
+            inner.push_byte(0u8)
+        },
+    }
+    let body = std.bytes.Bytes.with_capacity(32u64 + id.len() + inner.len())
+    xb_proxy_core.write_string(mut body, id)
+    xb_proxy_core.write_varint(mut body, inner.len().to_i32())
+    body.push_bytes(inner.view_of())
+    let _ = s.java.send_packet(PLAY_SB_CUSTOM_CLICK_ACTION, body.view_of())
+}
+
+priv fn run_java_command(mut s: Session, cmd: str) needs { std.sys.Net, std.sys.Clock } {
+    if !s.has_java || s.java.closed {
+        return
+    }
+    let clean: str = if cmd.starts_with("/") {
+        cmd[1u64..cmd.len()].clone()
+    } else {
+        cmd.clone()
+    }
+    if clean.is_empty() {
+        return
+    }
+    let body = build_chat_command(clean)
+    let _ = s.java.send_packet(PLAY_SB_CHAT_COMMAND, body.view_of())
+}
+
+priv fn expand_template(template: str, keys: Vec<str>, values: Vec<str>) -> str {
+    let out = template.clone()
+    for i in 0..keys.len() {
+        if i >= values.len() {
+            break
+        }
+        let key = keys.get_cloned(i) ?? ""
+        let val = values.get_cloned(i) ?? ""
+        let needle = std.text.from_scalar(36u32)
+        needle.push("(")
+        needle.push(key)
+        needle.push(")")
+        out = std.text.replace(out, needle, val)
+    }
+    out
+}
+
+pub fn handle_form_response(
+    mut s: Session,
+    body: [u8],
+) needs { std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    let decoded = xb_bedrock_proto.decode_modal_form_response(body)
+    let .Some((form_id, response_opt, _cancel)) = decoded else { return }
+    let pending_opt = s.pending_forms.remove(form_id)
+    let .Some(pending) = pending_opt else { return }
+    let .Some(raw) = response_opt else { return }
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() || trimmed == "null" {
+        return
+    }
+    let val_opt = parse_json_text(trimmed)
+    let .Some(val) = val_opt else { return }
+    if val.is_null() {
+        return
+    }
+    let input_entries: Vec<u8> = Vec.new()
+    let input_keys: Vec<str> = Vec.new()
+    let input_values: Vec<str> = Vec.new()
+    let action_idx = 0u64
+    let has_action = false
+    if pending.form_kind == 0u8 {
+        let idx_opt = val.as_u64()
+        let .Some(idx) = idx_opt else { return }
+        if idx >= pending.actions_kind.len() {
+            return
+        }
+        action_idx = idx
+        has_action = true
+    } else if pending.form_kind == 1u8 {
+        let b_opt = val.as_bool()
+        let .Some(b) = b_opt else { return }
+        action_idx = if b { 0u64 } else { 1u64 }
+        if action_idx >= pending.actions_kind.len() {
+            return
+        }
+        has_action = true
+    } else if pending.form_kind == 2u8 {
+        if !val.is_array() {
+            return
+        }
+        for i in 0..pending.input_keys.len() {
+            let key_opt = pending.input_keys.get_cloned(i)
+            let .Some(key) = key_opt else { return }
+            let kind = pending.input_types.get_cloned(i) ?? 0u8
+            let elem = json_at(val, pending.label_offset + i)
+            if kind == 0u8 {
+                let b = elem.as_bool() ?? false
+                let tv = pending.input_true.get_cloned(i) ?? ""
+                let fv = pending.input_false.get_cloned(i) ?? ""
+                let v = if b { tv } else { fv }
+                if !nbt_push_string_field(mut input_entries, key, v) {
+                    return
+                }
+                input_keys.push(key.clone())
+                input_values.push(v.clone())
+            } else if kind == 1u8 {
+                let v = elem.as_str() ?? ""
+                if !nbt_push_string_field(mut input_entries, key, v) {
+                    return
+                }
+                input_keys.push(key.clone())
+                input_values.push(v.clone())
+            } else if kind == 2u8 {
+                let idx = elem.as_u64() ?? 0u64
+                let opts_opt = pending.input_options.get_cloned(i)
+                let chosen = match opts_opt {
+                    .Some(opts) => {
+                        if idx < opts.len() {
+                            opts[idx].clone()
+                        } else {
+                            ""
+                        }
+                    },
+                    .None => "",
+                }
+                if !nbt_push_string_field(mut input_entries, key, chosen) {
+                    return
+                }
+                input_keys.push(key.clone())
+                input_values.push(chosen.clone())
+            } else {
+                let nf = elem.as_f64() ?? 0.0f64
+                let n = nf.to_f32()
+                if !nbt_push_float_field(mut input_entries, key, n) {
+                    return
+                }
+                let vs = ""
+                std.text.push_f32_shortest(mut vs, n)
+                input_keys.push(key.clone())
+                input_values.push(vs)
+            }
+        }
+        if pending.actions_kind.len() > 1u64 {
+            let act_elem = json_at(val, pending.label_offset + pending.input_keys.len())
+            let act_idx = act_elem.as_u64() ?? 0u64
+            if act_idx >= pending.actions_kind.len() {
+                return
+            }
+            action_idx = act_idx
+            has_action = true
+        } else if pending.actions_kind.len() == 1u64 {
+            action_idx = 0u64
+            has_action = true
+        }
+    } else {
+        return
+    }
+    if !has_action {
+        return
+    }
+    let kind = pending.actions_kind.get_cloned(action_idx) ?? 0u8
+    if kind == ACT_CUSTOM {
+        let id_opt = pending.action_ids.get_cloned(action_idx)
+        let .Some(id) = id_opt else { return }
+        if id.is_empty() {
+            return
+        }
+        let base_opt = pending.action_payloads.get_cloned(action_idx)
+        let base: Vec<u8> = match base_opt {
+            .Some(b) => b,
+            .None => Vec.new(),
+        }
+        let merged_opt = merge_payload(base.view_of(), input_entries.view_of())
+        send_custom_click(mut s, id, move merged_opt)
+    } else if kind == ACT_RUN_COMMAND {
+        let cmd_opt = pending.action_commands.get_cloned(action_idx)
+        let .Some(cmd) = cmd_opt else { return }
+        run_java_command(mut s, cmd)
+    } else if kind == ACT_DYNAMIC_RUN_COMMAND {
+        let tmpl_opt = pending.action_commands.get_cloned(action_idx)
+        let .Some(tmpl) = tmpl_opt else { return }
+        let cmd = expand_template(tmpl, input_keys, input_values)
+        run_java_command(mut s, cmd)
+    }
+}

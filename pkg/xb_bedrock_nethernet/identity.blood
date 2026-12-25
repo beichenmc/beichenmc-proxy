@@ -1,0 +1,729 @@
+/// Bedrock NetherNet SDP `a=identity:` verification and signing.
+///
+/// Verifies self-signed ES384 transport identities, Mojang OIDC RS256/ES384
+/// multiplayer tokens against JWKS, and the detached ES384 JWS covering SDP
+/// `a=fingerprint:` lines.  Also signs server SDP answers with the server's
+/// P-384 identity key.
+namespace xb_bedrock_nethernet
+
+const MAX_IDENTITY_B64_LEN: u64 = 16384u64
+const JWT_CLOCK_SKEW_SECS: i64 = 300i64
+const OIDC_ISSUER: str = "https://authorization.franchise.minecraft-services.net"
+const OIDC_AUDIENCE: str = "api://auth-minecraft-services/multiplayer"
+
+const P384_SPKI_PREFIX: [u8; 23] = [
+    0x30u8, 0x76u8, 0x30u8, 0x10u8, 0x06u8, 0x07u8, 0x2Au8, 0x86u8,
+    0x48u8, 0xCEu8, 0x3Du8, 0x02u8, 0x01u8, 0x06u8, 0x05u8, 0x2Bu8,
+    0x81u8, 0x04u8, 0x00u8, 0x22u8, 0x03u8, 0x62u8, 0x00u8,
+]
+
+pub struct VerifiedIdentity {
+    pub cpk_spki_b64: str,
+    pub xuid: str,
+}
+
+pub struct JwkEntry {
+    pub kid: str,
+    pub kty: str,
+    pub n: str,
+    pub e: str,
+    pub x: str,
+    pub y: str,
+    pub x5u: str,
+}
+
+pub struct JwksKeySet {
+    pub keys: Vec<JwkEntry>,
+}
+
+pub struct Fingerprints {
+    pub algs: Vec<str>,
+    pub digests: Vec<str>,
+}
+
+struct Assertion {
+    token: str,
+    fingerprints: str,
+}
+
+priv fn jkind(c: std.json.Cursor) -> std.json.Kind {
+    try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => std.json.Kind.Null,
+    }
+}
+
+priv fn jstr(c: std.json.Cursor, key: str) -> str {
+    let v: Option<str> = try {
+        c.opt_str(key)?
+    } catch {
+        std.json.Bad { .. } => return "",
+    }
+    v ?? ""
+}
+
+priv fn jopt_i64(c: std.json.Cursor, key: str) -> Option<i64> {
+    try {
+        c.opt_i64(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn check_timestamps(exp: Option<i64>, nbf: Option<i64>, now_secs: i64) -> bool {
+    let .Some(e) = exp else { return false }
+    if e < now_secs - JWT_CLOCK_SKEW_SECS {
+        return false
+    }
+    if nbf is .Some(n) {
+        if n > now_secs + JWT_CLOCK_SKEW_SECS {
+            return false
+        }
+    }
+    true
+}
+
+pub fn p384_spki_from_xy(x: [u8], y: [u8]) -> Option<Vec<u8>> {
+    if x.len() != 48u64 || y.len() != 48u64 {
+        return .None
+    }
+    let out = Vec.with_capacity(120u64)
+    out.push_bytes(P384_SPKI_PREFIX)
+    out.push(0x04u8)
+    out.push_bytes(x)
+    out.push_bytes(y)
+    .Some(out)
+}
+
+pub fn p384_spki_from_sec1(sec1: [u8]) -> Option<Vec<u8>> {
+    if sec1.len() != 97u64 || sec1[0] != 0x04u8 {
+        return .None
+    }
+    let out = Vec.with_capacity(120u64)
+    out.push_bytes(P384_SPKI_PREFIX)
+    out.push_bytes(sec1)
+    .Some(out)
+}
+
+pub fn p384_spki_from_b64(s: str) -> Option<Vec<u8>> {
+    let .Some(der) = b64_decode_any(s) else { return .None }
+    if der.len() == 120u64 && bytes_eq(der[0u64..23u64], P384_SPKI_PREFIX) {
+        return .Some(der)
+    }
+    if der.len() == 97u64 && der[0] == 0x04u8 {
+        return p384_spki_from_sec1(der.view_of())
+    }
+    .None
+}
+
+priv fn der_read_len(sig: [u8], idx: u64, limit: u64) -> Option<(u64, u64)> {
+    if idx >= limit {
+        return .None
+    }
+    let b = sig[idx]
+    if (b & 0x80u8) == 0u8 {
+        return .Some((b.to_u64(), idx + 1u64))
+    }
+    let n = (b & 0x7Fu8).to_u64()
+    if n == 0u64 || n > 2u64 || idx + 1u64 + n > limit {
+        return .None
+    }
+    let v: u64 = 0u64
+    for i in 0..n {
+        v = (v << 8u64) | sig[idx + 1u64 + i].to_u64()
+    }
+    .Some((v, idx + 1u64 + n))
+}
+
+pub fn normalize_es384_sig(sig: [u8]) -> Option<Vec<u8>> {
+    if sig.len() == 96u64 {
+        let raw = Vec.with_capacity(96u64)
+        raw.push_bytes(sig)
+        return .Some(raw)
+    }
+    if sig.len() < 8u64 || sig[0] != 0x30u8 {
+        return .None
+    }
+    let len_opt = der_read_len(sig, 1u64, sig.len())
+    let .Some(len_pair) = len_opt else { return .None }
+    let (content_len, after_len) = len_pair
+    let end = after_len + content_len
+    if end > sig.len() {
+        return .None
+    }
+    let pos = after_len
+    if pos + 2u64 > end || sig[pos] != 0x02u8 {
+        return .None
+    }
+    let r_opt = der_read_len(sig, pos + 1u64, end)
+    let .Some(r_pair) = r_opt else { return .None }
+    let (r_len, r_start) = r_pair
+    let r_end = r_start + r_len
+    if r_end > end || r_end + 2u64 > end || sig[r_end] != 0x02u8 {
+        return .None
+    }
+    let s_opt = der_read_len(sig, r_end + 1u64, end)
+    let .Some(s_pair) = s_opt else { return .None }
+    let (s_len, s_start) = s_pair
+    let s_end = s_start + s_len
+    if s_end > end {
+        return .None
+    }
+    let raw = Vec.with_capacity(96u64)
+    let rv = sig[r_start..r_end]
+    let r_off: u64 = 0u64
+    while r_off + 1u64 < rv.len() && rv[r_off] == 0u8 {
+        r_off += 1u64
+    }
+    let r_trim = rv[r_off..rv.len()]
+    if r_trim.len() > 48u64 {
+        return .None
+    }
+    for _ in 0..(48u64 - r_trim.len()) {
+        raw.push(0u8)
+    }
+    raw.push_bytes(r_trim)
+    let sv = sig[s_start..s_end]
+    let s_off: u64 = 0u64
+    while s_off + 1u64 < sv.len() && sv[s_off] == 0u8 {
+        s_off += 1u64
+    }
+    let s_trim = sv[s_off..sv.len()]
+    if s_trim.len() > 48u64 {
+        return .None
+    }
+    for _ in 0..(48u64 - s_trim.len()) {
+        raw.push(0u8)
+    }
+    raw.push_bytes(s_trim)
+    .Some(raw)
+}
+
+priv fn jwt_signing_input(h: str, p: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(h.len() + p.len() + 1u64)
+    b.push_str(h)
+    b.push_byte(46u8)
+    b.push_str(p)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn parse_assertion(c: std.json.Cursor) -> Result<Assertion, str> {
+    let k = jkind(c)
+    if k is .Str {
+        let s = try {
+            c.as_str()?
+        } catch {
+            std.json.Bad { .. } => return .Err("invalid a=identity assertion JSON string"),
+        }
+        let bytes = std.bytes.of_str(s)
+        let obj = std.json.Cursor.new(bytes.view_of())
+        let token = jstr(obj, "token")
+        let fps = jstr(obj, "fingerprints")
+        if token.len() == 0u64 || fps.len() == 0u64 {
+            return .Err("a=identity assertion missing token or fingerprints")
+        }
+        return .Ok(Assertion { token: token, fingerprints: fps })
+    }
+    if k is .Object {
+        let token = jstr(c, "token")
+        let fps = jstr(c, "fingerprints")
+        if token.len() == 0u64 || fps.len() == 0u64 {
+            return .Err("a=identity assertion missing token or fingerprints")
+        }
+        return .Ok(Assertion { token: token, fingerprints: fps })
+    }
+    .Err("a=identity assertion must be a JSON string or object")
+}
+
+priv fn aud_contains(c: std.json.Cursor, want: str) -> bool {
+    let k = jkind(c)
+    if k is .Str {
+        let s = try {
+            c.as_str()?
+        } catch {
+            std.json.Bad { .. } => return false,
+        }
+        return s == want
+    }
+    if k is .Array {
+        let it = c
+        loop {
+            let el_opt: Option<std.json.Cursor> = try {
+                std.json.Cursor.next_elem(mut it)?
+            } catch {
+                std.json.Bad { .. } => return false,
+            }
+            let .Some(el) = el_opt else { break }
+            if jkind(el) is .Str {
+                let s = try {
+                    el.as_str()?
+                } catch {
+                    std.json.Bad { .. } => continue,
+                }
+                if s == want {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    false
+}
+
+pub fn parse_jwks(json: [u8]) -> Option<JwksKeySet> {
+    let root = std.json.Cursor.new(json)
+    if !(jkind(root) is .Object) {
+        return .None
+    }
+    let keys_cur = try {
+        root.field("keys")?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !(jkind(keys_cur) is .Array) {
+        return .None
+    }
+    let keys: Vec<JwkEntry> = Vec.new()
+    let it = keys_cur
+    loop {
+        let el_opt: Option<std.json.Cursor> = try {
+            std.json.Cursor.next_elem(mut it)?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let .Some(el) = el_opt else { break }
+        if !(jkind(el) is .Object) {
+            return .None
+        }
+        keys.push(JwkEntry {
+            kid: jstr(el, "kid"),
+            kty: jstr(el, "kty"),
+            n: jstr(el, "n"),
+            e: jstr(el, "e"),
+            x: jstr(el, "x"),
+            y: jstr(el, "y"),
+            x5u: jstr(el, "x5u"),
+        })
+        if keys.len() > 64u64 {
+            return .None
+        }
+    }
+    .Some(JwksKeySet { keys: keys })
+}
+
+priv fn trim_end_slash(s: str) -> str {
+    let end = s.len()
+    loop {
+        if end == 0u64 || s.byte(end - 1u64) != 47u8 {
+            break
+        }
+        end -= 1u64
+    }
+    s[0u64..end]
+}
+
+priv fn uppercase_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn extract_fingerprints(sdp: str) -> Fingerprints {
+    let algs: Vec<str> = Vec.new()
+    let digests: Vec<str> = Vec.new()
+    for line in std.text.split(sdp, "\n") {
+        let t = line.trim()
+        if t.starts_with("a=fingerprint:") {
+            let rest = t[14u64..t.len()]
+            let pair: Option<std.text.Pair> = try {
+                .Some(std.text.split_once(rest, " ")?)
+            } catch {
+                NotFound { .. } => .None,
+            }
+            if pair is .Some(p) {
+                if algs.len() < 16u64 {
+                    algs.push(p.before.trim().clone())
+                    digests.push(p.after.trim().clone())
+                }
+            }
+        }
+    }
+    Fingerprints { algs: algs, digests: digests }
+}
+
+priv fn canonical_fingerprints_json(fps: Fingerprints, upper: bool) -> str {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("{\"fingerprint\":[")
+    for i in 0..fps.algs.len() {
+        if i != 0u64 {
+            b.push_byte(44u8)
+        }
+        b.push_str("{\"algorithm\":\"")
+        b.push_str(json_escape(fps.algs[i]))
+        b.push_str("\",\"digest\":\"")
+        let d = if upper { uppercase_ascii(fps.digests[i]) } else { fps.digests[i].clone() }
+        b.push_str(json_escape(d))
+        b.push_str("\"}")
+    }
+    b.push_str("]}")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn verify_fp_jws(cpk_der: [u8], fp_h: str, fp_json: str, fp_sig_raw: [u8]) -> bool needs { xb_ossl.Ossl } {
+    let jb = json_bytes(fp_json)
+    let payload_b64 = b64url_nopad(jb.view_of())
+    let signing_input = jwt_signing_input(fp_h, payload_b64)
+    let input_bytes = std.bytes.of_str(signing_input)
+    xb_ossl.es384_verify(cpk_der, input_bytes.view_of(), fp_sig_raw)
+}
+
+priv fn json_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+pub fn verify_sdp_client_identity(
+    sdp: str,
+    require_identity: bool,
+    now_secs: i64,
+    jwks: Option<JwksKeySet>,
+) -> Result<Option<VerifiedIdentity>, str> needs { xb_ossl.Ossl } {
+    let id_b64: Option<str> = .None
+    let count: u64 = 0u64
+    for line in std.text.split(sdp, "\n") {
+        let t = line.trim()
+        if t.starts_with("a=identity:") {
+            count += 1u64
+            id_b64 = .Some(t[11u64..t.len()].trim().clone())
+        }
+    }
+    if count == 0u64 {
+        if require_identity {
+            return .Err("missing required SDP a=identity attribute")
+        }
+        return .Ok(.None)
+    }
+    if count > 1u64 {
+        return .Err("multiple a=identity attributes in SDP offer")
+    }
+    let .Some(idb) = id_b64 else { return .Err("invalid a=identity") }
+    if idb.len() == 0u64 || idb.len() > MAX_IDENTITY_B64_LEN {
+        return .Err("invalid a=identity base64 length")
+    }
+    let .Some(raw) = b64_decode_any(idb) else { return .Err("invalid base64 in SDP a=identity") }
+    let root = std.json.Cursor.new(raw.view_of())
+    if !(jkind(root) is .Object) {
+        return .Err("invalid JSON in SDP a=identity")
+    }
+    let idp = try {
+        root.field("idp")?
+    } catch {
+        std.json.Bad { .. } => return .Err("a=identity missing idp"),
+    }
+    if jstr(idp, "protocol") != "default" {
+        return .Err("unsupported a=identity idp.protocol")
+    }
+    let assertion_cur = try {
+        root.field("assertion")?
+    } catch {
+        std.json.Bad { .. } => return .Err("a=identity missing assertion"),
+    }
+    let assertion = parse_assertion(assertion_cur)?
+
+    let .Some(parts) = split_jwt(assertion.token) else { return .Err("a=identity token is not a JWT") }
+    if parts[2].len() == 0u64 {
+        return .Err("unsigned a=identity token rejected")
+    }
+    let .Some(h_bytes) = b64_decode_any(parts[0]) else { return .Err("invalid a=identity token JWT header") }
+    let hdr = std.json.Cursor.new(h_bytes.view_of())
+    if !(jkind(hdr) is .Object) {
+        return .Err("invalid a=identity token JWT header")
+    }
+    let alg = jstr(hdr, "alg")
+    let x5u = jstr(hdr, "x5u")
+    let kid = jstr(hdr, "kid")
+    let .Some(sig_bytes) = b64_decode_any(parts[2]) else { return .Err("invalid a=identity token signature") }
+    let input = jwt_signing_input(parts[0], parts[1])
+    let input_bytes = std.bytes.of_str(input)
+
+    let cpk_der: Vec<u8> = Vec.new()
+    let xuid: str = ""
+    let use_oidc = alg == "RS256" || (alg == "ES384" && kid.len() > 0u64 && jwks.is_some())
+
+    if use_oidc {
+        let .Some(ks) = jwks else {
+            return .Err("OIDC a=identity token requires JWKS key set for verification")
+        }
+        let found = false
+        let kty = ""
+        let n_b64 = ""
+        let e_b64 = ""
+        let x_b64 = ""
+        let y_b64 = ""
+        let kx5u = ""
+        for i in 0..ks.keys.len() {
+            if ks.keys[i].kid == kid {
+                found = true
+                kty = ks.keys[i].kty.clone()
+                n_b64 = ks.keys[i].n.clone()
+                e_b64 = ks.keys[i].e.clone()
+                x_b64 = ks.keys[i].x.clone()
+                y_b64 = ks.keys[i].y.clone()
+                kx5u = ks.keys[i].x5u.clone()
+                break
+            }
+        }
+        if !found {
+            return .Err("OIDC JWT kid not found in JWKS")
+        }
+        if alg == "RS256" {
+            if kty != "RSA" || n_b64.len() == 0u64 || e_b64.len() == 0u64 {
+                return .Err("JWKS key is not a valid RSA key for RS256")
+            }
+            let .Some(n) = b64_decode_any(n_b64) else { return .Err("invalid RSA modulus in JWKS") }
+            let .Some(e) = b64_decode_any(e_b64) else { return .Err("invalid RSA exponent in JWKS") }
+            if !xb_ossl.rs256_verify(n.view_of(), e.view_of(), input_bytes.view_of(), sig_bytes.view_of()) {
+                return .Err("OIDC RS256 signature verification failed")
+            }
+        } else if alg == "ES384" {
+            let der_opt: Option<Vec<u8>> = if kx5u.len() > 0u64 {
+                p384_spki_from_b64(kx5u)
+            } else {
+                let .Some(xb) = b64_decode_any(x_b64) else { return .Err("invalid P-384 JWK x coordinate") }
+                let .Some(yb) = b64_decode_any(y_b64) else { return .Err("invalid P-384 JWK y coordinate") }
+                p384_spki_from_xy(xb.view_of(), yb.view_of())
+            }
+            let .Some(der) = der_opt else { return .Err("invalid P-384 JWK key") }
+            let .Some(raw_sig) = normalize_es384_sig(sig_bytes.view_of()) else { return .Err("invalid ES384 OIDC signature") }
+            if !xb_ossl.es384_verify(der.view_of(), input_bytes.view_of(), raw_sig.view_of()) {
+                return .Err("OIDC ES384 signature verification failed")
+            }
+        } else {
+            return .Err("unsupported OIDC MultiplayerToken algorithm")
+        }
+
+        let .Some(p_bytes) = b64_decode_any(parts[1]) else { return .Err("invalid OIDC payload") }
+        let payload = std.json.Cursor.new(p_bytes.view_of())
+        if !(jkind(payload) is .Object) {
+            return .Err("invalid OIDC payload JSON")
+        }
+        if trim_end_slash(jstr(payload, "iss")) != OIDC_ISSUER {
+            return .Err("OIDC MultiplayerToken issuer mismatch")
+        }
+        let aud_opt: Option<std.json.Cursor> = try {
+            payload.opt_field("aud")?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let aud_ok = match aud_opt {
+            .Some(a) => aud_contains(a, OIDC_AUDIENCE),
+            .None => false,
+        }
+        if !aud_ok {
+            return .Err("OIDC MultiplayerToken missing expected audience")
+        }
+        let exp = jopt_i64(payload, "exp")
+        let nbf = jopt_i64(payload, "nbf")
+        if !check_timestamps(exp, nbf, now_secs) {
+            return .Err("OIDC MultiplayerToken timestamp invalid")
+        }
+        let xname = jstr(payload, "xname")
+        let xid = jstr(payload, "xid")
+        let cpk_b64 = jstr(payload, "cpk")
+        if xname.len() == 0u64 || xid.len() == 0u64 || cpk_b64.len() == 0u64 {
+            return .Err("OIDC MultiplayerToken missing xname/xid/cpk")
+        }
+        let .Some(der) = p384_spki_from_b64(cpk_b64) else {
+            return .Err("invalid cpk SPKI public key in OIDC token")
+        }
+        cpk_der = der
+        xuid = xid
+    } else if alg == "ES384" {
+        let .Some(p_bytes) = b64_decode_any(parts[1]) else { return .Err("invalid a=identity token claims JSON") }
+        let payload = std.json.Cursor.new(p_bytes.view_of())
+        if !(jkind(payload) is .Object) {
+            return .Err("invalid a=identity token claims JSON")
+        }
+        let exp = jopt_i64(payload, "exp")
+        let nbf = jopt_i64(payload, "nbf")
+        if !check_timestamps(exp, nbf, now_secs) {
+            return .Err("a=identity token timestamp invalid")
+        }
+        let cpk_opt: Option<std.json.Cursor> = try {
+            payload.opt_field("cpk")?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(cpk_cur) = cpk_opt else { return .Err("a=identity token missing cpk") }
+        let cpk_kind = jkind(cpk_cur)
+        let der_opt: Option<Vec<u8>> = if cpk_kind is .Str {
+            let s = try { cpk_cur.as_str()? } catch { std.json.Bad { .. } => return .Err("invalid cpk string") }
+            p384_spki_from_b64(s)
+        } else if cpk_kind is .Object {
+            if jstr(cpk_cur, "kty") != "EC" || jstr(cpk_cur, "crv") != "P-384" {
+                return .Err("unsupported cpk JWK key type/curve")
+            }
+            let .Some(xb) = b64_decode_any(jstr(cpk_cur, "x")) else { return .Err("invalid cpk JWK x") }
+            let .Some(yb) = b64_decode_any(jstr(cpk_cur, "y")) else { return .Err("invalid cpk JWK y") }
+            p384_spki_from_xy(xb.view_of(), yb.view_of())
+        } else {
+            return .Err("identity token cpk claim must be a base64 SPKI string or P-384 JWK object")
+        }
+        let .Some(der) = der_opt else { return .Err("invalid cpk P-384 SPKI public key") }
+        if x5u.len() > 0u64 {
+            let .Some(x5u_der) = p384_spki_from_b64(x5u) else {
+                return .Err("invalid a=identity token header x5u")
+            }
+            if !bytes_eq(x5u_der.view_of(), der.view_of()) {
+                return .Err("a=identity token header x5u does not match cpk claim")
+            }
+        }
+        let .Some(raw_sig) = normalize_es384_sig(sig_bytes.view_of()) else { return .Err("invalid ES384 signature encoding") }
+        if !xb_ossl.es384_verify(der.view_of(), input_bytes.view_of(), raw_sig.view_of()) {
+            return .Err("a=identity self-signed ES384 token signature verification failed")
+        }
+        cpk_der = der
+    } else {
+        return .Err("unsupported a=identity token algorithm")
+    }
+
+    let fps = extract_fingerprints(sdp)
+    if fps.algs.len() == 0u64 {
+        return .Err("SDP offer with a=identity is missing a=fingerprint lines")
+    }
+    let .Some(fp_parts) = split_jwt(assertion.fingerprints) else { return .Err("invalid a=identity fingerprints JWS") }
+    if fp_parts[1].len() != 0u64 {
+        return .Err("a=identity fingerprints JWS must be detached")
+    }
+    if fp_parts[2].len() == 0u64 {
+        return .Err("a=identity fingerprints JWS missing signature")
+    }
+    let .Some(fp_h_bytes) = b64_decode_any(fp_parts[0]) else { return .Err("invalid a=identity fingerprints header") }
+    let fp_hdr = std.json.Cursor.new(fp_h_bytes.view_of())
+    if !(jkind(fp_hdr) is .Object) || jstr(fp_hdr, "alg") != "ES384" {
+        return .Err("unsupported a=identity fingerprints algorithm")
+    }
+    let .Some(fp_sig_bytes) = b64_decode_any(fp_parts[2]) else { return .Err("invalid a=identity fingerprints signature") }
+    let .Some(fp_sig_raw) = normalize_es384_sig(fp_sig_bytes.view_of()) else { return .Err("invalid ES384 fingerprints signature") }
+    let exact_json = canonical_fingerprints_json(fps, false)
+    if !verify_fp_jws(cpk_der.view_of(), fp_parts[0], exact_json, fp_sig_raw.view_of()) {
+        let upper_json = canonical_fingerprints_json(fps, true)
+        if !verify_fp_jws(cpk_der.view_of(), fp_parts[0], upper_json, fp_sig_raw.view_of()) {
+            return .Err("a=identity fingerprints detached JWS signature mismatch")
+        }
+    }
+    .Ok(.Some(VerifiedIdentity {
+        cpk_spki_b64: b64std(cpk_der.view_of()),
+        xuid: xuid,
+    }))
+}
+
+pub fn sign_sdp_answer_with_identity(key: u64, sdp_answer: str, now_secs: i64) -> Option<str> needs { xb_ossl.Ossl } {
+    if key == 0u64 {
+        return .None
+    }
+    let fps = extract_fingerprints(sdp_answer)
+    if fps.algs.len() == 0u64 {
+        return .Some(sdp_answer.clone())
+    }
+    let fp_json = canonical_fingerprints_json(fps, false)
+    let fphb = json_bytes("{\"alg\":\"ES384\"}")
+    let fp_hdr_b64 = b64url_nopad(fphb.view_of())
+    let fpjb = json_bytes(fp_json)
+    let fp_payload_b64 = b64url_nopad(fpjb.view_of())
+    let fp_signing_input = jwt_signing_input(fp_hdr_b64, fp_payload_b64)
+    let fp_input_bytes = std.bytes.of_str(fp_signing_input)
+    let .Some(fp_sig) = xb_ossl.es384_sign(key, fp_input_bytes.view_of()) else { return .None }
+    // Detached JWS form is h..sig.
+    let detached_b = std.bytes.Bytes.with_capacity(fp_hdr_b64.len() + fp_sig.len() * 2u64)
+    detached_b.push_str(fp_hdr_b64)
+    detached_b.push_str("..")
+    detached_b.push_str(b64url_nopad(fp_sig.view_of()))
+    let detached_jws = std.bytes.Bytes.into_str_lossy(move detached_b)
+
+    let .Some(der) = xb_ossl.public_der(key) else { return .None }
+    let x5u = b64std(der.view_of())
+    let .Some(coords) = xb_ossl.p384_coords(key) else { return .None }
+    if coords.len() != 96u64 {
+        return .None
+    }
+    let x_b64 = b64url_nopad(coords.view_range(0u64, 48u64))
+    let y_b64 = b64url_nopad(coords.view_range(48u64, 96u64))
+
+    let hdr_b = std.bytes.Bytes.with_capacity(64u64 + x5u.len())
+    hdr_b.push_str("{\"alg\":\"ES384\",\"x5u\":\"")
+    hdr_b.push_str(json_escape(x5u))
+    hdr_b.push_str("\"}")
+    let hdr = std.bytes.Bytes.into_str_lossy(move hdr_b)
+
+    let claims_b = std.bytes.Bytes.with_capacity(256u64)
+    claims_b.push_str("{\"exp\":")
+    claims_b.push_i64(now_secs + 60i64)
+    claims_b.push_str(",\"iat\":")
+    claims_b.push_i64(now_secs)
+    claims_b.push_str(",\"cpk\":{\"kty\":\"EC\",\"crv\":\"P-384\",\"x\":\"")
+    claims_b.push_str(x_b64)
+    claims_b.push_str("\",\"y\":\"")
+    claims_b.push_str(y_b64)
+    claims_b.push_str("\"}}")
+    let claims = std.bytes.Bytes.into_str_lossy(move claims_b)
+
+    let thb = json_bytes(hdr)
+    let tok_hdr_b64 = b64url_nopad(thb.view_of())
+    let tpb = json_bytes(claims)
+    let tok_payload_b64 = b64url_nopad(tpb.view_of())
+    let tok_signing_input = jwt_signing_input(tok_hdr_b64, tok_payload_b64)
+    let tok_input_bytes = std.bytes.of_str(tok_signing_input)
+    let .Some(tok_sig) = xb_ossl.es384_sign(key, tok_input_bytes.view_of()) else { return .None }
+    let token_b = std.bytes.Bytes.with_capacity(tok_signing_input.len() + tok_sig.len() * 2u64)
+    token_b.push_str(tok_signing_input)
+    token_b.push_byte(46u8)
+    token_b.push_str(b64url_nopad(tok_sig.view_of()))
+    let token = std.bytes.Bytes.into_str_lossy(move token_b)
+
+    let assertion_b = std.bytes.Bytes.with_capacity(detached_jws.len() + token.len() + 64u64)
+    assertion_b.push_str("{\"fingerprints\":\"")
+    assertion_b.push_str(json_escape(detached_jws))
+    assertion_b.push_str("\",\"token\":\"")
+    assertion_b.push_str(json_escape(token))
+    assertion_b.push_str("\"}")
+    let assertion_str = std.bytes.Bytes.into_str_lossy(move assertion_b)
+
+    let remote_b = std.bytes.Bytes.with_capacity(assertion_str.len() + 128u64)
+    remote_b.push_str("{\"assertion\":\"")
+    remote_b.push_str(json_escape(assertion_str))
+    remote_b.push_str("\",\"idp\":{\"domain\":\"self\",\"protocol\":\"default\"}}")
+    let remote_identity = std.bytes.Bytes.into_str_lossy(move remote_b)
+    let rib = json_bytes(remote_identity)
+    let identity_b64 = b64std(rib.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(sdp_answer.len() + identity_b64.len() + 32u64)
+    let inserted = false
+    for line in std.text.split(sdp_answer, "\n") {
+        let l = line.trim_end()
+        if l.len() == 0u64 {
+            continue
+        }
+        if !inserted && l.starts_with("m=") {
+            out.push_str("a=identity:")
+            out.push_str(identity_b64)
+            out.push_str("\r\n")
+            inserted = true
+        }
+        out.push_str(l)
+        out.push_str("\r\n")
+    }
+    if !inserted {
+        out.push_str("a=identity:")
+        out.push_str(identity_b64)
+        out.push_str("\r\n")
+    }
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}

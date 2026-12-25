@@ -1,0 +1,1816 @@
+/// Bedrock Edition packet codecs for protocol families 944, 2225, and 2259
+/// (1.26.70), including all shared exports and extra server/client packet
+/// builders used by the Geyser bridge.
+namespace xb_bedrock_proto
+
+pub struct ItemStack {
+    pub network_id: i32,
+    pub count: u16,
+    pub metadata: u32,
+    pub block_runtime_id: i32,
+    pub stack_network_id: i32,
+    pub extra_data: Vec<u8>,
+}
+
+pub fn ItemStack.air() -> ItemStack {
+    ItemStack {
+        network_id: 0,
+        count: 0u16,
+        metadata: 0u32,
+        block_runtime_id: 0,
+        stack_network_id: 0,
+        extra_data: [],
+    }
+}
+
+pub fn ItemStack.make(network_id: i32, count: u16, metadata: u32, block_runtime_id: i32) -> ItemStack {
+    ItemStack {
+        network_id,
+        count,
+        metadata,
+        block_runtime_id,
+        stack_network_id: 0,
+        extra_data: [],
+    }
+}
+
+// ============================================================================
+// Shared exports
+// ============================================================================
+
+/// `NetworkSettings` (`0x8F`). 2259+ appends `SCTPRecoveryProfile = Fast (1)`.
+pub fn network_settings(protocol: u32) -> Vec<u8> {
+    network_settings_with(protocol, 0u16, 0u16)
+}
+
+pub fn network_settings_with(protocol: u32, threshold: u16, algo: u16) -> Vec<u8> {
+    let out = packet_with_id(PKT_NETWORK_SETTINGS)
+    out.push_u16_le(threshold)
+    out.push_u16_le(algo)
+    out.push_byte(0u8) // client_throttle_enabled
+    out.push_byte(0u8) // client_throttle_threshold
+    out.push_u32_le(0u32) // client_throttle_scalar = 0.0f32
+    if is_2259(protocol) {
+        out.push_byte(1u8) // SCTPRecoveryProfileFast
+    }
+    finish_packet(move out)
+}
+
+/// `PlayStatus` (`0x02`), big-endian i32 status.
+pub fn play_status(status: i32) -> Vec<u8> {
+    let out = packet_with_id(PKT_PLAY_STATUS)
+    push_i32_be(mut out, status)
+    finish_packet(move out)
+}
+
+/// `ResourcePacksInfo` (`0x06`). 2225+ uses a VarUInt32 texture pack count.
+pub fn resource_packs_info(protocol: u32) -> Vec<u8> {
+    let out = packet_with_id(PKT_RESOURCE_PACKS_INFO)
+    out.push_byte(0u8) // must_accept
+    out.push_byte(0u8) // has_addons
+    out.push_byte(0u8) // has_scripts
+    out.push_byte(0u8) // force_disable_vibrant_visuals
+    push_uuid_nil(mut out) // world_template_uuid
+    push_string(mut out, "") // world_template_version
+    if is_modern_2225(protocol) {
+        push_var_u32(mut out, 0u32)
+    } else {
+        out.push_u16_le(0u16)
+    }
+    finish_packet(move out)
+}
+
+/// `ResourcePackStack` (`0x07`).
+pub fn resource_pack_stack(protocol: u32) -> Vec<u8> {
+    resource_pack_stack_ver(protocol, default_game_version(protocol))
+}
+
+pub fn resource_pack_stack_ver(protocol: u32, game_version: str) -> Vec<u8> {
+    let _ = protocol
+    let out = packet_with_id(PKT_RESOURCE_PACK_STACK)
+    out.push_byte(0u8) // must_accept
+    push_var_u32(mut out, 0u32) // resource pack stack count
+    push_string(mut out, game_version)
+    out.push_u32_le(0u32) // experiments count
+    out.push_byte(0u8) // experiments_previously_toggled
+    out.push_byte(0u8) // has_editor_packs
+    finish_packet(move out)
+}
+
+/// `StartGame` (`0x0B`) with standard server defaults.
+pub fn start_game(protocol: u32, eid: u64, x: f32, y: f32, z: f32) -> Vec<u8> {
+    start_game_full(protocol, eid, x, y, z, 0.0f32, 0.0f32, 0, 0, 1)
+}
+
+/// `StartGame` (`0x0B`) with explicit player gamemode, dimension, rotation and difficulty.
+pub fn start_game_full(
+    protocol: u32,
+    eid: u64,
+    x: f32,
+    y: f32,
+    z: f32,
+    pitch: f32,
+    yaw: f32,
+    gamemode: i32,
+    dimension: i32,
+    difficulty: i32,
+) -> Vec<u8> {
+    if is_modern_2225(protocol) {
+        start_game_v2225(
+            eid,
+            gamemode,
+            1,
+            gamemode,
+            "world",
+            "world",
+            default_game_version(protocol),
+            x,
+            y,
+            z,
+            pitch,
+            yaw,
+            dimension,
+            difficulty,
+        )
+    } else {
+        start_game_v944(
+            eid,
+            gamemode,
+            1,
+            gamemode,
+            "world",
+            "world",
+            default_game_version(protocol),
+            x,
+            y,
+            z,
+            pitch,
+            yaw,
+            dimension,
+            difficulty,
+        )
+    }
+}
+
+/// `Text` (`0x09`) system chat message.
+pub fn text_packet(protocol: u32, message: str) -> Vec<u8> {
+    let msg = if message.is_empty() { " " } else { message }
+    let out = packet_with_id(PKT_TEXT)
+    if is_modern_2225(protocol) {
+        out.push_byte(0u8) // needs_translation
+        out.push_byte(0u8) // category = Raw/System
+        out.push_byte(6u8) // TextType::System
+        push_string(mut out, msg)
+        push_string(mut out, "") // xuid
+        push_string(mut out, "") // platform_chat_id
+        out.push_byte(0u8) // filtered_message = None
+    } else {
+        out.push_byte(6u8) // TextType::System
+        out.push_byte(0u8) // needs_translation
+        push_string(mut out, msg)
+        push_string(mut out, "") // xuid
+        push_string(mut out, "") // platform_chat_id
+        push_string(mut out, "") // filtered_message
+    }
+    finish_packet(move out)
+}
+
+/// `LevelChunk` (`0x3A`) for modern 2225+ clients (dimension 0, no limit,
+/// no blob hashes, client biome update false).
+pub fn level_chunk(x: i32, z: i32, count: u32, data: [u8]) -> Vec<u8> {
+    level_chunk_full(x, z, 0, count, Option.None, data)
+}
+
+/// `LevelChunk` (`0x3A`) for modern 2225+ clients with explicit dimension and
+/// optional sub-chunk request limit (`None` = full inline chunk push).
+pub fn level_chunk_full(
+    x: i32,
+    z: i32,
+    dimension: i32,
+    count: u32,
+    sub_chunk_limit: Option<i32>,
+    data: [u8],
+) -> Vec<u8> {
+    let out = packet_with_id(PKT_LEVEL_CHUNK)
+    push_var_i32(mut out, x)
+    push_var_i32(mut out, z)
+    push_var_i32(mut out, dimension)
+    push_var_u32(mut out, count)
+    match sub_chunk_limit {
+        .Some(limit) => {
+            out.push_byte(1u8)
+            push_var_i32(mut out, limit)
+        },
+        .None => out.push_byte(0u8),
+    }
+    out.push_byte(0u8) // cache_enabled
+    push_var_u32(mut out, 0u32) // blob_hashes count
+    push_bytes(mut out, data)
+    out.push_byte(0u8) // client_biome_update
+    finish_packet(move out)
+}
+
+/// `MovePlayer` (`0x13`) for modern 2225+ clients (Normal mode, tick 0).
+pub fn move_player(
+    eid: u64,
+    x: f32,
+    y: f32,
+    z: f32,
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+) -> Vec<u8> {
+    let out = packet_with_id(PKT_MOVE_PLAYER)
+    push_var_u64(mut out, eid)
+    push_f32_le(mut out, x)
+    push_f32_le(mut out, y)
+    push_f32_le(mut out, z)
+    push_f32_le(mut out, pitch)
+    push_f32_le(mut out, yaw)
+    push_f32_le(mut out, yaw) // head_yaw
+    out.push_byte(0u8) // Normal
+    out.push_byte(if on_ground { 1u8 } else { 0u8 })
+    push_var_u64(mut out, 0u64) // riding_runtime_id
+    out.push_byte(0u8) // teleport data = None
+    push_var_u64(mut out, 0u64) // tick
+    finish_packet(move out)
+}
+
+// ============================================================================
+// StartGame builders
+// ============================================================================
+
+fn start_game_v2225(
+    eid: u64,
+    gamemode: i32,
+    generator: i32,
+    world_gamemode: i32,
+    level_id: str,
+    level_name: str,
+    game_version: str,
+    x: f32,
+    y: f32,
+    z: f32,
+    pitch: f32,
+    yaw: f32,
+    dimension: i32,
+    difficulty: i32,
+) -> Vec<u8> {
+    let out = packet_with_id(PKT_START_GAME)
+    push_var_i64(mut out, eid.to_i64())
+    push_var_u64(mut out, eid)
+    push_var_i32(mut out, gamemode)
+    push_f32_le(mut out, x)
+    push_f32_le(mut out, y)
+    push_f32_le(mut out, z)
+    push_f32_le(mut out, pitch)
+    push_f32_le(mut out, yaw)
+
+    out.push_u64_le(0u64) // seed
+    push_i16_le(mut out, 0i16) // spawn_biome_type
+    push_string(mut out, "plains") // user_defined_biome_name
+    push_var_i32(mut out, dimension)
+    push_var_i32(mut out, generator)
+    push_var_i32(mut out, world_gamemode)
+    out.push_byte(0u8) // hardcore
+    push_var_i32(mut out, difficulty)
+    push_s_block_pos(mut out, x.to_i32(), y.to_i32(), z.to_i32())
+    out.push_byte(0u8) // achievements_disabled
+    push_var_i32(mut out, 0) // editor_world_type
+    out.push_byte(0u8) // created_in_editor
+    out.push_byte(0u8) // exported_from_editor
+    out.push_byte(0u8) // editor_level_migration_version
+    push_var_i32(mut out, -1) // day_cycle_stop_time
+    push_var_u32(mut out, 0u32) // edu_edition_offer
+    out.push_byte(0u8) // edu_features_enabled
+    push_string(mut out, "") // edu_product_uuid
+    push_f32_le(mut out, 0.0f32) // rain_level
+    push_f32_le(mut out, 0.0f32) // lightning_level
+    out.push_byte(0u8) // confirmed_platform_locked
+    out.push_byte(1u8) // multiplayer_game
+    out.push_byte(1u8) // broadcast_to_lan
+    push_var_i32(mut out, 4) // xbl_broadcast_mode
+    push_var_i32(mut out, 4) // platform_broadcast_mode
+    out.push_byte(1u8) // commands_enabled
+    out.push_byte(0u8) // texture_packs_required
+
+    // GameRules: showcoordinates
+    push_var_u32(mut out, 1u32)
+    push_string(mut out, "showcoordinates")
+    out.push_byte(1u8) // editable
+    push_var_u32(mut out, 1u32) // type = bool
+    out.push_byte(1u8)
+
+    out.push_u32_le(0u32) // experiments count
+    out.push_byte(0u8) // experiments_previously_toggled
+    out.push_byte(0u8) // bonus_chest
+    out.push_byte(0u8) // start_with_map
+    out.push_byte(1u8) // default_player_permission = Member
+    push_i32_le(mut out, 4) // server_chunk_tick_range
+    out.push_byte(0u8) // locked_behavior_pack
+    out.push_byte(0u8) // locked_resource_pack
+    out.push_byte(0u8) // from_locked_world_template
+    out.push_byte(0u8) // msa_gamertags_only
+    out.push_byte(0u8) // from_world_template
+    out.push_byte(0u8) // world_template_option_locked
+    out.push_byte(0u8) // only_spawn_v1_villagers
+    out.push_byte(0u8) // persona_disabled
+    out.push_byte(0u8) // custom_skins_disabled
+    out.push_byte(0u8) // emote_chat_muted
+    push_string(mut out, "*") // base_game_version
+    push_i32_le(mut out, 16) // limited_world_width
+    push_i32_le(mut out, 16) // limited_world_depth
+    out.push_byte(0u8) // new_nether
+    push_string(mut out, "") // edu_shared_uri button
+    push_string(mut out, "") // edu_shared_uri link
+    out.push_byte(0u8) // force_experimental_gameplay = None
+    out.push_byte(0u8) // chat_restriction_level
+    out.push_byte(0u8) // disable_player_interactions
+    push_var_i32(mut out, 0) // server_editor_connection_policy
+    out.push_byte(0u8) // allow_anonymous_block_drops_in_editor_worlds
+
+    push_string(mut out, level_id)
+    push_string(mut out, level_name)
+    push_string(mut out, "") // template_content_identity
+    out.push_byte(0u8) // is_trial
+    push_var_i32(mut out, 40) // rewind_history_size
+    out.push_byte(1u8) // server_authoritative_block_breaking
+    push_i64_le(mut out, 0i64) // current_tick
+    push_var_i32(mut out, 0) // enchantment_seed
+    push_var_u32(mut out, 0u32) // custom_blocks count
+    push_string(mut out, "") // multiplayer_correlation_id
+    out.push_byte(1u8) // server_authoritative_inventory
+    push_string(mut out, game_version)
+    push_empty_network_nbt(mut out)
+    out.push_u64_le(0u64) // block_registry_checksum
+    push_uuid_nil(mut out) // world_template_id
+    out.push_byte(0u8) // client_side_generation
+    out.push_byte(1u8) // block_network_ids_hashed
+    out.push_byte(0u8) // server_authoritative_sound
+    out.push_byte(0u8) // server_join_information = None
+    push_string(mut out, "") // server_id
+    push_string(mut out, "") // scenario_id
+    push_string(mut out, "") // world_id
+    push_string(mut out, "") // owner_id
+    finish_packet(move out)
+}
+
+fn start_game_v944(
+    eid: u64,
+    gamemode: i32,
+    generator: i32,
+    world_gamemode: i32,
+    level_id: str,
+    level_name: str,
+    game_version: str,
+    x: f32,
+    y: f32,
+    z: f32,
+    pitch: f32,
+    yaw: f32,
+    dimension: i32,
+    difficulty: i32,
+) -> Vec<u8> {
+    let out = packet_with_id(PKT_START_GAME)
+    push_var_i64(mut out, eid.to_i64())
+    push_var_u64(mut out, eid)
+    push_var_i32(mut out, gamemode)
+    push_f32_le(mut out, x)
+    push_f32_le(mut out, y)
+    push_f32_le(mut out, z)
+    push_f32_le(mut out, pitch)
+    push_f32_le(mut out, yaw)
+
+    out.push_u64_le(0u64) // seed
+    push_i16_le(mut out, 0i16)
+    push_string(mut out, "plains")
+    push_var_i32(mut out, dimension)
+    push_var_i32(mut out, generator)
+    push_var_i32(mut out, world_gamemode)
+    out.push_byte(0u8) // hardcore
+    push_var_i32(mut out, difficulty)
+    push_u_block_pos(mut out, x.to_i32(), y.to_i32(), z.to_i32())
+    out.push_byte(1u8) // achievements_disabled
+    push_var_i32(mut out, 0) // editor_world_type
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    push_var_i32(mut out, -1) // day_cycle_stop_time
+    push_var_i32(mut out, 0) // edu_edition_offer
+    out.push_byte(0u8) // edu_features_enabled
+    push_string(mut out, "")
+    push_f32_le(mut out, 0.0f32)
+    push_f32_le(mut out, 0.0f32)
+    out.push_byte(0u8) // confirmed_platform_locked
+    out.push_byte(1u8) // multiplayer_game
+    out.push_byte(1u8) // broadcast_to_lan
+    push_var_i32(mut out, 4)
+    push_var_i32(mut out, 4)
+    out.push_byte(1u8) // commands_enabled
+    out.push_byte(0u8) // texture_packs_required
+
+    push_var_u32(mut out, 1u32)
+    push_string(mut out, "showcoordinates")
+    out.push_byte(1u8)
+    push_var_u32(mut out, 1u32)
+    out.push_byte(1u8)
+
+    out.push_u32_le(0u32) // experiments count
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    push_var_i32(mut out, 1) // default_player_permission
+    push_i32_le(mut out, 4) // server_chunk_tick_range
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    push_string(mut out, game_version)
+    push_i32_le(mut out, 16)
+    push_i32_le(mut out, 16)
+    out.push_byte(0u8) // new_nether
+    push_string(mut out, "")
+    push_string(mut out, "")
+    out.push_byte(0u8) // force_experimental_gameplay
+    out.push_byte(0u8) // chat_restriction_level
+    out.push_byte(0u8) // disable_player_interactions
+    push_string(mut out, "") // server_id
+    push_string(mut out, "") // world_id
+    push_string(mut out, "") // scenario_id
+    push_string(mut out, "") // owner_id
+
+    push_string(mut out, level_id)
+    push_string(mut out, level_name)
+    push_string(mut out, "") // template_content_identity
+    out.push_byte(0u8) // is_trial
+    push_var_i32(mut out, 40) // rewind_history_size
+    out.push_byte(1u8) // server_authoritative_block_breaking
+    push_i64_le(mut out, 0i64)
+    push_var_i32(mut out, 0) // enchantment_seed
+    push_var_u32(mut out, 0u32) // custom_blocks
+    push_string(mut out, "") // multiplayer_correlation_id
+    out.push_byte(1u8) // server_authoritative_inventory
+    push_string(mut out, game_version)
+    push_empty_network_nbt(mut out)
+    out.push_u64_le(0u64) // block_registry_checksum
+    push_uuid_nil(mut out) // world_template_id
+    out.push_byte(0u8) // client_side_generation
+    out.push_byte(1u8) // block_network_ids_hashed
+    out.push_byte(0u8) // server_authoritative_sound
+    finish_packet(move out)
+}
+
+// ============================================================================
+// Extra server -> client packets
+// ============================================================================
+
+pub fn server_to_client_handshake(jwt: str) -> Vec<u8> {
+    let out = packet_with_id(PKT_SERVER_TO_CLIENT_HANDSHAKE)
+    push_string(mut out, jwt)
+    finish_packet(move out)
+}
+
+pub fn disconnect(reason: str) -> Vec<u8> {
+    let out = packet_with_id(PKT_DISCONNECT)
+    push_var_i32(mut out, 0) // DisconnectFailReason::Unknown
+    push_var_u32(mut out, 0u32) // message skipped selector
+    push_string(mut out, reason)
+    push_string(mut out, reason)
+    finish_packet(move out)
+}
+
+pub fn resource_pack_client_response(status: u32) -> Vec<u8> {
+    let out = packet_with_id(PKT_RESOURCE_PACK_CLIENT_RESPONSE)
+    push_var_u32(mut out, status)
+    finish_packet(move out)
+}
+
+pub fn jigsaw_structure_data_empty() -> Vec<u8> {
+    let out = packet_with_id(PKT_JIGSAW_STRUCTURE_DATA)
+    push_nbt_compound_root(mut out, "")
+    out.push_byte(9u8) // TAG_List processors
+    push_string(mut out, "processors")
+    out.push_byte(10u8)
+    push_var_i32(mut out, 0)
+    out.push_byte(9u8) // TAG_List template_pools
+    push_string(mut out, "template_pools")
+    out.push_byte(10u8)
+    push_var_i32(mut out, 0)
+    out.push_byte(9u8) // TAG_List jigsaws
+    push_string(mut out, "jigsaws")
+    out.push_byte(10u8)
+    push_var_i32(mut out, 0)
+    out.push_byte(9u8) // TAG_List structure_sets
+    push_string(mut out, "structure_sets")
+    out.push_byte(10u8)
+    push_var_i32(mut out, 0)
+    out.push_byte(0u8)
+    finish_packet(move out)
+}
+
+pub fn voxel_shapes_empty() -> Vec<u8> {
+    let out = packet_with_id(PKT_VOXEL_SHAPES)
+    push_var_u32(mut out, 0u32)
+    push_var_u32(mut out, 0u32)
+    out.push_u16_le(0u16)
+    finish_packet(move out)
+}
+
+pub fn biome_definition_list_empty() -> Vec<u8> {
+    let out = packet_with_id(PKT_BIOME_DEFINITION_LIST)
+    push_var_u32(mut out, 0u32)
+    push_var_u32(mut out, 0u32)
+    finish_packet(move out)
+}
+
+pub fn creative_content_empty() -> Vec<u8> {
+    let out = packet_with_id(PKT_CREATIVE_CONTENT)
+    push_var_u32(mut out, 0u32)
+    push_var_u32(mut out, 0u32)
+    finish_packet(move out)
+}
+
+pub fn crafting_data_empty(protocol: u32, clear_recipes: bool) -> Vec<u8> {
+    let out = packet_with_id(PKT_CRAFTING_DATA)
+    if is_modern_2225(protocol) {
+        for _ in 0..8 {
+            push_var_u32(mut out, 0u32)
+        }
+        push_var_u32(mut out, 0u32) // potion type recipes
+        push_var_u32(mut out, 0u32) // potion container change recipes
+        push_var_u32(mut out, 0u32) // material reducers
+    } else {
+        for _ in 0..4 {
+            push_var_u32(mut out, 0u32)
+        }
+    }
+    out.push_byte(if clear_recipes { 1u8 } else { 0u8 })
+    finish_packet(move out)
+}
+
+pub fn item_registry_empty() -> Vec<u8> {
+    let out = packet_with_id(PKT_ITEM_REGISTRY)
+    push_var_u32(mut out, 0u32)
+    finish_packet(move out)
+}
+
+/// `UpdateBlock` (`0x15`). 2225+ uses signed ZigZag BlockPos.
+pub fn update_block(
+    protocol: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+    runtime_id: u32,
+    flags: u32,
+    layer: u32,
+) -> Vec<u8> {
+    let out = packet_with_id(PKT_UPDATE_BLOCK)
+    if is_modern_2225(protocol) {
+        push_s_block_pos(mut out, x, y, z)
+    } else {
+        push_u_block_pos(mut out, x, y, z)
+    }
+    push_var_u32(mut out, runtime_id)
+    push_var_u32(mut out, flags)
+    push_var_u32(mut out, layer)
+    finish_packet(move out)
+}
+
+pub fn chunk_radius_updated(radius: i32) -> Vec<u8> {
+    let out = packet_with_id(PKT_CHUNK_RADIUS_UPDATED)
+    push_var_i32(mut out, radius)
+    finish_packet(move out)
+}
+
+pub fn network_chunk_publisher_update(x: i32, y: i32, z: i32, radius: u32) -> Vec<u8> {
+    let out = packet_with_id(PKT_NETWORK_CHUNK_PUBLISHER_UPDATE)
+    push_s_block_pos(mut out, x, y, z)
+    push_var_u32(mut out, radius)
+    out.push_u32_le(0u32)
+    finish_packet(move out)
+}
+
+pub fn set_time(time: i32) -> Vec<u8> {
+    let out = packet_with_id(PKT_SET_TIME)
+    push_var_i32(mut out, time)
+    finish_packet(move out)
+}
+
+pub fn set_difficulty(difficulty: u32) -> Vec<u8> {
+    let out = packet_with_id(PKT_SET_DIFFICULTY)
+    push_var_u32(mut out, difficulty)
+    finish_packet(move out)
+}
+
+pub fn set_player_game_type(gamemode: i32) -> Vec<u8> {
+    let out = packet_with_id(PKT_SET_PLAYER_GAME_TYPE)
+    push_var_i32(mut out, gamemode)
+    finish_packet(move out)
+}
+
+pub fn change_dimension(dimension: i32, x: f32, y: f32, z: f32, respawn: bool) -> Vec<u8> {
+    let out = packet_with_id(PKT_CHANGE_DIMENSION)
+    push_var_i32(mut out, dimension)
+    push_f32_le(mut out, x)
+    push_f32_le(mut out, y)
+    push_f32_le(mut out, z)
+    out.push_byte(if respawn { 1u8 } else { 0u8 })
+    out.push_byte(0u8) // loading screen id = None
+    finish_packet(move out)
+}
+
+pub fn set_local_player_as_initialized(runtime_id: u64) -> Vec<u8> {
+    let out = packet_with_id(PKT_SET_LOCAL_PLAYER_AS_INITIALIZED)
+    push_var_u64(mut out, runtime_id)
+    finish_packet(move out)
+}
+
+pub fn network_stack_latency(timestamp: u64, from_server: bool) -> Vec<u8> {
+    let out = packet_with_id(PKT_NETWORK_STACK_LATENCY)
+    out.push_u64_le(timestamp)
+    out.push_byte(if from_server { 1u8 } else { 0u8 })
+    finish_packet(move out)
+}
+
+pub fn remove_actor(unique_id: i64) -> Vec<u8> {
+    let out = packet_with_id(PKT_REMOVE_ACTOR)
+    push_var_i64(mut out, unique_id)
+    finish_packet(move out)
+}
+
+/// `TakeItemActor` (`0x11`) pickup animation.
+pub fn take_item_actor(item_runtime_id: u64, taker_runtime_id: u64) -> Vec<u8> {
+    let out = packet_with_id(PKT_TAKE_ITEM_ACTOR)
+    push_var_u64(mut out, item_runtime_id)
+    push_var_u64(mut out, taker_runtime_id)
+    finish_packet(move out)
+}
+
+/// `MobEffect` (`0x1C`) add/modify/remove status effect (`event_id`: 1=Add, 2=Modify, 3=Remove).
+pub fn mob_effect(
+    runtime_id: u64,
+    event_id: u8,
+    effect_id: i32,
+    amplifier: i32,
+    particles: bool,
+    duration_ticks: i32,
+    tick: u64,
+    ambient: bool,
+) -> Vec<u8> {
+    let out = packet_with_id(PKT_MOB_EFFECT)
+    push_var_u64(mut out, runtime_id)
+    out.push_byte(event_id)
+    push_var_i32(mut out, effect_id)
+    push_var_i32(mut out, amplifier)
+    out.push_byte(if particles { 1u8 } else { 0u8 })
+    push_var_i32(mut out, duration_ticks)
+    push_var_u64(mut out, tick)
+    out.push_byte(if ambient { 1u8 } else { 0u8 })
+    finish_packet(move out)
+}
+
+pub fn add_actor(
+    protocol: u32,
+    unique_id: i64,
+    runtime_id: u64,
+    entity_type: str,
+    x: f32,
+    y: f32,
+    z: f32,
+    yaw: f32,
+    pitch: f32,
+) -> Vec<u8> {
+    let out = packet_with_id(PKT_ADD_ACTOR)
+    push_var_i64(mut out, unique_id)
+    push_var_u64(mut out, runtime_id)
+    push_string(mut out, entity_type)
+    push_f32_le(mut out, x)
+    push_f32_le(mut out, y)
+    push_f32_le(mut out, z)
+    push_f32_le(mut out, 0.0f32) // velocity x
+    push_f32_le(mut out, 0.0f32) // velocity y
+    push_f32_le(mut out, 0.0f32) // velocity z
+    push_f32_le(mut out, pitch)
+    push_f32_le(mut out, yaw)
+    push_f32_le(mut out, yaw) // head_yaw
+    push_f32_le(mut out, yaw) // body_yaw
+    push_var_u32(mut out, 0u32) // attributes
+    push_var_u32(mut out, 0u32) // metadata
+    push_var_u32(mut out, 0u32) // int properties
+    push_var_u32(mut out, 0u32) // float properties
+    push_var_u32(mut out, 0u32) // entity links
+    if is_modern_2225(protocol) {
+        out.push_byte(0u8) // passenger_of_block = None
+    }
+    finish_packet(move out)
+}
+
+pub fn add_player(
+    protocol: u32,
+    uuid: [u8],
+    username: str,
+    runtime_id: u64,
+    x: f32,
+    y: f32,
+    z: f32,
+    yaw: f32,
+    pitch: f32,
+    held_item: ItemStack,
+) -> Vec<u8> {
+    let out = packet_with_id(PKT_ADD_PLAYER)
+    push_uuid_from_bytes(mut out, uuid)
+    push_string(mut out, username)
+    push_var_u64(mut out, runtime_id)
+    push_string(mut out, "") // platform_chat_id
+    push_f32_le(mut out, x)
+    push_f32_le(mut out, y)
+    push_f32_le(mut out, z)
+    push_f32_le(mut out, 0.0f32)
+    push_f32_le(mut out, 0.0f32)
+    push_f32_le(mut out, 0.0f32)
+    push_f32_le(mut out, pitch)
+    push_f32_le(mut out, yaw)
+    push_f32_le(mut out, yaw)
+    if is_modern_2225(protocol) {
+        push_item_instance_v2225(mut out, held_item)
+    } else {
+        push_item_stack_old(mut out, held_item)
+    }
+    push_var_i32(mut out, 0) // game_type
+    push_var_u32(mut out, 0u32) // metadata
+    push_var_u32(mut out, 0u32) // int properties
+    push_var_u32(mut out, 0u32) // float properties
+    push_i64_le(mut out, runtime_id.to_i64()) // abilities entity_unique_id
+    out.push_byte(1u8) // player_permission Member
+    out.push_byte(0u8) // command_permission Normal
+    out.push_byte(0u8) // ability_layers
+    push_var_u32(mut out, 0u32) // entity links
+    push_string(mut out, "") // device_id
+    push_i32_le(mut out, 0) // build_platform
+    finish_packet(move out)
+}
+
+pub fn inventory_content(
+    protocol: u32,
+    window_id: u32,
+    items: [ItemStack],
+) -> Vec<u8> {
+    let out = packet_with_id(PKT_INVENTORY_CONTENT)
+    push_var_u32(mut out, window_id)
+    push_var_u32(mut out, items.len().to_u32())
+    for i in 0..items.len() {
+        if is_modern_2225(protocol) {
+            push_item_instance_v2225(mut out, items[i])
+        } else {
+            push_item_stack_old(mut out, items[i])
+        }
+    }
+    if is_modern_2225(protocol) {
+        out.push_byte(container_id_for_window(window_id))
+        out.push_byte(0u8) // dynamic_id = None
+        push_item_instance_v2225(mut out, ItemStack.air())
+    } else {
+        push_var_u32(mut out, 0u32) // container_name_id
+        push_item_stack_old(mut out, ItemStack.air())
+    }
+    finish_packet(move out)
+}
+
+pub fn inventory_slot(
+    protocol: u32,
+    window_id: u32,
+    slot: u32,
+    item: ItemStack,
+) -> Vec<u8> {
+    let out = packet_with_id(PKT_INVENTORY_SLOT)
+    push_var_u32(mut out, window_id)
+    push_var_u32(mut out, slot)
+    if is_modern_2225(protocol) {
+        out.push_byte(1u8) // container = Some
+        out.push_byte(container_id_for_window_slot(window_id, slot))
+        out.push_byte(0u8) // dynamic_id = None
+        out.push_byte(0u8) // storage_item = None
+        push_item_instance_v2225(mut out, item)
+    } else {
+        push_var_u32(mut out, 0u32)
+        push_item_stack_old(mut out, ItemStack.air())
+        push_item_stack_old(mut out, item)
+    }
+    finish_packet(move out)
+}
+
+/// `UpdatePlayerGameType` (`0x97`) stamped with a movement-rewind tick.
+pub fn update_player_game_type(game_type: i32, player_unique_id: i64, tick: u64) -> Vec<u8> {
+    let out = packet_with_id(PKT_UPDATE_PLAYER_GAME_TYPE)
+    push_var_i32(mut out, game_type)
+    push_var_i64(mut out, player_unique_id)
+    push_var_u64(mut out, tick)
+    finish_packet(move out)
+}
+
+/// `CorrectPlayerMovePrediction` (`0xA1`) authoritative rollback.
+pub fn correct_player_move_prediction(
+    prediction_type: u8,
+    x: f32,
+    y: f32,
+    z: f32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+    tick: u64,
+) -> Vec<u8> {
+    let out = packet_with_id(PKT_CORRECT_PLAYER_MOVE_PREDICTION)
+    out.push_byte(prediction_type)
+    push_f32_le(mut out, x)
+    push_f32_le(mut out, y)
+    push_f32_le(mut out, z)
+    push_f32_le(mut out, dx)
+    push_f32_le(mut out, dy)
+    push_f32_le(mut out, dz)
+    push_f32_le(mut out, pitch)
+    push_f32_le(mut out, yaw)
+    out.push_byte(0u8) // vehicle_angular_velocity = None
+    out.push_byte(if on_ground { 1u8 } else { 0u8 })
+    push_var_u64(mut out, tick)
+    finish_packet(move out)
+}
+
+pub struct BedrockAttribute {
+    pub name: str
+    pub min: f32
+    pub max: f32
+    pub value: f32
+    pub default_value: f32
+}
+
+/// `UpdateAttributes` (`0x1D`) with attribute snapshots.
+pub fn update_attributes(runtime_id: u64, attrs: Vec<BedrockAttribute>, tick: u64) -> Vec<u8> {
+    let out = packet_with_id(PKT_UPDATE_ATTRIBUTES)
+    push_var_u64(mut out, runtime_id)
+    push_var_u32(mut out, attrs.len().to_u32())
+    for i in 0..attrs.len() {
+        let a = attrs[i]
+        push_f32_le(mut out, a.min)
+        push_f32_le(mut out, a.max)
+        push_f32_le(mut out, a.value)
+        push_f32_le(mut out, a.min)
+        push_f32_le(mut out, a.max)
+        push_f32_le(mut out, a.default_value)
+        push_string(mut out, a.name)
+        push_var_u32(mut out, 0u32) // modifiers
+    }
+    push_var_u64(mut out, tick)
+    finish_packet(move out)
+}
+
+/// `AddItemActor` (`0x0F`) with the real dropped ItemInstance.
+pub fn add_item_actor(
+    protocol: u32,
+    unique_id: i64,
+    runtime_id: u64,
+    item: ItemStack,
+    x: f32,
+    y: f32,
+    z: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+) -> Vec<u8> {
+    let out = packet_with_id(PKT_ADD_ITEM_ACTOR)
+    push_var_i64(mut out, unique_id)
+    push_var_u64(mut out, runtime_id)
+    if is_modern_2225(protocol) {
+        push_item_instance_v2225(mut out, item)
+    } else {
+        push_item_stack_old(mut out, item)
+    }
+    push_f32_le(mut out, x)
+    push_f32_le(mut out, y)
+    push_f32_le(mut out, z)
+    push_f32_le(mut out, vx)
+    push_f32_le(mut out, vy)
+    push_f32_le(mut out, vz)
+    push_var_u32(mut out, 0u32) // entity metadata
+    out.push_byte(0u8) // from_fishing
+    finish_packet(move out)
+}
+
+pub fn container_open(
+    protocol: u32,
+    window_id: u8,
+    container_type: u8,
+    x: i32,
+    y: i32,
+    z: i32,
+    target_unique_id: i64,
+) -> Vec<u8> {
+    let out = packet_with_id(PKT_CONTAINER_OPEN)
+    out.push_byte(window_id)
+    out.push_byte(container_type)
+    if is_modern_2225(protocol) {
+        push_s_block_pos(mut out, x, y, z)
+    } else {
+        push_u_block_pos(mut out, x, y, z)
+    }
+    push_var_i64(mut out, target_unique_id)
+    finish_packet(move out)
+}
+
+pub fn container_close(window_id: u8) -> Vec<u8> {
+    let out = packet_with_id(PKT_CONTAINER_CLOSE)
+    out.push_byte(window_id)
+    finish_packet(move out)
+}
+
+pub fn container_set_data(window_id: u8, property: i32, value: i32) -> Vec<u8> {
+    let out = packet_with_id(PKT_CONTAINER_SET_DATA)
+    out.push_byte(window_id)
+    push_var_i32(mut out, property)
+    push_var_i32(mut out, value)
+    finish_packet(move out)
+}
+
+pub fn player_hotbar(selected_slot: u32, window_id: u8, select_hotbar_slot: bool) -> Vec<u8> {
+    let out = packet_with_id(PKT_PLAYER_HOTBAR)
+    push_var_u32(mut out, selected_slot)
+    out.push_byte(window_id)
+    out.push_byte(if select_hotbar_slot { 1u8 } else { 0u8 })
+    finish_packet(move out)
+}
+
+/// `SetActorData` with flags only (key 0 long, optional key 92 long).
+pub fn set_actor_data_flags(
+    protocol: u32,
+    runtime_id: u64,
+    flags: u64,
+    flags2: u64,
+    tick: u64,
+) -> Vec<u8> {
+    let out = packet_with_id(PKT_SET_ACTOR_DATA)
+    push_var_u64(mut out, runtime_id)
+    push_var_u32(mut out, if flags2 != 0u64 { 2u32 } else { 1u32 })
+    push_var_u32(mut out, 0u32) // key FLAGS
+    if is_modern_2225(protocol) {
+        push_var_u32(mut out, 7u32) // ActorDataValue::Long selector
+        out.push_byte(7u8) // legacy tag
+    }
+    push_var_i64(mut out, flags.to_i64())
+    if flags2 != 0u64 {
+        push_var_u32(mut out, 92u32) // FLAGS_EXTENDED
+        if is_modern_2225(protocol) {
+            push_var_u32(mut out, 7u32)
+            out.push_byte(7u8)
+        }
+        push_var_i64(mut out, flags2.to_i64())
+    }
+    push_var_u32(mut out, 0u32) // int properties
+    push_var_u32(mut out, 0u32) // float properties
+    push_var_u64(mut out, tick)
+    finish_packet(move out)
+}
+
+pub fn level_event(event_id: i32, x: f32, y: f32, z: f32, data: i32) -> Vec<u8> {
+    let out = packet_with_id(PKT_LEVEL_EVENT)
+    push_var_i32(mut out, event_id)
+    push_f32_le(mut out, x)
+    push_f32_le(mut out, y)
+    push_f32_le(mut out, z)
+    push_var_i32(mut out, data)
+    finish_packet(move out)
+}
+
+pub fn actor_event(protocol: u32, runtime_id: u64, event_id: u8, data: i32) -> Vec<u8> {
+    let out = packet_with_id(PKT_ACTOR_EVENT)
+    push_var_u64(mut out, runtime_id)
+    out.push_byte(event_id)
+    push_var_i32(mut out, data)
+    if is_modern_2225(protocol) {
+        out.push_byte(0u8) // fire_at_position = None
+    }
+    finish_packet(move out)
+}
+
+pub fn animate(protocol: u32, action: i32, runtime_id: u64) -> Vec<u8> {
+    let out = packet_with_id(PKT_ANIMATE)
+    if is_modern_2225(protocol) {
+        out.push_byte(action.to_u8())
+        push_var_u64(mut out, runtime_id)
+        push_f32_le(mut out, 0.0f32)
+        out.push_byte(0u8) // has_swing_source
+        out.push_byte(0u8) // hand
+    } else {
+        out.push_byte(action.to_u8())
+        push_var_u64(mut out, runtime_id)
+    }
+    finish_packet(move out)
+}
+
+pub fn set_actor_motion(runtime_id: u64, x: f32, y: f32, z: f32, tick: u64) -> Vec<u8> {
+    let out = packet_with_id(PKT_SET_ACTOR_MOTION)
+    push_var_u64(mut out, runtime_id)
+    push_f32_le(mut out, x)
+    push_f32_le(mut out, y)
+    push_f32_le(mut out, z)
+    push_var_u64(mut out, tick)
+    finish_packet(move out)
+}
+
+pub fn move_actor_absolute(
+    unique_id: i64,
+    runtime_id: u64,
+    x: f32,
+    y: f32,
+    z: f32,
+    yaw: f32,
+    pitch: f32,
+    head_yaw: f32,
+) -> Vec<u8> {
+    let out = packet_with_id(PKT_MOVE_ACTOR_ABSOLUTE)
+    push_var_i64(mut out, unique_id)
+    push_var_u64(mut out, runtime_id)
+    push_f32_le(mut out, x)
+    push_f32_le(mut out, y)
+    push_f32_le(mut out, z)
+    push_f32_le(mut out, pitch)
+    push_f32_le(mut out, yaw)
+    push_f32_le(mut out, head_yaw)
+    finish_packet(move out)
+}
+
+pub fn respawn(x: f32, y: f32, z: f32, state: u8, runtime_id: u64) -> Vec<u8> {
+    let out = packet_with_id(PKT_RESPAWN)
+    push_f32_le(mut out, x)
+    push_f32_le(mut out, y)
+    push_f32_le(mut out, z)
+    out.push_byte(state)
+    push_var_u64(mut out, runtime_id)
+    finish_packet(move out)
+}
+
+pub fn modal_form_request(form_id: u32, form_json: str) -> Vec<u8> {
+    let out = packet_with_id(PKT_MODAL_FORM_REQUEST)
+    push_var_u32(mut out, form_id)
+    push_string(mut out, form_json)
+    finish_packet(move out)
+}
+
+pub fn clientbound_close_form() -> Vec<u8> {
+    finish_packet(packet_with_id(PKT_CLIENTBOUND_CLOSE_FORM))
+}
+
+pub fn transfer(address: str, port: u16) -> Vec<u8> {
+    let out = packet_with_id(PKT_TRANSFER)
+    push_string(mut out, address)
+    out.push_u16_le(port)
+    out.push_byte(0u8) // reload_world
+    finish_packet(move out)
+}
+
+pub fn set_title(
+    title_type: i32,
+    text: str,
+    fade_in: i32,
+    stay: i32,
+    fade_out: i32,
+) -> Vec<u8> {
+    let out = packet_with_id(PKT_SET_TITLE)
+    push_var_i32(mut out, title_type)
+    push_string(mut out, text)
+    push_var_i32(mut out, fade_in)
+    push_var_i32(mut out, stay)
+    push_var_i32(mut out, fade_out)
+    push_string(mut out, "") // xuid
+    push_string(mut out, "") // platform_online_id
+    push_string(mut out, "") // filtered_title
+    finish_packet(move out)
+}
+
+pub fn set_display_objective(display_slot: str, objective_name: str, display_name: str) -> Vec<u8> {
+    let out = packet_with_id(PKT_SET_DISPLAY_OBJECTIVE)
+    push_string(mut out, display_slot)
+    push_string(mut out, objective_name)
+    push_string(mut out, display_name)
+    push_string(mut out, "dummy")
+    push_var_i32(mut out, 1)
+    finish_packet(move out)
+}
+
+pub fn remove_objective(objective_name: str) -> Vec<u8> {
+    let out = packet_with_id(PKT_REMOVE_OBJECTIVE)
+    push_string(mut out, objective_name)
+    finish_packet(move out)
+}
+
+pub fn boss_event_show(boss_id: i64, title: str, health_pct: f32, color: u32) -> Vec<u8> {
+    let out = packet_with_id(PKT_BOSS_EVENT)
+    push_var_i64(mut out, boss_id)
+    push_var_u32(mut out, 0u32) // Show
+    push_string(mut out, title)
+    push_string(mut out, title) // filtered_name
+    push_f32_le(mut out, health_pct)
+    push_i16_le(mut out, 0i16) // darken_screen
+    push_var_u32(mut out, color)
+    push_var_u32(mut out, 0u32) // overlay
+    finish_packet(move out)
+}
+
+pub fn boss_event_remove(boss_id: i64) -> Vec<u8> {
+    let out = packet_with_id(PKT_BOSS_EVENT)
+    push_var_i64(mut out, boss_id)
+    push_var_u32(mut out, 2u32) // Hide
+    finish_packet(move out)
+}
+
+pub fn play_sound(protocol: u32, sound_name: str, x: f32, y: f32, z: f32, volume: f32, pitch: f32) -> Vec<u8> {
+    let out = packet_with_id(PKT_PLAY_SOUND)
+    push_string(mut out, sound_name)
+    push_s_block_pos(mut out, (x * 8.0f32).to_i32(), (y * 8.0f32).to_i32(), (z * 8.0f32).to_i32())
+    push_f32_le(mut out, volume)
+    push_f32_le(mut out, pitch)
+    push_var_i32(mut out, 0) // loop_count
+    out.push_byte(0u8) // bypass_listener_range_check
+    out.push_byte(0u8) // handle = None
+    out.push_byte(0u8) // playback_position_seconds = None
+    if is_2259(protocol) {
+        out.push_byte(0u8) // start_delay_seconds = None
+        out.push_byte(0u8) // attach_options = None
+    }
+    finish_packet(move out)
+}
+
+pub fn available_commands(protocol: u32, commands: [str]) -> Vec<u8> {
+    let out = packet_with_id(PKT_AVAILABLE_COMMANDS)
+    push_var_u32(mut out, 0u32) // enum_values
+    push_var_u32(mut out, 0u32) // chained_subcommand_values
+    push_var_u32(mut out, 0u32) // suffixes
+    push_var_u32(mut out, 0u32) // enums
+    push_var_u32(mut out, 0u32) // chained_subcommands
+    push_var_u32(mut out, commands.len().to_u32())
+    for i in 0..commands.len() {
+        push_string(mut out, commands[i])
+        push_string(mut out, "") // description
+        out.push_u16_le(0u16) // flags
+        if is_modern_2225(protocol) {
+            push_string(mut out, "any") // permission level
+        } else {
+            out.push_byte(0u8)
+        }
+        push_i32_le(mut out, -1) // aliases
+        push_var_u32(mut out, 0u32) // chained_subcommand_indices
+        push_var_u32(mut out, 1u32) // 1 empty overload
+        out.push_byte(0u8) // is_chaining
+        push_var_u32(mut out, 0u32) // params
+    }
+    push_var_u32(mut out, 0u32) // dynamic_enums
+    push_var_u32(mut out, 0u32) // enum_constraints
+    finish_packet(move out)
+}
+
+pub fn block_entity_data(protocol: u32, x: i32, y: i32, z: i32, nbt_blob: [u8]) -> Vec<u8> {
+    let out = packet_with_id(PKT_BLOCK_ENTITY_DATA)
+    if is_modern_2225(protocol) {
+        push_s_block_pos(mut out, x, y, z)
+    } else {
+        push_u_block_pos(mut out, x, y, z)
+    }
+    out.push_bytes(nbt_blob)
+    finish_packet(move out)
+}
+
+/// One entry for a multi-entry `SubChunk` (`0xAE`) response.
+pub struct SubChunkEntryOut {
+    pub dx: i8
+    pub dy: i8
+    pub dz: i8
+    pub result: u8
+    pub payload: Vec<u8>
+    pub height_map_type: u8
+}
+
+/// `SubChunk` (`0xAE`) for a batched `SubChunkRequest` reply.
+pub fn sub_chunk_entries(
+    protocol: u32,
+    dimension: i32,
+    base_x: i32,
+    base_y: i32,
+    base_z: i32,
+    entries: Vec<SubChunkEntryOut>,
+) -> Vec<u8> {
+    let out = packet_with_id(PKT_SUB_CHUNK)
+    out.push_byte(0u8) // cache_enabled
+    push_var_i32(mut out, dimension)
+    if is_modern_2225(protocol) {
+        push_i32_le(mut out, base_x)
+        push_i32_le(mut out, base_y)
+        push_i32_le(mut out, base_z)
+    } else {
+        push_s_block_pos(mut out, base_x, base_y, base_z)
+    }
+    if is_modern_2225(protocol) {
+        push_var_u32(mut out, entries.len().to_u32())
+        for i in 0..entries.len() {
+            let e = entries[i]
+            out.push_byte(e.dx.to_u8())
+            out.push_byte(e.dy.to_u8())
+            out.push_byte(e.dz.to_u8())
+            out.push_byte(e.result)
+            if e.result != 6u8 && e.payload.len() > 0u64 {
+                out.push_byte(1u8)
+                push_bytes(mut out, e.payload.view_of())
+            } else {
+                out.push_byte(0u8)
+            }
+            out.push_byte(e.height_map_type)
+            out.push_byte(0u8) // height_map_data = None
+            out.push_byte(0u8) // render height map type
+            out.push_byte(0u8) // render height map data = None
+            out.push_byte(0u8) // blob hash = None
+        }
+    } else {
+        out.push_u32_le(entries.len().to_u32())
+        for i in 0..entries.len() {
+            let e = entries[i]
+            out.push_byte(e.dx.to_u8())
+            out.push_byte(e.dy.to_u8())
+            out.push_byte(e.dz.to_u8())
+            out.push_byte(e.result)
+            if e.result != 6u8 {
+                push_bytes(mut out, e.payload.view_of())
+            }
+            out.push_byte(e.height_map_type)
+            out.push_byte(0u8) // render height map type
+        }
+    }
+    finish_packet(move out)
+}
+
+pub fn sub_chunk(
+    protocol: u32,
+    dimension: i32,
+    base_x: i32,
+    base_y: i32,
+    base_z: i32,
+    dx: i8,
+    dy: i8,
+    dz: i8,
+    result: u8,
+    payload: [u8],
+    height_map_type: u8,
+) -> Vec<u8> {
+    let out = packet_with_id(PKT_SUB_CHUNK)
+    out.push_byte(0u8) // cache_enabled
+    push_var_i32(mut out, dimension)
+    if is_modern_2225(protocol) {
+        push_i32_le(mut out, base_x)
+        push_i32_le(mut out, base_y)
+        push_i32_le(mut out, base_z)
+    } else {
+        push_s_block_pos(mut out, base_x, base_y, base_z)
+    }
+    if is_modern_2225(protocol) {
+        push_var_u32(mut out, 1u32) // entry count
+        out.push_byte(dx.to_u8())
+        out.push_byte(dy.to_u8())
+        out.push_byte(dz.to_u8())
+        out.push_byte(result)
+        if result != 6u8 && payload.len() > 0u64 {
+            out.push_byte(1u8)
+            push_bytes(mut out, payload)
+        } else {
+            out.push_byte(0u8)
+        }
+        out.push_byte(height_map_type)
+        out.push_byte(0u8) // height_map_data = None
+        out.push_byte(0u8) // render height map type
+        out.push_byte(0u8) // render height map data = None
+        out.push_byte(0u8) // blob hash = None
+    } else {
+        out.push_u32_le(1u32) // entry count
+        out.push_byte(dx.to_u8())
+        out.push_byte(dy.to_u8())
+        out.push_byte(dz.to_u8())
+        out.push_byte(result)
+        if result != 6u8 {
+            push_bytes(mut out, payload)
+        }
+        out.push_byte(height_map_type)
+        out.push_byte(0u8) // render height map type
+    }
+    finish_packet(move out)
+}
+
+// ============================================================================
+// Item stack helpers
+// ============================================================================
+
+pub fn push_item_stack_old(mut out: std.bytes.Bytes, item: ItemStack) {
+    push_var_i32(mut out, item.network_id)
+    if item.network_id == 0 {
+        return
+    }
+    out.push_u16_le(item.count)
+    push_var_u32(mut out, item.metadata)
+    if item.stack_network_id > 0 {
+        out.push_byte(1u8)
+        push_var_i32(mut out, item.stack_network_id)
+    } else {
+        out.push_byte(0u8)
+    }
+    push_var_i32(mut out, item.block_runtime_id)
+    push_bytes(mut out, item.extra_data)
+}
+
+pub fn push_item_instance_v2225(mut out: std.bytes.Bytes, item: ItemStack) {
+    push_i16_le(mut out, item.network_id.to_i16())
+    out.push_u16_le(item.count)
+    push_var_u32(mut out, item.metadata)
+    if item.stack_network_id != 0 && item.network_id != 0 {
+        out.push_byte(1u8)
+        push_var_i32(mut out, item.stack_network_id)
+    } else {
+        out.push_byte(0u8)
+    }
+    push_var_u32(mut out, item.block_runtime_id.cast_unsigned())
+    if item.network_id == 0 {
+        push_var_u32(mut out, 0u32)
+    } else if item.extra_data.len() > 0u64 {
+        // ItemUserData ByteSlice: VarUInt length prefix followed by the user-data payload
+        // (10 bytes for empty metadata, 18 for a shield with blocking tick).
+        push_bytes(mut out, item.extra_data)
+    } else {
+        // Canonical empty ItemUserData: i16(0) nbt_len + u32(0) can_place_on + u32(0) can_destroy.
+        push_var_u32(mut out, 10u32)
+        for _ in 0..10u64 {
+            out.push_byte(0u8)
+        }
+    }
+}
+
+/// Decode a 2225/2259 `ItemInstance` at `offset`, returning the item and the next offset.
+pub fn decode_item_instance_v2225(data: [u8], offset: u64) -> Option<(ItemStack, u64)> {
+    let tail = if offset <= data.len() { data[offset..] } else { return .None }
+    let rr = Reader.new(tail)
+    let network_id = rr.read_i16_le()?.to_i32()
+    let count = rr.read_u16_le()?
+    let metadata = rr.read_var_u32()?
+    let has_stack_id = rr.read_bool()?
+    let stack_network_id = if has_stack_id { rr.read_var_i32()? } else { 0i32 }
+    let block_runtime_id = rr.read_var_u32()?.cast_signed()
+    let extra = rr.read_bytes(65536u64)?
+    let buf: Vec<u8> = Vec.with_capacity(extra.len())
+    buf.push_bytes(extra)
+    .Some((
+        ItemStack {
+            network_id,
+            count,
+            metadata,
+            block_runtime_id,
+            stack_network_id,
+            extra_data: buf,
+        },
+        offset + Reader.offset(rr),
+    ))
+}
+
+pub fn decode_item_stack(data: [u8], offset: u64) -> Option<(ItemStack, u64)> {
+    let tail = if offset <= data.len() { data[offset..] } else { return .None }
+    let rr = Reader.new(tail)
+    let network_id = rr.read_var_i32()?
+    if network_id == 0 {
+        return .Some((ItemStack.air(), offset + Reader.offset(rr)))
+    }
+    let count = rr.read_u16_le()?
+    let metadata = rr.read_var_u32()?
+    let has_stack_id = rr.read_bool()?
+    let stack_network_id = if has_stack_id { rr.read_var_i32()? } else { 0i32 }
+    let block_runtime_id = rr.read_var_i32()?
+    let extra = rr.read_bytes(65536u64)?
+    let buf: Vec<u8> = Vec.with_capacity(extra.len())
+    buf.push_bytes(extra)
+    .Some((
+        ItemStack {
+            network_id,
+            count,
+            metadata,
+            block_runtime_id,
+            stack_network_id,
+            extra_data: buf,
+        },
+        offset + Reader.offset(rr),
+    ))
+}
+
+fn push_uuid_from_bytes(mut out: std.bytes.Bytes, uuid: [u8]) {
+    if uuid.len() >= 16u64 {
+        out.push_bytes(uuid[0..16])
+    } else {
+        push_uuid_nil(mut out)
+    }
+}
+
+fn container_id_for_window(window_id: u32) -> u8 {
+    if window_id == 0u32 {
+        12u8
+    } else if window_id == 119u32 {
+        34u8
+    } else if window_id == 120u32 {
+        6u8
+    } else if window_id == 124u32 {
+        59u8
+    } else {
+        7u8
+    }
+}
+
+fn container_id_for_window_slot(window_id: u32, slot: u32) -> u8 {
+    if window_id != 124u32 {
+        return container_id_for_window(window_id)
+    }
+    if slot == 0u32 {
+        59u8
+    } else if slot == 1u32 {
+        0u8
+    } else if slot == 2u32 {
+        1u8
+    } else if slot == 3u32 {
+        53u8
+    } else if slot == 4u32 {
+        31u8
+    } else if slot == 5u32 {
+        32u8
+    } else if slot == 9u32 {
+        41u8
+    } else if slot == 10u32 {
+        42u8
+    } else if slot == 11u32 {
+        43u8
+    } else if slot == 12u32 {
+        55u8
+    } else if slot == 13u32 {
+        56u8
+    } else if slot == 14u32 {
+        22u8
+    } else if slot == 15u32 {
+        23u8
+    } else if slot == 16u32 {
+        50u8
+    } else if slot == 17u32 {
+        51u8
+    } else if slot == 27u32 {
+        8u8
+    } else if slot >= 28u32 && slot <= 40u32 {
+        13u8
+    } else if slot == 50u32 {
+        60u8
+    } else if slot == 51u32 {
+        3u8
+    } else if slot == 52u32 {
+        4u8
+    } else if slot == 53u32 {
+        61u8
+    } else {
+        59u8
+    }
+}
+
+// ============================================================================
+// Client -> server decoders (bounded)
+// ============================================================================
+
+pub fn decode_request_network_settings(body: [u8]) -> Option<u32> {
+    let r = Reader.new(body)
+    let v = r.read_i32_be()?
+    if v < 0 {
+        return .None
+    }
+    if !r.is_empty() {
+        return .None
+    }
+    .Some(v.to_u32())
+}
+
+/// Decodes Login: `protocol_version: i32_be | connection_request: ByteSlice`, returning
+/// `(protocol, chain_json, client_data_jwt)`. The inner connection request uses
+/// fixed little-endian `i32` lengths: `i32_le chain_len | chain JSON | i32_le jwt_len | JWT`.
+pub fn decode_login(body: [u8]) -> Option<(u32, str, str)> {
+    let r = Reader.new(body)
+    let pv = r.read_i32_be()?
+    if pv < 0 {
+        return .None
+    }
+    let size = r.read_var_u32()?.to_u64()
+    if size != r.remaining() || size > 8u64 * 1024u64 * 1024u64 {
+        return .None
+    }
+    let payload = body[Reader.offset(r)..]
+    let pr = Reader.new(payload)
+    let chain_len_i = pr.read_i32_le()?
+    if chain_len_i <= 0 {
+        return .None
+    }
+    let chain_len = chain_len_i.to_u64()
+    if chain_len > 4_194_304u64 || chain_len > pr.remaining() {
+        return .None
+    }
+    let chain_start = Reader.offset(pr)
+    pr.advance(chain_len)?
+    let chain_s = std.text.from_utf8_slice(payload[chain_start..(chain_start + chain_len)]) catch {
+        std.Malformed { .. } => { return .None },
+    }
+    let jwt_len_i = pr.read_i32_le()?
+    if jwt_len_i <= 0 {
+        return .None
+    }
+    let jwt_len = jwt_len_i.to_u64()
+    if jwt_len > 4_194_304u64 || jwt_len > pr.remaining() {
+        return .None
+    }
+    let jwt_start = Reader.offset(pr)
+    pr.advance(jwt_len)?
+    let jwt_s = std.text.from_utf8_slice(payload[jwt_start..(jwt_start + jwt_len)]) catch {
+        std.Malformed { .. } => { return .None },
+    }
+    if !pr.is_empty() {
+        return .None
+    }
+    .Some((pv.to_u32(), chain_s, jwt_s))
+}
+
+/// Decodes `ResourcePackClientResponse` into canonical status `0=cancel/refused`,
+/// `1=downloading/send packs`, `2=downloading finished/have all`, `3=completed`.
+/// Modern 2225+ uses `VarUInt32` + enum name string (+ pack list for status 1);
+/// legacy 944 uses `u8` 1/2/3/4 which is normalized to 0/1/2/3.
+pub fn decode_resource_pack_client_response(protocol: u32, body: [u8]) -> Option<u32> {
+    let r = Reader.new(body)
+    if is_modern_2225(protocol) {
+        let st = r.read_var_u32()?
+        if st > 3u32 {
+            return .None
+        }
+        let name = r.read_string(64u64)?
+        let expected: str = if st == 0u32 {
+            "cancel"
+        } else if st == 1u32 {
+            "downloading"
+        } else if st == 2u32 {
+            "downloadingfinished"
+        } else {
+            "resourcepackstackfinished"
+        }
+        if name != expected {
+            return .None
+        }
+        if st == 1u32 {
+            let count = r.read_var_u32()?.to_u64()
+            if count > 64u64 {
+                return .None
+            }
+            for _ in 0..count {
+                let _ = r.read_string(256u64)?
+            }
+        }
+        if !r.is_empty() {
+            return .None
+        }
+        .Some(st)
+    } else {
+        let st = r.read_u8()?
+        let mapped: u32 = if st == 1u8 {
+            0u32
+        } else if st == 2u8 {
+            1u32
+        } else if st == 3u8 {
+            2u32
+        } else if st == 4u8 {
+            3u32
+        } else {
+            return .None
+        }
+        if r.remaining() == 2u64 {
+            let _ = r.read_u16_le()?
+        }
+        if !r.is_empty() {
+            return .None
+        }
+        .Some(mapped)
+    }
+}
+
+/// Decodes Text packet -> `(text_type, source, message)`.
+pub fn decode_text(protocol: u32, body: [u8]) -> Option<(u8, str, str)> {
+    let r = Reader.new(body)
+    if is_modern_2225(protocol) {
+        let _needs = r.read_bool()?
+        let category = r.read_u8()?
+        let ty = r.read_u8()?
+        let (source, message) = if category == 1u8 {
+            let s = r.read_string(32767u64)?
+            let m = r.read_string(32767u64)?
+            (s, m)
+        } else if category == 2u8 {
+            let m = r.read_string(32767u64)?
+            let n = r.read_var_u32()?.to_u64()
+            if n > 64u64 {
+                return .None
+            }
+            for _ in 0..n {
+                let _ = r.read_string(32767u64)?
+            }
+            if is_2259(protocol) {
+                let _ = r.read_bool()?
+            }
+            ("", m)
+        } else {
+            let m = r.read_string(32767u64)?
+            ("", m)
+        }
+        .Some((ty, source, message))
+    } else {
+        let ty = r.read_u8()?
+        let _needs = r.read_bool()?
+        let (source, message) = if ty == 1u8 || ty == 7u8 || ty == 8u8 {
+            let s = r.read_string(32767u64)?
+            let m = r.read_string(32767u64)?
+            (s, m)
+        } else if ty == 2u8 || ty == 3u8 || ty == 4u8 {
+            let m = r.read_string(32767u64)?
+            let n = r.read_var_u32()?.to_u64()
+            if n > 64u64 {
+                return .None
+            }
+            for _ in 0..n {
+                let _ = r.read_string(32767u64)?
+            }
+            ("", m)
+        } else {
+            let m = r.read_string(32767u64)?
+            ("", m)
+        }
+        .Some((ty, source, message))
+    }
+}
+
+/// Decodes 1.26.70 Managed Chat (`0x169`) -> `(author_name, scan_text)`.
+pub fn decode_chat_v2259(body: [u8]) -> Option<(str, str)> {
+    let r = Reader.new(body)
+    let _key_id = r.read_string(256u64)?
+    let _sender_id = r.read_string(256u64)?
+    let _message_id = r.read_string(256u64)?
+    let scan_text = r.read_string(4096u64)?
+    let _redacted = r.read_string(4096u64)?
+    let author = r.read_string(256u64)?
+    let _sig = r.read_string(4096u64)?
+    .Some((author, scan_text))
+}
+
+pub fn decode_command_request(body: [u8]) -> Option<(str, str)> {
+    let r = Reader.new(body)
+    let cmd = r.read_string(4096u64)?
+    let origin = r.read_string(256u64)?
+    .Some((cmd, origin))
+}
+
+pub fn decode_container_close(body: [u8]) -> Option<u8> {
+    let r = Reader.new(body)
+    r.read_u8()
+}
+
+pub fn decode_request_chunk_radius(body: [u8]) -> Option<i32> {
+    let r = Reader.new(body)
+    r.read_var_i32()
+}
+
+pub fn decode_set_local_player_as_initialized(body: [u8]) -> Option<u64> {
+    let r = Reader.new(body)
+    r.read_var_u64()
+}
+
+pub fn decode_network_stack_latency(body: [u8]) -> Option<(u64, bool)> {
+    let r = Reader.new(body)
+    let ts = r.read_u64_le()?
+    let from_server = r.read_bool()?
+    .Some((ts, from_server))
+}
+
+fn is_base64url_char(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+        || c == 45u8 || c == 95u8
+}
+
+fn is_compact_jws(jwt: str) -> bool {
+    if jwt.is_empty() {
+        return false
+    }
+    let parts = jwt.split(".")
+    if parts.len() != 3u64 {
+        return false
+    }
+    for i in 0..3u64 {
+        let part = parts[i]
+        if part.is_empty() {
+            return false
+        }
+        for j in 0..part.len() {
+            if !is_base64url_char(part.byte(j)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn decode_server_to_client_handshake(body: [u8]) -> Option<str> {
+    let r = Reader.new(body)
+    let jwt = r.read_string(32768u64)?
+    if !r.is_empty() {
+        return .None
+    }
+    if !is_compact_jws(jwt) {
+        return .None
+    }
+    .Some(jwt)
+}
+
+pub fn decode_client_cache_status(body: [u8]) -> Option<bool> {
+    let r = Reader.new(body)
+    let enabled = r.read_bool()?
+    if !r.is_empty() {
+        return .None
+    }
+    .Some(enabled)
+}
+
+pub fn decode_player_action(body: [u8]) -> Option<(i32, u64)> {
+    let r = Reader.new(body)
+    let action = r.read_var_i32()?
+    let runtime_id = r.read_var_u64()?
+    .Some((action, runtime_id))
+}
+
+pub fn decode_animate(body: [u8], protocol: u32) -> Option<(u8, u64)> {
+    let r = Reader.new(body)
+    if is_modern_2225(protocol) {
+        let action = r.read_u8()?
+        let runtime_id = r.read_var_u64()?
+        let _data = r.read_f32_le()?
+        let _has_source = r.read_bool()?
+        let _hand = r.read_u8()?
+        .Some((action, runtime_id))
+    } else {
+        let action = r.read_u8()?
+        let runtime_id = r.read_var_u64()?
+        .Some((action, runtime_id))
+    }
+}
+
+pub fn decode_mob_equipment_hotbar(body: [u8], protocol: u32) -> Option<u8> {
+    let r = Reader.new(body)
+    let _runtime_id = r.read_var_u64()?
+    if is_modern_2225(protocol) {
+        let item_off = Reader.offset(r)
+        let (_item, next) = decode_item_instance_v2225(body, item_off)?
+        r.advance(next - item_off)?
+    } else {
+        let network_id = r.read_var_i32()?
+        if network_id != 0 {
+            let _count = r.read_u16_le()?
+            let _metadata = r.read_var_u32()?
+            let has_stack_id = r.read_bool()?
+            if has_stack_id {
+                let _ = r.read_var_i32()?
+            }
+            let _block_runtime_id = r.read_var_i32()?
+            let _extra = r.read_bytes(65536u64)?
+        }
+    }
+    let _inv_slot = r.read_u8()?
+    let hotbar_slot = r.read_u8()?
+    .Some(hotbar_slot)
+}
+
+pub fn decode_respawn(body: [u8]) -> Option<(f32, f32, f32, u8, u64)> {
+    let r = Reader.new(body)
+    let x = r.read_f32_le()?
+    let y = r.read_f32_le()?
+    let z = r.read_f32_le()?
+    let state = r.read_u8()?
+    let runtime_id = r.read_var_u64()?
+    .Some((x, y, z, state, runtime_id))
+}
+
+pub fn decode_packet_violation_warning(body: [u8]) -> Option<(i32, i32, i32, str)> {
+    let r = Reader.new(body)
+    let vtype = r.read_var_i32()?
+    let severity = r.read_var_i32()?
+    let packet_id = r.read_var_i32()?
+    let context = r.read_string(1024u64)?
+    .Some((vtype, severity, packet_id, context))
+}

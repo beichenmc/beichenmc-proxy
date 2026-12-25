@@ -1,0 +1,1497 @@
+/// Per-connection Bedrock login / resource-pack / Java-bridge play session.
+namespace xb_geyser
+
+const PLAY_CB_BLOCK_ENTITY_DATA: i32 = 7
+const PLAY_CB_FORGET_LEVEL_CHUNK: i32 = 39
+const PLAY_CB_SOUND_ENTITY: i32 = 119
+const PLAY_CB_SOUND: i32 = 120
+pub const PLAY_CB_CLEAR_DIALOG: i32 = 143
+pub const PLAY_CB_SHOW_DIALOG: i32 = 144
+pub const PLAY_SB_CUSTOM_CLICK_ACTION: i32 = 68
+
+pub struct KnownPlayer {
+    pub name: str
+    pub uuid: Vec<u8>
+    pub unique_id: i64
+}
+
+pub struct EntityState {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub head_yaw: f32
+    pub on_ground: bool
+    pub is_player: bool
+    pub is_item: bool
+    pub item_spawned: bool
+    pub entity_type: i32
+    pub armor: Vec<xb_bedrock_proto.ItemStack>
+}
+
+pub struct PendingStackRequest {
+    pub request_id: i32
+    pub affected: Vec<StackSlot>
+    pub remaining_syncs: u32
+    pub has_craft_result: bool
+}
+
+pub struct MoveSample {
+    pub tick: u64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub on_ground: bool
+}
+
+pub struct Session {
+    pub key: u64
+    pub transport: u8 // 0 = raknet, 1 = nethernet
+    pub addr_text: str
+    pub ip_text: str
+    pub backend: str
+    pub backend_protocol: u32
+    pub secret: str
+    pub online: bool
+    pub username_prefix: str
+    pub replace_spaces: str
+    pub state: u8 // 0 login, 1 resource packs, 2 play
+    pub protocol: u32
+    pub compression_enabled: bool
+    pub compression_algo: u8
+    pub cipher: BedrockCipher
+    pub has_cipher: bool
+    pub awaiting_c2s: bool
+    pub settings_received: bool
+    pub login_received: bool
+    pub pack_stack_sent: bool
+    pub pack_completed: bool
+    pub client_cache_enabled: bool
+    pub self_uuid: Vec<u8>
+    pub self_name: str
+    pub language: str
+    pub java: JavaConn
+    pub has_java: bool
+    pub started: bool
+    pub player_entity_id: i32
+    pub runtime_id: u64
+    pub unique_id: i64
+    pub pos_x: f64
+    pub pos_y: f64
+    pub pos_z: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub on_ground: bool
+    pub tick: u64
+    pub chunk_radius: i32
+    pub action_sequence: i32
+    pub sprinting: bool
+    pub sneaking: bool
+    pub flying: bool
+    pub last_input_flags: u8
+    pub closed: bool
+    pub players: Map<str, KnownPlayer>
+    pub entity_uuids: Map<i32, str>
+    pub next_stack_id: i32
+    pub player_items: Vec<xb_bedrock_proto.ItemStack>
+    pub open_items: Vec<xb_bedrock_proto.ItemStack>
+    pub cursor_item: xb_bedrock_proto.ItemStack
+    pub has_open_container: bool
+    pub open_container_id: u8
+    pub open_container_type: u8
+    pub open_container_local_count: u32
+    pub open_container_menu_type: i32
+    pub last_container_state_id: i32
+    pub pending_requests: Vec<PendingStackRequest>
+    pub entities: Map<i32, EntityState>
+    pub entity_flags: Map<i32, u64>
+    pub awaiting_respawn_pos: bool
+    pub respawn_dimension_changed: bool
+    pub chunks: Map<u64, CachedChunk>
+    pub waterlogged_blocks: Set<u64>
+    pub last_clicked_valid: bool
+    pub last_clicked_x: i32
+    pub last_clicked_y: i32
+    pub last_clicked_z: i32
+    pub selected_hotbar: i32
+    pub haste_level: i32
+    pub fatigue_level: i32
+    pub dig_active: bool
+    pub dig_x: i32
+    pub dig_y: i32
+    pub dig_z: i32
+    pub dig_face: i32
+    pub dig_crack: i32
+    pub dig_started: bool
+    pub last_break_valid: bool
+    pub last_break_x: i32
+    pub last_break_y: i32
+    pub last_break_z: i32
+    pub last_break_rid: u32
+    pub health: f32
+    pub max_health: f32
+    pub respawn_ready_sent: bool
+    pub auth_valid: bool
+    pub auth_x: f64
+    pub auth_y: f64
+    pub auth_z: f64
+    pub auth_on_ground: bool
+    pub teleport_suppress_until: u64
+    pub move_history: Vec<MoveSample>
+    pub move_hist_next: u64
+    pub pending_chests: Map<u64, (i32, i32, i32)>
+    pub next_form_id: u32
+    pub pending_forms: Map<u32, PendingForm>
+    pub pending_close_echo: bool
+    pub close_echo_wid: u8
+    pub close_echo_type: u8
+    pub java_held_item_name: str
+    pub play_batch_active: bool
+    pub play_batch_pending: Vec<RawPacket>
+    pub play_batch_bytes: u64
+}
+
+pub fn empty_java_conn() -> JavaConn {
+    JavaConn {
+        raw_fd: -1,
+        inbox: std.bytes.Bytes.new(),
+        threshold: -1,
+        closed: true,
+        unique_id: 0,
+        java_uuid: Vec.new(),
+        java_name: "",
+        x: 0.0f64, y: 0.0f64, z: 0.0f64,
+        yaw: 0.0f32, pitch: 0.0f32,
+        dimension: 0, dimension_name: "",
+        gamemode: 0, chunk_radius: 8, on_ground: true, tick: 0u64,
+    }
+}
+
+pub fn Session.new(
+    key: u64,
+    transport: u8,
+    addr_text: str,
+    ip_text: str,
+    backend: str,
+    secret: str,
+    online: bool,
+    username_prefix: str,
+    replace_spaces: str,
+) -> Session {
+    Session {
+        key: key,
+        transport: transport,
+        addr_text: addr_text.clone(),
+        ip_text: ip_text.clone(),
+        backend: backend.clone(),
+        secret: secret.clone(),
+        online: online,
+        username_prefix: username_prefix.clone(),
+        replace_spaces: replace_spaces.clone(),
+        state: 0u8,
+        backend_protocol: 778u32,
+        protocol: 2225u32,
+        compression_enabled: false,
+        compression_algo: COMPRESSION_ZLIB,
+        cipher: BedrockCipher.empty(),
+        has_cipher: false,
+        awaiting_c2s: false,
+        settings_received: false,
+        login_received: false,
+        pack_stack_sent: false,
+        pack_completed: false,
+        client_cache_enabled: false,
+        self_uuid: Vec.new(),
+        self_name: "",
+        language: "en_US",
+        java: empty_java_conn(),
+        has_java: false,
+        started: false,
+        player_entity_id: 0,
+        runtime_id: 0u64,
+        unique_id: 0i64,
+        pos_x: 0.0f64, pos_y: 64.0f64, pos_z: 0.0f64,
+        yaw: 0.0f32, pitch: 0.0f32,
+        on_ground: true,
+        tick: 0u64,
+        chunk_radius: 8,
+        action_sequence: 0,
+        sprinting: false,
+        sneaking: false,
+        flying: false,
+        last_input_flags: 0u8,
+        closed: false,
+        players: Map.new(),
+        entity_uuids: Map.new(),
+        next_stack_id: 1,
+        player_items: empty_player_items(),
+        open_items: Vec.new(),
+        cursor_item: xb_bedrock_proto.ItemStack.air(),
+        has_open_container: false,
+        open_container_id: 0u8,
+        open_container_type: 0u8,
+        open_container_local_count: 0u32,
+        open_container_menu_type: -1,
+        last_container_state_id: 0,
+        pending_requests: Vec.new(),
+        entities: Map.new(),
+        entity_flags: Map.new(),
+        awaiting_respawn_pos: false,
+        respawn_dimension_changed: false,
+        chunks: Map.new(),
+        waterlogged_blocks: Set.new(),
+        last_clicked_valid: false,
+        last_clicked_x: 0,
+        last_clicked_y: 0,
+        last_clicked_z: 0,
+        selected_hotbar: 0,
+        haste_level: 0,
+        fatigue_level: 0,
+        dig_active: false,
+        dig_x: 0,
+        dig_y: 0,
+        dig_z: 0,
+        dig_face: 0,
+        dig_crack: 0,
+        dig_started: false,
+        last_break_valid: false,
+        last_break_x: 0,
+        last_break_y: 0,
+        last_break_z: 0,
+        last_break_rid: 0u32,
+        health: 20.0f32,
+        max_health: 20.0f32,
+        respawn_ready_sent: false,
+        auth_valid: false,
+        auth_x: 0.0f64,
+        auth_y: 64.0f64,
+        auth_z: 0.0f64,
+        auth_on_ground: true,
+        teleport_suppress_until: 0u64,
+        move_history: Vec.with_capacity(40u64),
+        move_hist_next: 0u64,
+        pending_chests: Map.new(),
+        next_form_id: 1u32,
+        pending_forms: Map.new(),
+        pending_close_echo: false,
+        close_echo_wid: 0u8,
+        close_echo_type: 0u8,
+        java_held_item_name: "",
+        play_batch_active: false,
+        play_batch_pending: Vec.new(),
+        play_batch_bytes: 0u64,
+    }
+}
+
+fn empty_player_items() -> Vec<xb_bedrock_proto.ItemStack> {
+    let out: Vec<xb_bedrock_proto.ItemStack> = Vec.with_capacity(46u64)
+    for _ in 0..46u64 {
+        out.push(xb_bedrock_proto.ItemStack.air())
+    }
+    out
+}
+
+fn air_armor() -> Vec<xb_bedrock_proto.ItemStack> {
+    let out: Vec<xb_bedrock_proto.ItemStack> = Vec.with_capacity(5u64)
+    for _ in 0..5u64 {
+        out.push(xb_bedrock_proto.ItemStack.air())
+    }
+    out
+}
+
+pub fn Session.close(mut s: Session) needs { std.sys.Net, xb_ossl.Ossl } {
+    s.closed = true
+    if s.has_cipher {
+        s.cipher.free()
+        s.has_cipher = false
+    }
+    if s.has_java {
+        s.java.close()
+        s.has_java = false
+    }
+}
+
+fn raw_of_full(full: Vec<u8>) -> Option<RawPacket> {
+    let id_opt = xb_bedrock_proto.read_packet_id(full.view_of())
+    let .Some((id, off)) = id_opt else { return .None }
+    let body: Vec<u8> = Vec.with_capacity(full.len() - off)
+    body.push_bytes(full.view_range(off, full.len()))
+    .Some(RawPacket { id: id, body: body })
+}
+
+const MAX_PLAY_BATCH_PACKETS: u64 = 128u64
+const MAX_PLAY_BATCH_BYTES: u64 = 262_144u64
+
+fn raw_packet_size(body_len: u64) -> u64 {
+    // Conservative framing overhead for sub-length + header varints.
+    body_len + 12u64
+}
+
+fn Session.encode_batch_now(mut s: Session, packets: Vec<RawPacket>, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    if packets.is_empty() {
+        return
+    }
+    let payload_opt = encode_batch_payload(packets, s.compression_enabled, s.compression_algo)
+    let .Some(payload) = payload_opt else { return }
+    let wire_opt: Option<Vec<u8>> = if s.has_cipher {
+        s.cipher.encrypt(payload.view_of())
+    } else {
+        .Some(payload)
+    }
+    let .Some(wire) = wire_opt else { return }
+    let frame: Vec<u8> = Vec.with_capacity(1u64 + wire.len())
+    frame.push(GAME_PACKET_ID)
+    frame.push_bytes(wire.view_of())
+    out.push(frame)
+}
+
+fn Session.flush_play_batch_now(mut s: Session, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    if s.play_batch_pending.is_empty() {
+        s.play_batch_bytes = 0u64
+        return
+    }
+    let all = std.mem.take(mut s.play_batch_pending)
+    s.play_batch_bytes = 0u64
+    let n = all.len()
+    let i = 0u64
+    while i < n {
+        let chunk: Vec<RawPacket> = Vec.with_capacity(MAX_PLAY_BATCH_PACKETS)
+        let chunk_bytes = 0u64
+        while i < n && chunk.len() < MAX_PLAY_BATCH_PACKETS {
+            let sz_opt = all.get_view(i)
+            let sz = match sz_opt {
+                .Some(pv) => raw_packet_size(pv.body.len()),
+                .None => 0u64,
+            }
+            if !chunk.is_empty() && chunk_bytes + sz > MAX_PLAY_BATCH_BYTES {
+                break
+            }
+            chunk.push(std.mem.replace(
+                mut all[i], RawPacket { id: 0u32, body: Vec.new() },
+            ))
+            chunk_bytes += sz
+            i += 1u64
+        }
+        s.encode_batch_now(chunk, mut out)
+    }
+}
+
+pub fn Session.encode_batch(mut s: Session, mut packets: Vec<RawPacket>, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    if packets.is_empty() {
+        return
+    }
+    if s.play_batch_active {
+        let i = 0u64
+        while i < packets.len() {
+            let pkt = std.mem.replace(
+                mut packets[i], RawPacket { id: 0u32, body: Vec.new() },
+            )
+            let sz = raw_packet_size(pkt.body.len())
+            if !s.play_batch_pending.is_empty()
+                && (s.play_batch_pending.len() >= MAX_PLAY_BATCH_PACKETS
+                    || s.play_batch_bytes + sz > MAX_PLAY_BATCH_BYTES) {
+                s.flush_play_batch_now(mut out)
+            }
+            s.play_batch_pending.push(move pkt)
+            s.play_batch_bytes += sz
+            i += 1u64
+        }
+        return
+    }
+    if s.closed {
+        return
+    }
+    s.encode_batch_now(packets, mut out)
+}
+
+pub fn Session.send_full(mut s: Session, full: Vec<u8>, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    let raw_opt = raw_of_full(full)
+    let .Some(pkt) = raw_opt else { return }
+    let pkts: Vec<RawPacket> = Vec.with_capacity(1u64)
+    pkts.push(pkt)
+    s.encode_batch(mut pkts, mut out)
+}
+
+pub fn Session.send_disconnect(mut s: Session, reason: str, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    s.send_full(xb_bedrock_proto.disconnect(reason), mut out)
+    s.closed = true
+}
+
+fn Session.reject_protocol(mut s: Session, tag: str, mut out: Vec<Vec<u8>>) needs { std.sys.Stdio, xb_ossl.Ossl } {
+    std.sys.Stdio.eprintln("xb_geyser: ${tag} (transport=${s.transport} state=${s.state} protocol=${s.protocol})")
+    s.send_disconnect("Protocol error", mut out)
+}
+
+fn Session.begin_resource_packs(mut s: Session, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    let pkts: Vec<RawPacket> = Vec.with_capacity(2u64)
+    if raw_of_full(xb_bedrock_proto.play_status(0)) is .Some(p) { pkts.push(p) }
+    if raw_of_full(xb_bedrock_proto.resource_packs_info(s.protocol)) is .Some(p) { pkts.push(p) }
+    s.encode_batch(mut pkts, mut out)
+    s.state = 1u8
+}
+
+fn Session.java_send(mut s: Session, id: i32, body: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if !s.has_java || s.java.closed {
+        return false
+    }
+    s.java.send_packet(id, body)
+}
+
+fn Session.java_chat(mut s: Session, msg: str) needs { std.sys.Net, std.sys.Clock } {
+    if msg.is_empty() {
+        return
+    }
+    if msg.starts_with("/") {
+        let cmd = msg[1u64..msg.len()].clone()
+        if !cmd.is_empty() {
+            let body = build_chat_command(cmd)
+            let _ = s.java_send(PLAY_SB_CHAT_COMMAND, body.view_of())
+        }
+    } else {
+        let now_ms = std.time.wall_ns() / 1_000_000i64
+        let body = build_chat(msg, now_ms)
+        let _ = s.java_send(PLAY_SB_CHAT, body.view_of())
+    }
+}
+
+fn Session.send_java_player_action(mut s: Session, jaction: i32, x: i32, y: i32, z: i32, face: i32) needs { std.sys.Net, std.sys.Clock } {
+    s.action_sequence += 1
+    let dir = if face < 0 { 0u8 } else if face > 5 { 5u8 } else { face.to_u8() }
+    let body = build_player_action(jaction, x, y, z, dir, s.action_sequence)
+    let _ = s.java_send(PLAY_SB_PLAYER_ACTION, body.view_of())
+}
+
+fn Session.held_item_name(s: Session, m: Mapping) -> str {
+    if s.selected_hotbar < 0 || s.selected_hotbar > 8 {
+        return ""
+    }
+    let idx = 36u64 + s.selected_hotbar.to_u64()
+    if idx >= s.player_items.len() {
+        return ""
+    }
+    let item = s.player_items[idx]
+    if item.network_id == 0 {
+        return ""
+    }
+    let map_opt = m.item_by_network_id(item.network_id)
+    match map_opt {
+        .Some(v) => v.name,
+        .None => "",
+    }
+}
+
+fn is_non_breaking_weapon(name: str) -> bool {
+    name.ends_with("_sword") || name.ends_with("_spear")
+        || name == "minecraft:trident" || name == "minecraft:mace"
+}
+
+fn Session.crack_rate_data(s: Session) -> i32 {
+    let base = 1.0f32 / 150.0f32
+    let speed = 1.0f32
+    if s.haste_level > 0 {
+        speed *= 1.0f32 + 0.2f32 * s.haste_level.to_f32()
+    }
+    if s.fatigue_level > 0 {
+        let f = 1.0f32
+        for _ in 0..s.fatigue_level.to_u64() {
+            f *= 0.3f32
+        }
+        speed *= f
+    }
+    let v = (base * speed * 65535.0f32).to_i32()
+    if v < 1i32 { return 1i32 }
+    if v > 65535i32 { return 65535i32 }
+    v
+}
+
+fn Session.send_cracking(mut s: Session, event_id: i32, x: i32, y: i32, z: i32, data: i32, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    s.send_full(xb_bedrock_proto.level_event(
+        event_id, x.to_f32(), y.to_f32(), z.to_f32(), data,
+    ), mut out)
+}
+
+fn Session.stop_cracking(mut s: Session, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    if s.dig_active {
+        let dx = s.dig_x
+        let dy = s.dig_y
+        let dz = s.dig_z
+        s.send_cracking(3601i32, dx, dy, dz, 0, mut out)
+        s.dig_active = false
+        s.dig_started = false
+        s.dig_crack = 0i32
+    }
+}
+
+fn Session.cached_block_rid(s: Session, x: i32, y: i32, z: i32) -> Option<u32> {
+    let key = chunk_key(x >> 4i32, z >> 4i32)
+    let ch_opt = s.chunks.get_view(key)
+    let .Some(ch) = ch_opt else { return .None }
+    let rel = (y >> 4i32) - ch.min_section_y.to_i32()
+    if rel < 0 || rel.to_u64() >= ch.sections.len() {
+        return .None
+    }
+    let sec = ch.sections[rel.to_u64()]
+    if sec.all_air {
+        return .Some(ch.air_rid)
+    }
+    let lx = (x & 15i32).to_u64()
+    let ly = (y & 15i32).to_u64()
+    let lz = (z & 15i32).to_u64()
+    let idx = (lx << 8u64) | (lz << 4u64) | ly
+    if idx < sec.blocks.len() {
+        return .Some(sec.blocks[idx])
+    }
+    .Some(ch.air_rid)
+}
+
+fn Session.send_restorative_block(mut s: Session, m: Mapping, x: i32, y: i32, z: i32, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    let rid_opt = s.cached_block_rid(x, y, z)
+    let .Some(rid) = rid_opt else { return }
+    let air_opt = m.block_runtime_id(0u64)
+    let .Some(air) = air_opt else { return }
+    s.send_full(xb_bedrock_proto.update_block(s.protocol, x, y, z, rid, 3u32, 0u32), mut out)
+    let key = block_key(x, y, z)
+    let l1 = if s.waterlogged_blocks.contains(key) { water_runtime_id() } else { air }
+    s.send_full(xb_bedrock_proto.update_block(s.protocol, x, y, z, l1, 3u32, 1u32), mut out)
+}
+
+fn Session.start_dig(mut s: Session, m: Mapping, x: i32, y: i32, z: i32, face: i32, mut out: Vec<Vec<u8>>) needs { std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    let creative = s.java.gamemode == 1
+    let held = s.held_item_name(m)
+    if creative && is_non_breaking_weapon(held) {
+        s.stop_cracking(mut out)
+        s.send_restorative_block(m, x, y, z, mut out)
+        return
+    }
+    if s.dig_active && (s.dig_x != x || s.dig_y != y || s.dig_z != z) {
+        let ox = s.dig_x
+        let oy = s.dig_y
+        let oz = s.dig_z
+        let of = s.dig_face
+        s.stop_cracking(mut out)
+        s.send_java_player_action(2, ox, oy, oz, of)
+    }
+    if !s.dig_active || s.dig_x != x || s.dig_y != y || s.dig_z != z {
+        s.dig_active = true
+        s.dig_x = x
+        s.dig_y = y
+        s.dig_z = z
+        s.dig_face = face
+        s.dig_started = true
+        s.dig_crack = s.crack_rate_data()
+        s.send_java_player_action(0, x, y, z, face)
+        s.send_cracking(3600i32, x, y, z, s.dig_crack, mut out)
+    } else {
+        s.dig_face = face
+        let crack = s.crack_rate_data()
+        if crack != s.dig_crack {
+            s.dig_crack = crack
+            s.send_cracking(3602i32, x, y, z, crack, mut out)
+        }
+    }
+}
+
+fn Session.clear_last_break_if_match(mut s: Session, x: i32, y: i32, z: i32) {
+    if s.last_break_valid && s.last_break_x == x && s.last_break_y == y && s.last_break_z == z {
+        s.last_break_valid = false
+    }
+}
+
+fn Session.emit_pending_break_particles(
+    mut s: Session,
+    x: i32,
+    y: i32,
+    z: i32,
+    new_state: i32,
+    mut out: Vec<Vec<u8>>,
+) needs { xb_ossl.Ossl } {
+    if s.last_break_valid && s.last_break_x == x && s.last_break_y == y && s.last_break_z == z {
+        let rid = s.last_break_rid
+        s.last_break_valid = false
+        if new_state == 0 && rid != 0u32 {
+            s.send_full(xb_bedrock_proto.level_event(
+                2001i32, x.to_f32() + 0.5f32, y.to_f32() + 0.5f32, z.to_f32() + 0.5f32, rid.to_i32(),
+            ), mut out)
+        }
+    }
+}
+
+fn Session.predict_destroy(mut s: Session, m: Mapping, x: i32, y: i32, z: i32, face: i32, mut out: Vec<Vec<u8>>) needs { std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    let creative = s.java.gamemode == 1
+    let held = s.held_item_name(m)
+    if creative && is_non_breaking_weapon(held) {
+        s.stop_cracking(mut out)
+        s.send_restorative_block(m, x, y, z, mut out)
+        return
+    }
+    let same_active = s.dig_active && s.dig_x == x && s.dig_y == y && s.dig_z == z
+    s.stop_cracking(mut out)
+    let old_rid_opt = s.cached_block_rid(x, y, z)
+    let air_opt = m.block_runtime_id(0u64)
+    if old_rid_opt is .Some(old_rid) && air_opt is .Some(air_rid) {
+        if old_rid != 0u32 && old_rid != air_rid {
+            s.last_break_valid = true
+            s.last_break_x = x
+            s.last_break_y = y
+            s.last_break_z = z
+            s.last_break_rid = old_rid
+        }
+    }
+    if same_active {
+        s.send_java_player_action(3, x, y, z, face)
+    } else if creative {
+        s.send_java_player_action(0, x, y, z, face)
+    } else {
+        s.send_java_player_action(3, x, y, z, face)
+    }
+}
+
+fn Session.java_block_action(mut s: Session, m: Mapping, action: i32, x: i32, y: i32, z: i32, face: i32, mut out: Vec<Vec<u8>>) needs { std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    if action == 0 {
+        s.start_dig(m, x, y, z, face, mut out)
+    } else if action == 1 {
+        s.stop_cracking(mut out)
+        s.send_java_player_action(2, x, y, z, face)
+    } else if action == 2 {
+        if s.dig_active {
+            let ox = s.dig_x
+            let oy = s.dig_y
+            let oz = s.dig_z
+            let of = s.dig_face
+            s.stop_cracking(mut out)
+            s.send_java_player_action(2, ox, oy, oz, of)
+        } else {
+            s.stop_cracking(mut out)
+        }
+    } else if action == 13 || action == 26 {
+        s.predict_destroy(m, x, y, z, face, mut out)
+    } else if action == 18 || action == 27 {
+        if !s.dig_active || s.dig_x != x || s.dig_y != y || s.dig_z != z {
+            s.start_dig(m, x, y, z, face, mut out)
+        } else {
+            let crack = s.crack_rate_data()
+            if crack != s.dig_crack {
+                s.dig_crack = crack
+                s.send_cracking(3602i32, x, y, z, crack, mut out)
+            }
+        }
+    }
+}
+
+fn Session.java_item_use(mut s: Session, action_type: u32, x: i32, y: i32, z: i32, face: i32, cx: f32, cy: f32, cz: f32) needs { std.sys.Net, std.sys.Clock } {
+    if action_type == 0u32 {
+        s.last_clicked_valid = true
+        s.last_clicked_x = x
+        s.last_clicked_y = y
+        s.last_clicked_z = z
+        s.action_sequence += 1
+        let dir = if face < 0 { 0u8 } else if face > 5 { 5u8 } else { face.to_u8() }
+        let body = build_use_item_on(x, y, z, dir, cx, cy, cz, s.action_sequence)
+        let _ = s.java_send(PLAY_SB_USE_ITEM_ON, body.view_of())
+    } else if action_type == 1u32 {
+        s.action_sequence += 1
+        let body = build_use_item(s.action_sequence, s.yaw, s.pitch)
+        let _ = s.java_send(PLAY_SB_USE_ITEM, body.view_of())
+    } else if action_type == 2u32 {
+        s.send_java_player_action(3, x, y, z, face)
+    }
+}
+
+fn Session.reject_drop_tx(mut s: Session, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    s.send_resync(mut out)
+}
+
+fn Session.handle_normal_tx(
+    mut s: Session,
+    actions: Vec<InvTxAction>,
+    mut out: Vec<Vec<u8>>,
+) needs { std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    let world_idx = -1i32
+    let cont_idx = -1i32
+    let has_other = false
+    for i in 0..actions.len() {
+        let st = actions[i].source_type
+        if st == 2u32 {
+            if world_idx >= 0 {
+                s.reject_drop_tx(mut out)
+                return
+            }
+            world_idx = i.to_i32()
+        } else if st == 0u32 {
+            if cont_idx >= 0 {
+                s.reject_drop_tx(mut out)
+                return
+            }
+            cont_idx = i.to_i32()
+        } else {
+            has_other = true
+        }
+    }
+    if world_idx < 0 {
+        return
+    }
+    if cont_idx < 0 || has_other || actions.len() != 2u64 {
+        s.reject_drop_tx(mut out)
+        return
+    }
+    let w = actions[world_idx.to_u64()]
+    let c = actions[cont_idx.to_u64()]
+    if w.old_item.network_id != 0 || w.old_item.count != 0u16 {
+        s.reject_drop_tx(mut out)
+        return
+    }
+    let drop_id = w.new_item.network_id
+    let drop_count = w.new_item.count.to_u32()
+    if drop_id == 0 || drop_count == 0u32 {
+        s.reject_drop_tx(mut out)
+        return
+    }
+    let wid = if c.has_window { c.window_id } else { 0i32 }
+    let auth_id = 0i32
+    let auth_count = 0u16
+    let auth_meta = 0u32
+    let java_cid = 0i32
+    let java_slot = 0i16
+    let mapped = true
+    if wid == 0i32 {
+        if c.slot <= 8u32 {
+            let pidx = 36u64 + c.slot.to_u64()
+            if pidx >= s.player_items.len() {
+                mapped = false
+            } else {
+                auth_id = s.player_items[pidx].network_id
+                auth_count = s.player_items[pidx].count
+                auth_meta = s.player_items[pidx].metadata
+                if s.has_open_container {
+                    java_cid = s.open_container_id.to_i32()
+                    java_slot = (s.open_container_local_count.to_u64() + 27u64 + c.slot.to_u64()).to_i16()
+                } else {
+                    java_cid = 0i32
+                    java_slot = (36u64 + c.slot.to_u64()).to_i16()
+                }
+            }
+        } else if c.slot >= 9u32 && c.slot <= 35u32 {
+            let pidx = c.slot.to_u64()
+            if pidx >= s.player_items.len() {
+                mapped = false
+            } else {
+                auth_id = s.player_items[pidx].network_id
+                auth_count = s.player_items[pidx].count
+                auth_meta = s.player_items[pidx].metadata
+                if s.has_open_container {
+                    java_cid = s.open_container_id.to_i32()
+                    java_slot = (s.open_container_local_count.to_u64() + c.slot.to_u64() - 9u64).to_i16()
+                } else {
+                    java_cid = 0i32
+                    java_slot = c.slot.to_i16()
+                }
+            }
+        } else {
+            mapped = false
+        }
+    } else if wid == 119i32 && c.slot == 0u32 {
+        if 45u64 < s.player_items.len() {
+            auth_id = s.player_items[45].network_id
+            auth_count = s.player_items[45].count
+            auth_meta = s.player_items[45].metadata
+            java_cid = 0i32
+            java_slot = 45i16
+        } else {
+            mapped = false
+        }
+    } else if s.has_open_container && wid == s.open_container_id.to_i32()
+        && c.slot.to_u64() < s.open_items.len()
+        && c.slot.to_u64() < s.open_container_local_count.to_u64() {
+        let oi = c.slot.to_u64()
+        auth_id = s.open_items[oi].network_id
+        auth_count = s.open_items[oi].count
+        auth_meta = s.open_items[oi].metadata
+        java_cid = wid
+        java_slot = c.slot.to_i16()
+    } else {
+        mapped = false
+    }
+    if !mapped {
+        s.reject_drop_tx(mut out)
+        return
+    }
+    if auth_id == 0 || auth_id != c.old_item.network_id || auth_count != c.old_item.count
+        || auth_meta != c.old_item.metadata || auth_id != drop_id {
+        s.reject_drop_tx(mut out)
+        return
+    }
+    let have = auth_count.to_u32()
+    if drop_count > have {
+        s.reject_drop_tx(mut out)
+        return
+    }
+    let full = drop_count == have
+    if !full && drop_count != 1u32 {
+        s.reject_drop_tx(mut out)
+        return
+    }
+    let rem = have - drop_count
+    if rem == 0u32 {
+        if c.new_item.network_id != 0 || c.new_item.count != 0u16 {
+            s.reject_drop_tx(mut out)
+            return
+        }
+    } else {
+        if c.new_item.network_id != auth_id || c.new_item.count != rem.to_u16() {
+            s.reject_drop_tx(mut out)
+            return
+        }
+    }
+    if java_cid == 0i32 && java_slot >= 36i16 && java_slot <= 44i16
+        && (java_slot.to_i32() - 36i32) == s.selected_hotbar {
+        let jaction = if full { 4i32 } else { 5i32 }
+        s.send_java_player_action(jaction, 0, 0, 0, 0)
+    } else {
+        let button = if full { 1u8 } else { 0u8 }
+        let b = build_container_click(
+            java_cid, s.last_container_state_id, java_slot, button, 4i32,
+        )
+        let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b.view_of())
+    }
+}
+
+fn has_predicted_break(a: AuthInput, x: i32, y: i32, z: i32) -> bool {
+    for i in 0..a.block_actions.len() {
+        let ba = a.block_actions[i]
+        if ba.action_type == 26 && ba.x == x && ba.y == y && ba.z == z {
+            return true
+        }
+    }
+    false
+}
+
+fn Session.handle_auth_input(
+    mut s: Session,
+    a: AuthInput,
+    m: Mapping,
+    mut out: Vec<Vec<u8>>,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, xb_ossl.Ossl } {
+    s.tick = a.tick
+    let client_x = a.x.to_f64()
+    let client_y = a.y.to_f64() - 1.62f64
+    let client_z = a.z.to_f64()
+    let suppress = a.tick <= s.teleport_suppress_until
+    if s.auth_valid && !suppress {
+        let dx = client_x - s.auth_x
+        let dy = client_y - s.auth_y
+        let dz = client_z - s.auth_z
+        let dist_sq = dx * dx + dy * dy + dz * dz
+        if dist_sq > 36.0f64 || dy > 6.0f64 || dy < -6.0f64 {
+            let ctick = if a.tick == 0u64 { 1u64 } else { a.tick }
+            let corr_dx = (s.auth_x - client_x).to_f32()
+            let corr_dy = (s.auth_y - client_y).to_f32()
+            let corr_dz = (s.auth_z - client_z).to_f32()
+            let pkt = xb_bedrock_proto.correct_player_move_prediction(
+                0u8,
+                s.auth_x.to_f32(), (s.auth_y + 1.62f64).to_f32(), s.auth_z.to_f32(),
+                corr_dx, corr_dy, corr_dz,
+                a.pitch, a.yaw,
+                s.auth_on_ground,
+                ctick,
+            )
+            s.send_full(pkt, mut out)
+            s.pos_x = s.auth_x
+            s.pos_y = s.auth_y
+            s.pos_z = s.auth_z
+            s.on_ground = s.auth_on_ground
+            s.yaw = a.yaw
+            s.pitch = a.pitch
+            let body = build_move_pos_rot(s.pos_x, s.pos_y, s.pos_z, s.yaw, s.pitch, s.on_ground, false)
+            let _ = s.java_send(PLAY_SB_MOVE_PLAYER_POS_ROT, body.view_of())
+            let _ = s.java_send(PLAY_SB_CLIENT_TICK_END, [])
+            return
+        }
+    }
+    s.pos_x = client_x
+    s.pos_y = client_y
+    s.pos_z = client_z
+    s.yaw = a.yaw
+    s.pitch = a.pitch
+    let vert_coll = (a.flags & (1u64 << 50u32)) != 0u64
+    let horiz_coll = (a.flags & (1u64 << 49u32)) != 0u64
+    let jumping = (a.flags & (1u64 << 6u32)) != 0u64
+    if vert_coll && a.delta_y <= 0.0f32 {
+        s.on_ground = true
+    } else if jumping || a.delta_y > 0.05f32 {
+        s.on_ground = false
+    }
+    if !s.auth_valid || suppress {
+        s.auth_valid = true
+        s.auth_x = client_x
+        s.auth_y = client_y
+        s.auth_z = client_z
+        s.auth_on_ground = s.on_ground
+    } else {
+        s.auth_x = client_x
+        s.auth_y = client_y
+        s.auth_z = client_z
+        s.auth_on_ground = s.on_ground
+    }
+    let sample = MoveSample {
+        tick: a.tick,
+        x: client_x, y: client_y, z: client_z,
+        yaw: a.yaw, pitch: a.pitch,
+        on_ground: s.on_ground,
+    }
+    if s.move_history.len() < 40u64 {
+        s.move_history.push(sample)
+    } else {
+        let idx = s.move_hist_next % 40u64
+        s.move_history[idx] = sample
+        s.move_hist_next = (s.move_hist_next + 1u64) % 40u64
+    }
+    let body = build_move_pos_rot(s.pos_x, s.pos_y, s.pos_z, s.yaw, s.pitch, s.on_ground, horiz_coll)
+    let _ = s.java_send(PLAY_SB_MOVE_PLAYER_POS_ROT, body.view_of())
+
+    let start_sprint = (a.flags & (1u64 << 25u32)) != 0u64
+    let stop_sprint = (a.flags & (1u64 << 26u32)) != 0u64
+    let sprinting = (a.flags & (1u64 << 20u32)) != 0u64
+    let want_sprint = start_sprint || ((sprinting) && !stop_sprint)
+    if want_sprint != s.sprinting {
+        s.sprinting = want_sprint
+        let pb = build_player_command(s.player_entity_id, if want_sprint { 1 } else { 2 }, 0)
+        let _ = s.java_send(PLAY_SB_PLAYER_COMMAND, pb.view_of())
+    }
+    let start_sneak = (a.flags & (1u64 << 27u32)) != 0u64
+    let stop_sneak = (a.flags & (1u64 << 28u32)) != 0u64
+    let sneaking = (a.flags & (1u64 << 8u32)) != 0u64
+    s.sneaking = start_sneak || (sneaking && !stop_sneak)
+
+    let start_fly = (a.flags & (1u64 << 42u32)) != 0u64
+    let stop_fly = (a.flags & (1u64 << 43u32)) != 0u64
+    if start_fly && !s.flying {
+        s.flying = true
+        let b = build_player_abilities(true)
+        let _ = s.java_send(PLAY_SB_PLAYER_ABILITIES, b.view_of())
+    } else if stop_fly && s.flying {
+        s.flying = false
+        let b = build_player_abilities(false)
+        let _ = s.java_send(PLAY_SB_PLAYER_ABILITIES, b.view_of())
+    }
+
+    let in_flags: u8 = 0u8
+    if a.move_z > 0.05f32 { in_flags |= 1u8 }
+    if a.move_z < -0.05f32 { in_flags |= 2u8 }
+    if a.move_x > 0.05f32 { in_flags |= 4u8 }
+    if a.move_x < -0.05f32 { in_flags |= 8u8 }
+    if jumping { in_flags |= 16u8 }
+    if s.sneaking { in_flags |= 32u8 }
+    if s.sprinting { in_flags |= 64u8 }
+    if in_flags != s.last_input_flags {
+        s.last_input_flags = in_flags
+        let b = build_player_input(
+            (in_flags & 1u8) != 0u8, (in_flags & 2u8) != 0u8,
+            (in_flags & 4u8) != 0u8, (in_flags & 8u8) != 0u8,
+            (in_flags & 16u8) != 0u8, (in_flags & 32u8) != 0u8,
+            (in_flags & 64u8) != 0u8,
+        )
+        let _ = s.java_send(PLAY_SB_PLAYER_INPUT, b.view_of())
+    }
+
+    if a.has_item_use {
+        let iu = a.item_use
+        if iu.hotbar_slot >= 0 && iu.hotbar_slot <= 8 {
+            s.selected_hotbar = iu.hotbar_slot
+        }
+        s.java_item_use(iu.action_type, iu.x, iu.y, iu.z, iu.face, iu.click_x, iu.click_y, iu.click_z)
+    }
+    for bi in 0..a.block_actions.len() {
+        let ba = a.block_actions[bi]
+        if ba.action_type == 1 && has_predicted_break(a, ba.x, ba.y, ba.z) {
+            continue
+        }
+        s.java_block_action(m, ba.action_type, ba.x, ba.y, ba.z, ba.face, mut out)
+    }
+    if a.has_stack_request {
+        let reqs: Vec<StackRequest> = Vec.with_capacity(1u64)
+        reqs.push(a.stack_request.clone())
+        s.handle_stack_requests(reqs, m, mut out)
+    }
+    let _ = s.java_send(PLAY_SB_CLIENT_TICK_END, [])
+}
+
+pub fn Session.on_bedrock_frame(
+    mut s: Session,
+    frame: [u8],
+    m: Mapping,
+    mut out: Vec<Vec<u8>>,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, xb_ossl.Ossl } {
+    if s.closed {
+        return
+    }
+    if frame.len() < 2u64 || frame[0] != GAME_PACKET_ID {
+        std.sys.Stdio.eprintln("xb_geyser: invalid bedrock frame header (transport=${s.transport} bytes=${frame.len()})")
+        return
+    }
+    let payload_opt: Option<Vec<u8>> = if s.has_cipher {
+        s.cipher.decrypt(frame[1u64..frame.len()])
+    } else {
+        let p: Vec<u8> = Vec.with_capacity(frame.len() - 1u64)
+        p.push_bytes(frame[1u64..frame.len()])
+        .Some(p)
+    }
+    let .Some(payload) = payload_opt else {
+        std.sys.Stdio.eprintln("xb_geyser: bedrock frame decrypt failed (transport=${s.transport} protocol=${s.protocol} bytes=${frame.len()})")
+        s.closed = true
+        return
+    }
+    let pkts_opt = decode_batch_payload(payload.view_of(), s.compression_enabled)
+    let .Some(pkts) = pkts_opt else {
+        std.sys.Stdio.eprintln("xb_geyser: bedrock batch decode failed (transport=${s.transport} protocol=${s.protocol} bytes=${payload.len()})")
+        s.closed = true
+        return
+    }
+    for i in 0..pkts.len() {
+        let pkt = pkts[i]
+        let id = pkt.id
+        let body = pkt.body.view_of()
+        s.on_bedrock_packet(id, body, m, mut out)
+        if s.closed {
+            break
+        }
+    }
+}
+
+fn Session.on_bedrock_packet(
+    mut s: Session,
+    id: u32,
+    body: [u8],
+    m: Mapping,
+    mut out: Vec<Vec<u8>>,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, xb_ossl.Ossl } {
+    if s.state == 0u8 {
+        if id == xb_bedrock_proto.PKT_REQUEST_NETWORK_SETTINGS {
+            if s.settings_received || s.login_received {
+                s.reject_protocol("network settings replay", mut out)
+                return
+            }
+            let proto_opt = xb_bedrock_proto.decode_request_network_settings(body)
+            let .Some(proto) = proto_opt else {
+                std.sys.Stdio.eprintln("xb_geyser: network settings decode failed (transport=${s.transport} bytes=${body.len()})")
+                s.send_disconnect("Invalid network settings", mut out)
+                return
+            }
+            if !(proto == 944u32 || (proto >= 2225u32 && proto <= 2259u32)) {
+                let status: i32 = if proto < 2225u32 { 1 } else { 2 }
+                std.sys.Stdio.eprintln("xb_geyser: unsupported bedrock protocol (transport=${s.transport} protocol=${proto})")
+                s.send_full(xb_bedrock_proto.play_status(status), mut out)
+                s.closed = true
+                return
+            }
+            s.protocol = proto
+            s.settings_received = true
+            let ns_full = xb_bedrock_proto.network_settings(proto)
+            let raw_opt = raw_of_full(ns_full)
+            let .Some(ns_pkt) = raw_opt else {
+                std.sys.Stdio.eprintln("xb_geyser: network settings encode failed (protocol=${proto})")
+                s.closed = true
+                return
+            }
+            let pkts: Vec<RawPacket> = Vec.with_capacity(1u64)
+            pkts.push(ns_pkt)
+            s.encode_batch(mut pkts, mut out)
+            s.compression_enabled = true
+            s.compression_algo = COMPRESSION_ZLIB
+        } else if id == xb_bedrock_proto.PKT_LOGIN {
+            if !s.settings_received || s.login_received {
+                s.reject_protocol("login out of order", mut out)
+                return
+            }
+            let login_opt = xb_bedrock_proto.decode_login(body)
+            let .Some((proto, chain_json, cd_jwt)) = login_opt else {
+                std.sys.Stdio.eprintln("xb_geyser: login packet rejected (transport=${s.transport} bytes=${body.len()})")
+                s.send_disconnect("Invalid login packet", mut out)
+                return
+            }
+            if proto != s.protocol {
+                std.sys.Stdio.eprintln("xb_geyser: login protocol mismatch (transport=${s.transport} negotiated=${s.protocol} login=${proto})")
+                s.send_disconnect("Protocol mismatch", mut out)
+                return
+            }
+            if !(proto == 944u32 || (proto >= 2225u32 && proto <= 2259u32)) {
+                std.sys.Stdio.eprintln("xb_geyser: unsupported login protocol (transport=${s.transport} protocol=${proto})")
+                s.send_disconnect("Unsupported protocol", mut out)
+                return
+            }
+            s.login_received = true
+            let jwk: Option<Jwk> = if s.online {
+                let token_opt = peek_oidc_token(chain_json)
+                match token_opt {
+                    .Some(token) => {
+                        let kid_opt = peek_oidc_kid(chain_json)
+                        let kid = match kid_opt { .Some(k) => k, .None => "" }
+                        let keys_opt = fetch_jwks()
+                        let .Some(keys) = keys_opt else {
+                            std.sys.Stdio.eprintln("xb_geyser: authentication service unavailable (transport=${s.transport} protocol=${s.protocol})")
+                            s.send_disconnect("Authentication service unavailable", mut out)
+                            return
+                        }
+                        select_jwk(keys, kid)
+                    },
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            let id_opt = parse_login_identity(
+                s.protocol, chain_json, cd_jwt, s.online, jwk,
+                s.username_prefix, s.replace_spaces,
+            )
+            let .Some(ident) = id_opt else {
+                std.sys.Stdio.eprintln("xb_geyser: login identity rejected (online=${s.online} protocol=${s.protocol})")
+                s.send_disconnect("Authentication failed", mut out)
+                return
+            }
+            s.self_uuid = ident.java_uuid.clone()
+            s.self_name = ident.java_username.clone()
+            s.language = ident.language_code.clone()
+            if s.transport == 0u8 {
+                if ident.client_public_key_b64.is_empty() {
+                    std.sys.Stdio.eprintln("xb_geyser: encryption key required (transport=${s.transport} protocol=${s.protocol})")
+                    s.send_disconnect("Encryption key required", mut out)
+                    return
+                }
+                let hs_opt = server_handshake(ident.client_public_key_b64)
+                let .Some(hs) = hs_opt else {
+                    std.sys.Stdio.eprintln("xb_geyser: encryption handshake failed (transport=${s.transport} protocol=${s.protocol})")
+                    s.send_disconnect("Encryption handshake failed", mut out)
+                    return
+                }
+                s.send_full(xb_bedrock_proto.server_to_client_handshake(hs.jwt.clone()), mut out)
+                s.cipher = hs.cipher
+                s.has_cipher = true
+                s.awaiting_c2s = true
+            } else {
+                s.begin_resource_packs(mut out)
+            }
+        } else if id == xb_bedrock_proto.PKT_CLIENT_TO_SERVER_HANDSHAKE {
+            if s.transport != 0u8 || !s.login_received || !s.awaiting_c2s || !body.is_empty() {
+                s.reject_protocol("unexpected handshake ack", mut out)
+                return
+            }
+            s.awaiting_c2s = false
+            s.begin_resource_packs(mut out)
+        } else if id == xb_bedrock_proto.PKT_RESOURCE_PACK_CLIENT_RESPONSE {
+            s.reject_protocol("premature resource pack response", mut out)
+        } else {
+            return
+        }
+        return
+    }
+    if s.state == 1u8 {
+        if id == xb_bedrock_proto.PKT_RESOURCE_PACK_CLIENT_RESPONSE {
+            if s.pack_completed {
+                s.reject_protocol("resource pack response replay", mut out)
+                return
+            }
+            let st_opt = xb_bedrock_proto.decode_resource_pack_client_response(s.protocol, body)
+            let .Some(st) = st_opt else {
+                std.sys.Stdio.eprintln("xb_geyser: resource pack response rejected (transport=${s.transport} protocol=${s.protocol} bytes=${body.len()})")
+                s.send_disconnect("Invalid resource pack response", mut out)
+                return
+            }
+            if st == 0u32 {
+                std.sys.Stdio.eprintln("xb_geyser: resource pack refused (transport=${s.transport} protocol=${s.protocol})")
+                s.send_disconnect("Resource pack refused", mut out)
+            } else if st == 1u32 || st == 2u32 {
+                if s.pack_stack_sent {
+                    s.reject_protocol("resource pack stack replay", mut out)
+                    return
+                }
+                s.pack_stack_sent = true
+                s.send_full(xb_bedrock_proto.resource_pack_stack(s.protocol), mut out)
+            } else if st == 3u32 {
+                if !s.pack_stack_sent {
+                    s.reject_protocol("resource pack completed before stack", mut out)
+                    return
+                }
+                s.pack_completed = true
+                s.state = 2u8
+                let j_opt = connect_with_protocol(
+                    s.backend, s.secret, s.self_name, s.self_uuid.view_of(), s.language, s.ip_text, s.backend_protocol,
+                )
+                let .Some(j) = j_opt else {
+                    std.sys.Stdio.eprintln("xb_geyser: backend connect failed (transport=${s.transport} protocol=${s.protocol})")
+                    s.send_disconnect("Backend unavailable", mut out)
+                    return
+                }
+                s.java = j
+                s.has_java = true
+            } else {
+                s.reject_protocol("unknown resource pack response", mut out)
+            }
+        } else if id == xb_bedrock_proto.PKT_CLIENT_CACHE_STATUS {
+            let cc_opt = xb_bedrock_proto.decode_client_cache_status(body)
+            let .Some(enabled) = cc_opt else {
+                std.sys.Stdio.eprintln("xb_geyser: client cache status rejected (transport=${s.transport} bytes=${body.len()})")
+                s.send_disconnect("Invalid client cache status", mut out)
+                return
+            }
+            s.client_cache_enabled = enabled
+        } else if id == xb_bedrock_proto.PKT_REQUEST_NETWORK_SETTINGS
+            || id == xb_bedrock_proto.PKT_LOGIN
+            || id == xb_bedrock_proto.PKT_CLIENT_TO_SERVER_HANDSHAKE {
+            s.reject_protocol("handshake packet after login", mut out)
+        } else {
+            return
+        }
+        return
+    }
+    if s.state != 2u8 {
+        return
+    }
+    if id == xb_bedrock_proto.PKT_RESOURCE_PACK_CLIENT_RESPONSE
+        || id == xb_bedrock_proto.PKT_REQUEST_NETWORK_SETTINGS
+        || id == xb_bedrock_proto.PKT_LOGIN
+        || id == xb_bedrock_proto.PKT_CLIENT_TO_SERVER_HANDSHAKE {
+        s.reject_protocol("handshake packet during play", mut out)
+        return
+    }
+    if id == xb_bedrock_proto.PKT_CLIENT_CACHE_STATUS {
+        let cc_opt = xb_bedrock_proto.decode_client_cache_status(body)
+        let .Some(enabled) = cc_opt else {
+            std.sys.Stdio.eprintln("xb_geyser: client cache status rejected (transport=${s.transport} bytes=${body.len()})")
+            return
+        }
+        s.client_cache_enabled = enabled
+        return
+    }
+    if id == xb_bedrock_proto.PKT_PLAYER_AUTH_INPUT {
+        let a_opt = decode_player_auth_input(s.protocol, body)
+        let .Some(a) = a_opt else {
+            std.sys.Stdio.eprintln("xb_geyser: player auth input rejected (transport=${s.transport} protocol=${s.protocol} bytes=${body.len()})")
+            return
+        }
+        s.handle_auth_input(a, m, mut out)
+    } else if id == xb_bedrock_proto.PKT_ITEM_STACK_REQUEST {
+        let reqs_opt = decode_item_stack_requests(body)
+        let .Some(reqs) = reqs_opt else {
+            std.sys.Stdio.eprintln("xb_geyser: item stack request rejected (transport=${s.transport} protocol=${s.protocol} bytes=${body.len()})")
+            return
+        }
+        s.handle_stack_requests(reqs, m, mut out)
+    } else if id == xb_bedrock_proto.PKT_MODAL_FORM_RESPONSE {
+        handle_form_response(mut s, body)
+    } else if id == xb_bedrock_proto.PKT_TEXT {
+        let t_opt = xb_bedrock_proto.decode_text(s.protocol, body)
+        let .Some((_ty, _src, msg)) = t_opt else { return }
+        s.java_chat(msg)
+    } else if id == xb_bedrock_proto.PKT_CHAT {
+        let c_opt = xb_bedrock_proto.decode_chat_v2259(body)
+        let .Some((_author, msg)) = c_opt else { return }
+        s.java_chat(msg)
+    } else if id == xb_bedrock_proto.PKT_COMMAND_REQUEST {
+        let cmd_opt = xb_bedrock_proto.decode_command_request(body)
+        let .Some((raw_cmd, _origin)) = cmd_opt else { return }
+        let clean = if raw_cmd.starts_with("/") { raw_cmd[1u64..raw_cmd.len()].clone() } else { raw_cmd }
+        if !clean.is_empty() {
+            let b = build_chat_command(clean)
+            let _ = s.java_send(PLAY_SB_CHAT_COMMAND, b.view_of())
+        }
+    } else if id == xb_bedrock_proto.PKT_REQUEST_CHUNK_RADIUS {
+        let r_opt = xb_bedrock_proto.decode_request_chunk_radius(body)
+        let .Some(req) = r_opt else { return }
+        let clamped = if req < 2 { 2 } else if req > 32 { 32 } else { req }
+        s.chunk_radius = clamped
+        s.send_full(xb_bedrock_proto.chunk_radius_updated(clamped), mut out)
+    } else if id == xb_bedrock_proto.PKT_SUB_CHUNK_REQUEST {
+        let req_opt = decode_sub_chunk_request(body)
+        let .Some(req) = req_opt else {
+            std.sys.Stdio.eprintln("xb_geyser: sub chunk request rejected (transport=${s.transport} protocol=${s.protocol} bytes=${body.len()})")
+            return
+        }
+        let entries: Vec<xb_bedrock_proto.SubChunkEntryOut> = Vec.with_capacity(req.offsets.len())
+        let cur_dim = bedrock_dimension_from_name(s.java.dimension_name)
+        for i in 0..req.offsets.len() {
+            let off = req.offsets[i]
+            entries.push(resolve_sub_chunk_entry(
+                s.chunks, req.dimension, cur_dim,
+                req.base_x, req.base_y, req.base_z, off,
+            ))
+        }
+        let pkt = xb_bedrock_proto.sub_chunk_entries(
+            s.protocol, req.dimension, req.base_x, req.base_y, req.base_z, entries,
+        )
+        s.send_full(pkt, mut out)
+    } else if id == xb_bedrock_proto.PKT_MOB_EQUIPMENT {
+        let slot_opt = xb_bedrock_proto.decode_mob_equipment_hotbar(body, s.protocol)
+        let .Some(slot) = slot_opt else { return }
+        if slot <= 8u8 {
+            s.selected_hotbar = slot.to_i32()
+        }
+        let b = build_set_carried_item(slot.to_i16())
+        let _ = s.java_send(PLAY_SB_SET_CARRIED_ITEM, b.view_of())
+    } else if id == xb_bedrock_proto.PKT_PLAYER_ACTION {
+        let pa_opt = decode_player_action_packet(s.protocol, body)
+        let .Some(pa) = pa_opt else { return }
+        if pa.action == 0 || pa.action == 1 || pa.action == 2 || pa.action == 13 || pa.action == 26 {
+            s.java_block_action(m, pa.action, pa.x, pa.y, pa.z, pa.face, mut out)
+        } else if pa.action == 6 {
+            let b = build_player_command(s.player_entity_id, 0, 0)
+            let _ = s.java_send(PLAY_SB_PLAYER_COMMAND, b.view_of())
+        } else if pa.action == 7 {
+            let b = build_client_command(0)
+            let _ = s.java_send(PLAY_SB_CLIENT_COMMAND, b.view_of())
+        } else if pa.action == 9 || pa.action == 10 {
+            s.sprinting = pa.action == 9
+            let b = build_player_command(s.player_entity_id, if s.sprinting { 1 } else { 2 }, 0)
+            let _ = s.java_send(PLAY_SB_PLAYER_COMMAND, b.view_of())
+        } else if pa.action == 11 || pa.action == 12 {
+            s.sneaking = pa.action == 11
+            let b = build_player_input(false, false, false, false, false, s.sneaking, s.sprinting)
+            let _ = s.java_send(PLAY_SB_PLAYER_INPUT, b.view_of())
+        } else if pa.action == 15 {
+            let b = build_player_command(s.player_entity_id, 6, 0)
+            let _ = s.java_send(PLAY_SB_PLAYER_COMMAND, b.view_of())
+        }
+    } else if id == xb_bedrock_proto.PKT_ANIMATE {
+        let a_opt = xb_bedrock_proto.decode_animate(body, s.protocol)
+        let .Some((action, _rid)) = a_opt else { return }
+        if action == 1u8 {
+            let _ = s.java_send(PLAY_SB_PUNCH, [])
+        }
+    } else if id == xb_bedrock_proto.PKT_INVENTORY_TRANSACTION {
+        let tx_opt = decode_inventory_transaction(s.protocol, body)
+        let .Some(tx) = tx_opt else {
+            std.sys.Stdio.eprintln("xb_geyser: inventory transaction rejected (transport=${s.transport} protocol=${s.protocol} bytes=${body.len()})")
+            return
+        }
+        if tx.tx_type == 3u32 {
+            let eid = tx.entity.entity_runtime_id.to_i32()
+            if tx.entity.action_type == 1u32 {
+                let b = build_attack(eid)
+                let _ = s.java_send(PLAY_SB_ATTACK, b.view_of())
+            } else {
+                let b = build_interact(eid, 0, s.sneaking)
+                let _ = s.java_send(PLAY_SB_INTERACT, b.view_of())
+            }
+        } else if tx.tx_type == 2u32 {
+            let u = tx.use_item
+            if u.hotbar_slot >= 0 && u.hotbar_slot <= 8 {
+                s.selected_hotbar = u.hotbar_slot
+            }
+            s.java_item_use(u.action_type, u.x, u.y, u.z, u.face, u.click_x, u.click_y, u.click_z)
+        } else if tx.tx_type == 4u32 {
+            s.action_sequence += 1
+            let b = build_player_action(6, 0, 0, 0, 0u8, s.action_sequence)
+            let _ = s.java_send(PLAY_SB_PLAYER_ACTION, b.view_of())
+        } else if tx.tx_type == 0u32 {
+            let acts = std.mem.take(mut tx.actions)
+            s.handle_normal_tx(acts, mut out)
+        }
+    } else if id == xb_bedrock_proto.PKT_INTERACT {
+        let i_opt = decode_interact_packet(body)
+        let .Some((action, _target)) = i_opt else { return }
+        if action == 6u8 {
+            let pkt = xb_bedrock_proto.container_open(
+                s.protocol, 0u8, 0xFFu8, s.pos_x.to_i32(), s.pos_y.to_i32(), s.pos_z.to_i32(),
+                s.unique_id,
+            )
+            let pkts: Vec<RawPacket> = Vec.with_capacity(1u64)
+            if raw_of_full(pkt) is .Some(p) { pkts.push(p) }
+            s.encode_batch(mut pkts, mut out)
+        } else if action == 3u8 {
+            s.sneaking = true
+            let b = build_player_input(false, false, false, false, false, true, s.sprinting)
+            let _ = s.java_send(PLAY_SB_PLAYER_INPUT, b.view_of())
+        }
+    } else if id == xb_bedrock_proto.PKT_CONTAINER_CLOSE {
+        let w_opt = xb_bedrock_proto.decode_container_close(body)
+        let .Some(window_id) = w_opt else { return }
+        let was_open = s.has_open_container && s.open_container_id == window_id
+        let ctype = if was_open {
+            let ct = s.open_container_type
+            s.has_open_container = false
+            s.open_container_local_count = 0u32
+            s.open_items.clear()
+            ct
+        } else {
+            0xFFu8
+        }
+        let inv_dirty = s.cursor_item.network_id != 0
+            || s.player_items[1].network_id != 0
+            || s.player_items[2].network_id != 0
+            || s.player_items[3].network_id != 0
+            || s.player_items[4].network_id != 0
+        let defer_echo = s.has_java && !s.java.closed && (was_open || (window_id == 0u8 && inv_dirty))
+        let b = build_container_close(window_id.to_i32())
+        let _ = s.java_send(PLAY_SB_CONTAINER_CLOSE, b.view_of())
+        if defer_echo {
+            s.pending_close_echo = true
+            s.close_echo_wid = window_id
+            s.close_echo_type = ctype
+        } else {
+            s.send_full(container_close_packet(window_id, ctype, false), mut out)
+        }
+        if !s.pending_requests.is_empty() {
+            let pend = std.mem.take(mut s.pending_requests)
+            for i in 0..pend.len() {
+                let groups: Vec<ResponseContainer> = Vec.new()
+                s.send_stack_response(1u8, pend[i].request_id, groups, mut out)
+            }
+            s.send_resync(mut out)
+        }
+    } else if id == xb_bedrock_proto.PKT_SET_LOCAL_PLAYER_AS_INITIALIZED {
+        let _ = s.java_send(PLAY_SB_PLAYER_LOADED, [])
+    } else if id == xb_bedrock_proto.PKT_NETWORK_STACK_LATENCY {
+        let l_opt = xb_bedrock_proto.decode_network_stack_latency(body)
+        let .Some((ts, _from_server)) = l_opt else { return }
+        s.send_full(xb_bedrock_proto.network_stack_latency(ts, false), mut out)
+    } else if id == xb_bedrock_proto.PKT_RESPAWN {
+        let r_opt = xb_bedrock_proto.decode_respawn(body)
+        let .Some((_x, _y, _z, state, _rid)) = r_opt else { return }
+        if state == 2u8 {
+            let b = build_client_command(0)
+            let _ = s.java_send(PLAY_SB_CLIENT_COMMAND, b.view_of())
+        }
+    }
+}
+
+// ---- Java clientbound translation ----
+
+pub fn Session.process_java(mut s: Session, m: Mapping, mut out: Vec<Vec<u8>>) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, xb_ossl.Ossl } {
+    if !s.has_java || s.java.closed {
+        return
+    }
+    s.play_batch_active = s.state == 2u8
+    for _ in 0..8u64 {
+        if s.closed {
+            break
+        }
+        match s.java.read_some() {
+            .Data { n: _ } => {
+                loop {
+                    let pkt_opt = s.java.next_packet()
+                    let .Some(pkt) = pkt_opt else { break }
+                    let pid_opt = xb_proxy_core.packet_id_of(pkt.view_of())
+                    let .Some((pid, off)) = pid_opt else { break }
+                    let body = pkt.view_range(off, pkt.len())
+                    s.on_java_packet(pid, body, m, mut out)
+                    if s.closed {
+                        break
+                    }
+                }
+            },
+            .Blocked => break,
+            .Closed => {
+                std.sys.Stdio.eprintln("xb_geyser: java backend closed (transport=${s.transport} protocol=${s.protocol} state=${s.state})")
+                if !s.closed {
+                    s.send_disconnect("Backend disconnected", mut out)
+                }
+                s.closed = true
+                break
+            },
+        }
+    }
+    s.play_batch_active = false
+    s.flush_play_batch_now(mut out)
+}
+

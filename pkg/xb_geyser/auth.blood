@@ -1,0 +1,733 @@
+/// Bedrock Login identity parsing: legacy ES384 chains, modern OIDC MultiplayerToken
+/// verified against the Mojang JWKS, offline identity, Floodgate UUIDs and Java names.
+namespace xb_geyser
+
+pub const MOJANG_BEDROCK_ROOT_KEY_B64: str = "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAECRXueJeTDqNRRgJi/vlRufByu/2G0i2Ebt6YMar5QX/R0DIIyrJMcUpruK4QveTfJSTp3Shlq4Gk34cD/4GUWwkv0DVuzeuB+tXija7HBxii03NHDbPAD0AKnLr2wdAp"
+pub const MOJANG_OIDC_JWKS_HOST: str = "authorization.franchise.minecraft-services.net"
+pub const MOJANG_OIDC_JWKS_PATH: str = "/.well-known/keys"
+pub const MOJANG_OIDC_ISSUER: str = "https://authorization.franchise.minecraft-services.net"
+pub const MOJANG_OIDC_AUDIENCE: str = "api://auth-minecraft-services/multiplayer"
+pub const MAX_CHAIN_LEN: u64 = 16u64
+pub const JWT_CLOCK_SKEW_SECS: i64 = 60i64
+pub const MAX_SKIN_GEOMETRY_BYTES: u64 = 262_144u64
+pub const MAX_SKIN_ANIMATION_BYTES: u64 = 65_536u64
+
+pub struct Jwk {
+    pub kty: str
+    pub kid: str
+    pub alg: str
+    pub n: str
+    pub e: str
+    pub x: str
+    pub y: str
+    pub x5u: str
+}
+
+pub struct BedrockIdentity {
+    pub bedrock_name: str
+    pub java_username: str
+    pub java_uuid: Vec<u8>
+    pub xuid: str
+    pub device_os: i32
+    pub current_input_mode: i32
+    pub language_code: str
+    pub game_version: str
+    pub skin_id: str
+    pub skin: xb_bedrock_proto.Skin
+    pub client_public_key_b64: str
+    pub authenticated_via_oidc: bool
+}
+
+pub fn parse_json_text(text: str) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn parse_json_bytes(bytes: [u8]) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.Value.parse_bytes(bytes)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn json_at(v: std.json.Value, i: u64) -> std.json.Value {
+    try {
+        v.at(i)?
+    } catch {
+        NotFound { .. } => std.json.Value.Null,
+    }
+}
+
+fn json_bool_or(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match json_get(v, key).as_bool() {
+        .Some(b) => b,
+        .None => fallback,
+    }
+}
+
+fn json_u32_or(v: std.json.Value, key: str, fallback: u32) -> u32 {
+    match json_get(v, key).as_u64() {
+        .Some(x) => x.to_u32(),
+        .None => fallback,
+    }
+}
+
+fn json_i32_or(v: std.json.Value, key: str, fallback: i32) -> i32 {
+    match json_get(v, key).as_i64() {
+        .Some(x) => x.to_i32(),
+        .None => fallback,
+    }
+}
+
+fn now_secs() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000_000i64
+}
+
+fn check_timestamps(exp: Option<i64>, nbf: Option<i64>, now: i64) -> bool {
+    let .Some(e) = exp else { return false }
+    if now > e + JWT_CLOCK_SKEW_SECS {
+        return false
+    }
+    match nbf {
+        .Some(n) => if now + JWT_CLOCK_SKEW_SECS < n { return false },
+        .None => {},
+    }
+    true
+}
+
+pub fn jwt_header_value(jwt: str) -> Option<std.json.Value> {
+    let parts_opt = split_jwt(jwt)
+    let .Some(parts) = parts_opt else { return .None }
+    let bytes_opt = b64_decode_url(parts.header_b64)
+    let .Some(bytes) = bytes_opt else { return .None }
+    parse_json_bytes(bytes.view_of())
+}
+
+pub fn jwt_payload_value(jwt: str) -> Option<std.json.Value> {
+    let parts_opt = split_jwt(jwt)
+    let .Some(parts) = parts_opt else { return .None }
+    let bytes_opt = b64_decode_url(parts.payload_b64)
+    let .Some(bytes) = bytes_opt else { return .None }
+    parse_json_bytes(bytes.view_of())
+}
+
+fn jwt_x5u(jwt: str) -> Option<str> {
+    let hv_opt = jwt_header_value(jwt)
+    let .Some(hv) = hv_opt else { return .None }
+    let s = json_claim_opt(hv, "x5u")
+    match s {
+        .Some(x) => if x.is_empty() { .None } else { .Some(x) },
+        .None => .None,
+    }
+}
+
+pub fn peek_oidc_token(chain_json: str) -> Option<str> {
+    let outer_opt = parse_json_text(chain_json)
+    let .Some(outer) = outer_opt else { return .None }
+    let token = json_claim_str(outer, "Token")
+    if token.trim().is_empty() {
+        return .None
+    }
+    .Some(token)
+}
+
+pub fn peek_oidc_kid(chain_json: str) -> Option<str> {
+    let token_opt = peek_oidc_token(chain_json)
+    let .Some(token) = token_opt else { return .None }
+    let hv_opt = jwt_header_value(token)
+    let .Some(hv) = hv_opt else { return .Some("") }
+    .Some(json_claim_str(hv, "kid"))
+}
+
+fn extract_legacy_chain(outer: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let chain_val = json_get(outer, "chain")
+    if chain_val.is_array() && chain_val.len() > 0u64 {
+        let n = chain_val.len()
+        for i in 0..n {
+            let item = json_at(chain_val, i)
+            match item.as_str() {
+                .Some(s) => out.push(s),
+                .None => {},
+            }
+        }
+        return out
+    }
+    let cert = json_claim_str(outer, "Certificate")
+    if cert.trim().is_empty() {
+        return out
+    }
+    let cert_val_opt = parse_json_text(cert)
+    let .Some(cert_val) = cert_val_opt else { return out }
+    let inner = json_get(cert_val, "chain")
+    if inner.is_array() {
+        let n = inner.len()
+        for i in 0..n {
+            let item = json_at(inner, i)
+            match item.as_str() {
+                .Some(s) => out.push(s),
+                .None => {},
+            }
+        }
+    }
+    out
+}
+
+/// Fetch the Mojang OIDC JWKS key list.
+pub fn fetch_jwks() -> Option<Vec<Jwk>> needs { xb_ossl.Ossl } {
+    let raw_opt = xb_ossl.https_get(MOJANG_OIDC_JWKS_HOST, MOJANG_OIDC_JWKS_PATH, 1_048_576u64)
+    let .Some(raw) = raw_opt else { return .None }
+    let text_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(raw.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else { return .None }
+    let root_opt = parse_json_text(text)
+    let .Some(root) = root_opt else { return .None }
+    let keys_val = json_get(root, "keys")
+    if !keys_val.is_array() {
+        return .None
+    }
+    let out: Vec<Jwk> = Vec.new()
+    let n = keys_val.len()
+    if n > 64u64 {
+        return .None
+    }
+    for i in 0..n {
+        let k = json_at(keys_val, i)
+        if !k.is_object() {
+            continue
+        }
+        out.push(Jwk {
+            kty: json_claim_str(k, "kty"),
+            kid: json_claim_str(k, "kid"),
+            alg: json_claim_str(k, "alg"),
+            n: json_claim_str(k, "n"),
+            e: json_claim_str(k, "e"),
+            x: json_claim_str(k, "x"),
+            y: json_claim_str(k, "y"),
+            x5u: json_claim_str(k, "x5u"),
+        })
+    }
+    .Some(out)
+}
+
+pub fn select_jwk(keys: Vec<Jwk>, kid: str) -> Option<Jwk> {
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if !kid.is_empty() && k.kid == kid {
+            return .Some(Jwk {
+                kty: k.kty.clone(),
+                kid: k.kid.clone(),
+                alg: k.alg.clone(),
+                n: k.n.clone(),
+                e: k.e.clone(),
+                x: k.x.clone(),
+                y: k.y.clone(),
+                x5u: k.x5u.clone(),
+            })
+        }
+    }
+    if kid.is_empty() && keys.len() == 1u64 {
+        let k = keys[0]
+        return .Some(Jwk {
+            kty: k.kty.clone(),
+            kid: k.kid.clone(),
+            alg: k.alg.clone(),
+            n: k.n.clone(),
+            e: k.e.clone(),
+            x: k.x.clone(),
+            y: k.y.clone(),
+            x5u: k.x5u.clone(),
+        })
+    }
+    .None
+}
+
+fn p384_spki_from_xy(x: [u8], y: [u8]) -> Option<Vec<u8>> {
+    if x.len() != 48u64 || y.len() != 48u64 {
+        return .None
+    }
+    let prefix: [u8; 23] = [
+        0x30u8, 0x76u8, 0x30u8, 0x10u8, 0x06u8, 0x07u8, 0x2Au8, 0x86u8,
+        0x48u8, 0xCEu8, 0x3Du8, 0x02u8, 0x01u8, 0x06u8, 0x05u8, 0x2Bu8,
+        0x81u8, 0x04u8, 0x00u8, 0x22u8, 0x03u8, 0x62u8, 0x00u8,
+    ]
+    let out: Vec<u8> = Vec.with_capacity(120u64)
+    out.push_bytes(prefix)
+    out.push(0x04u8)
+    out.push_bytes(x)
+    out.push_bytes(y)
+    .Some(out)
+}
+
+fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    s[0..end].clone()
+}
+
+fn verify_oidc_token(
+    token: str,
+    jwk: Jwk,
+    now: i64,
+) -> Option<(str, str, str)> needs { xb_ossl.Ossl } {
+    let parts_opt = split_jwt(token)
+    let .Some(parts) = parts_opt else { return .None }
+    let hv_opt = jwt_header_value(token)
+    let .Some(hv) = hv_opt else { return .None }
+    let alg = json_claim_str(hv, "alg")
+    let payload_bytes: Option<Vec<u8>> = if alg == "RS256" {
+        if jwk.kty != "RSA" || jwk.n.is_empty() || jwk.e.is_empty() {
+            return .None
+        }
+        verify_rs256_jwt(token, jwk.n, jwk.e)
+    } else if alg == "ES384" {
+        let der_opt: Option<Vec<u8>> = if !jwk.x5u.is_empty() {
+            b64_decode_any(jwk.x5u)
+        } else {
+            let xo = b64_decode_url(jwk.x)
+            let .Some(x) = xo else { return .None }
+            let yo = b64_decode_url(jwk.y)
+            let .Some(y) = yo else { return .None }
+            p384_spki_from_xy(x.view_of(), y.view_of())
+        }
+        let .Some(der) = der_opt else { return .None }
+        let sig_opt = b64_decode_url(parts.sig_b64)
+        let .Some(sig) = sig_opt else { return .None }
+        if !xb_ossl.es384_verify(der.view_of(), parts.signing_input, sig.view_of()) {
+            return .None
+        }
+        b64_decode_url(parts.payload_b64)
+    } else {
+        return .None
+    }
+    let .Some(pb) = payload_bytes else { return .None }
+    let pv_opt = parse_json_bytes(pb.view_of())
+    let .Some(pv) = pv_opt else { return .None }
+
+    let iss = json_claim_str(pv, "iss")
+    let iss_norm = trim_trailing_slashes(iss)
+    let expected_iss = trim_trailing_slashes(MOJANG_OIDC_ISSUER)
+    if iss_norm != expected_iss {
+        return .None
+    }
+    let aud_val = json_get(pv, "aud")
+    let aud_ok = false
+    match aud_val.as_str() {
+        .Some(s) => if s == MOJANG_OIDC_AUDIENCE { aud_ok = true },
+        .None => {},
+    }
+    if !aud_ok && aud_val.is_array() {
+        let n = aud_val.len()
+        for i in 0..n {
+            let a = json_at(aud_val, i)
+            match a.as_str() {
+                .Some(s) => if s == MOJANG_OIDC_AUDIENCE { aud_ok = true },
+                .None => {},
+            }
+        }
+    }
+    if !aud_ok {
+        return .None
+    }
+    if !check_timestamps(json_claim_i64(pv, "exp"), json_claim_i64(pv, "nbf"), now) {
+        return .None
+    }
+    let xname = json_claim_str(pv, "xname")
+    let xid = json_claim_str(pv, "xid")
+    let cpk = json_claim_str(pv, "cpk")
+    if xname.is_empty() || xid.is_empty() || cpk.is_empty() {
+        return .None
+    }
+    .Some((xname, xid, cpk))
+}
+
+fn verify_chain(
+    chain: Vec<str>,
+    root_b64: str,
+    now: i64,
+) -> Option<(str, str, str)> needs { xb_ossl.Ossl } {
+    if chain.is_empty() || chain.len() > MAX_CHAIN_LEN {
+        return .None
+    }
+    let trusted = false
+    let expected = ""
+    let name = ""
+    let xuid = ""
+    for i in 0..chain.len() {
+        let jwt = chain[i]
+        let hv_opt = jwt_header_value(jwt)
+        let .Some(hv) = hv_opt else { return .None }
+        let alg = json_claim_str(hv, "alg")
+        if alg != "ES384" {
+            return .None
+        }
+        let x5u = json_claim_str(hv, "x5u")
+        if x5u.is_empty() {
+            return .None
+        }
+        let is_root = x5u == root_b64
+        let verify_key: str = if !expected.is_empty() {
+            if x5u == expected || (!trusted && is_root) {
+                x5u
+            } else {
+                return .None
+            }
+        } else {
+            ""
+        }
+        let pb_opt = verify_es384_jwt(jwt, verify_key)
+        let .Some(pb) = pb_opt else { return .None }
+        let pv_opt = parse_json_bytes(pb.view_of())
+        let .Some(pv) = pv_opt else { return .None }
+        if is_root {
+            trusted = true
+        }
+        if trusted {
+            if !check_timestamps(json_claim_i64(pv, "exp"), json_claim_i64(pv, "nbf"), now) {
+                return .None
+            }
+            let ed = json_get(pv, "extraData")
+            if ed.is_object() {
+                let dn = json_claim_str(ed, "displayName")
+                if !dn.is_empty() {
+                    name = dn
+                    xuid = json_claim_str(ed, "XUID")
+                }
+            }
+        }
+        let next_key = json_claim_str(pv, "identityPublicKey")
+        if next_key.is_empty() {
+            return .None
+        }
+        expected = next_key
+    }
+    if !trusted || name.is_empty() || expected.is_empty() {
+        return .None
+    }
+    .Some((name, xuid, expected))
+}
+
+fn decode_utf8_or_raw(s: str) -> str {
+    let t = s.trim()
+    if t.is_empty() {
+        return ""
+    }
+    if t.byte(0u64) == 123u8 || t.byte(0u64) == 91u8 {
+        return t.clone()
+    }
+    let dec_opt = b64_decode_any(t)
+    let .Some(dec) = dec_opt else { return t.clone() }
+    let text_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(dec.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match text_opt {
+        .Some(x) => x,
+        .None => t.clone(),
+    }
+}
+
+fn parse_client_data(cd: std.json.Value) -> (xb_bedrock_proto.Skin, i32, i32, str, str, str) {
+    let skin_id = json_claim_str(cd, "SkinId")
+    let play_fab_id = json_claim_str(cd, "PlayFabId")
+    let skin_data_opt = b64_decode_any(json_claim_str(cd, "SkinData"))
+    let skin_data: Vec<u8> = match skin_data_opt {
+        .Some(v) => v,
+        .None => Vec.new(),
+    }
+    let cape_data_opt = b64_decode_any(json_claim_str(cd, "CapeData"))
+    let cape_data: Vec<u8> = match cape_data_opt {
+        .Some(v) => v,
+        .None => Vec.new(),
+    }
+    let geometry = decode_utf8_or_raw(json_claim_str(cd, "SkinGeometryData"))
+    if geometry.len() > MAX_SKIN_GEOMETRY_BYTES {
+        geometry = "{}"
+    }
+    let resource_patch = decode_utf8_or_raw(json_claim_str(cd, "SkinResourcePatch"))
+    let geometry_version = decode_utf8_or_raw(json_claim_str(cd, "SkinGeometryDataEngineVersion"))
+    let animation = decode_utf8_or_raw(json_claim_str(cd, "SkinAnimationData"))
+    if animation.len() > MAX_SKIN_ANIMATION_BYTES {
+        animation = ""
+    }
+    let skin = xb_bedrock_proto.Skin {
+        skin_id: skin_id.clone(),
+        play_fab_id: play_fab_id,
+        resource_patch: resource_patch,
+        image_width: json_u32_or(cd, "SkinImageWidth", 0u32),
+        image_height: json_u32_or(cd, "SkinImageHeight", 0u32),
+        data: skin_data,
+        cape_id: json_claim_str(cd, "CapeId"),
+        cape_width: json_u32_or(cd, "CapeImageWidth", 0u32),
+        cape_height: json_u32_or(cd, "CapeImageHeight", 0u32),
+        cape_data: cape_data,
+        geometry_data: geometry,
+        geometry_version: geometry_version,
+        animation_data: animation,
+        arm_size: json_claim_str(cd, "ArmSize"),
+        skin_color: json_claim_str(cd, "SkinColor"),
+        premium: json_bool_or(cd, "PremiumSkin", false),
+        persona: json_bool_or(cd, "PersonaSkin", false),
+        cape_on_classic: json_bool_or(cd, "CapeOnClassicSkin", false),
+    }
+    (
+        skin,
+        json_i32_or(cd, "DeviceOS", 0),
+        json_i32_or(cd, "CurrentInputMode", 0),
+        json_claim_str(cd, "LanguageCode"),
+        json_claim_str(cd, "GameVersion"),
+        json_claim_str(cd, "ThirdPartyName"),
+    )
+}
+
+pub fn offline_java_uuid(name: str) -> Option<Vec<u8>> needs { xb_ossl.Ossl } {
+    let src = "OfflinePlayer:${name}"
+    let digest_opt = xb_ossl.md5(src)
+    let .Some(digest) = digest_opt else { return .None }
+    if digest.len() != 16u64 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(16u64)
+    for i in 0..16u64 {
+        out.push(digest[i])
+    }
+    out[6] = (out[6] & 0x0Fu8) | 0x30u8
+    out[8] = (out[8] & 0x3Fu8) | 0x80u8
+    .Some(out)
+}
+
+pub fn floodgate_uuid_from_xuid(xuid: str) -> Option<Vec<u8>> {
+    let parsed = try {
+        std.num.parse_u64(xuid.trim())?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if parsed == 0u64 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(16u64)
+    for _ in 0..8u64 {
+        out.push(0u8)
+    }
+    out.push_u64_be(parsed)
+    .Some(out)
+}
+
+fn is_ascii_alnum(c: u32) -> bool {
+    (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || (c >= 48u32 && c <= 57u32)
+}
+
+pub fn make_java_username(bedrock_name: str, prefix: str, replace_spaces: str) -> str needs { xb_ossl.Ossl } {
+    let s: str = prefix.clone()
+    let prefix_len = s.len()
+    let altered = false
+    for c in bedrock_name.chars() {
+        if c == 32u32 {
+            if s.len() + replace_spaces.len() > 16u64 {
+                altered = true
+                break
+            }
+            s.push(replace_spaces)
+        } else if is_ascii_alnum(c) || c == 95u32 || c == 46u32 {
+            if s.len() >= 16u64 {
+                altered = true
+                break
+            }
+            std.text.push_scalar(mut s, c)
+        } else {
+            altered = true
+        }
+    }
+    if s.len() == prefix_len {
+        let digest_opt = xb_ossl.sha256(bedrock_name)
+        if digest_opt is .Some(digest) {
+            let suffix = std.enc.hex_str(digest.view_range(0u64, 4u64))
+            if s.is_empty() {
+                s.push("Bedrock_")
+            }
+            let max_base = 16u64 - suffix.len()
+            if s.len() > max_base {
+                s = s[0..max_base].clone()
+            }
+            s.push(suffix)
+        }
+    } else if altered {
+        let digest_opt = xb_ossl.sha256(bedrock_name)
+        if digest_opt is .Some(digest) {
+            let suffix = "_${std.enc.hex_str(digest.view_range(0u64, 2u64))}"
+            let max_base = 16u64 - suffix.len()
+            if s.len() > max_base {
+                s = s[0..max_base].clone()
+            }
+            s.push(suffix)
+        }
+    }
+    if s.len() > 16u64 {
+        s = s[0..16u64].clone()
+    }
+    if s.is_empty() {
+        s.push("BedrockPlayer")
+    }
+    s
+}
+
+
+/// Parse a Bedrock Login packet into a verified identity. `online` requires a
+/// cryptographically verified OIDC token (with `jwk`) or Mojang-rooted ES384 chain.
+pub fn parse_login_identity(
+    protocol: u32,
+    chain_json: str,
+    client_data_jwt: str,
+    online: bool,
+    jwk: Option<Jwk>,
+    username_prefix: str,
+    replace_spaces: str,
+) -> Option<BedrockIdentity> needs { std.sys.Clock, xb_ossl.Ossl } {
+    let outer_opt = parse_json_text(chain_json)
+    let .Some(outer) = outer_opt else { return .None }
+    let legacy_chain = extract_legacy_chain(outer)
+    let token = json_claim_str(outer, "Token")
+    let has_oidc = !token.trim().is_empty()
+    let now = now_secs()
+
+    let bedrock_name: str = ""
+    let xuid: str = ""
+    let client_public_key_b64: str = ""
+    let authenticated_via_oidc: bool = false
+    let cd_value: std.json.Value = std.json.Value.Null
+
+    if online {
+        if has_oidc {
+            let jwk_opt = jwk
+            let .Some(key) = jwk_opt else { return .None }
+            let verified_opt = verify_oidc_token(token, key, now)
+            let .Some((xname, xid, cpk)) = verified_opt else { return .None }
+            let pb_opt = verify_es384_jwt(client_data_jwt, cpk)
+            let .Some(pb) = pb_opt else { return .None }
+            let cd_opt = parse_json_bytes(pb.view_of())
+            let .Some(cd) = cd_opt else { return .None }
+            bedrock_name = xname
+            xuid = xid
+            client_public_key_b64 = cpk
+            authenticated_via_oidc = true
+            cd_value = cd
+        } else {
+            let chain_opt = verify_chain(legacy_chain, MOJANG_BEDROCK_ROOT_KEY_B64, now)
+            let .Some((dn, xid, leaf_key)) = chain_opt else { return .None }
+            let pb_opt = verify_es384_jwt(client_data_jwt, leaf_key)
+            let .Some(pb) = pb_opt else { return .None }
+            let cd_opt = parse_json_bytes(pb.view_of())
+            let .Some(cd) = cd_opt else { return .None }
+            bedrock_name = dn
+            xuid = xid
+            client_public_key_b64 = leaf_key
+            authenticated_via_oidc = false
+            cd_value = cd
+        }
+    } else {
+        let cd_payload_opt = jwt_payload_value(client_data_jwt)
+        let cd = match cd_payload_opt {
+            .Some(v) => v,
+            .None => std.json.Value.Null,
+        }
+        let cd_x5u = match jwt_x5u(client_data_jwt) {
+            .Some(x) => x,
+            .None => "",
+        }
+        let name = ""
+        let xid = ""
+        let cpk = cd_x5u.clone()
+        if has_oidc {
+            let pv_opt = jwt_payload_value(token)
+            match pv_opt {
+                .Some(pv) => {
+                    let xn = json_claim_str(pv, "xname")
+                    if !xn.is_empty() {
+                        name = xn
+                        xid = json_claim_str(pv, "xid")
+                        let tcpk = json_claim_str(pv, "cpk")
+                        if !tcpk.is_empty() {
+                            cpk = tcpk
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+        if name.is_empty() {
+            let leaf_key = move cd_x5u
+            for i in 0..legacy_chain.len() {
+                let pv_opt = jwt_payload_value(legacy_chain[i])
+                match pv_opt {
+                    .Some(pv) => {
+                        let ipk = json_claim_str(pv, "identityPublicKey")
+                        if !ipk.is_empty() {
+                            leaf_key = ipk
+                        }
+                        let ed = json_get(pv, "extraData")
+                        if ed.is_object() {
+                            let dn = json_claim_str(ed, "displayName")
+                            if !dn.is_empty() {
+                                name = dn
+                                xid = json_claim_str(ed, "XUID")
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            cpk = leaf_key
+        }
+        if name.is_empty() {
+            name = json_claim_str(cd, "ThirdPartyName")
+        }
+        if name.is_empty() {
+            return .None
+        }
+        bedrock_name = name
+        xuid = xid
+        client_public_key_b64 = cpk
+        authenticated_via_oidc = false
+        cd_value = cd
+    }
+
+    let (skin, device_os, current_input_mode, language_code, game_version, _third) = parse_client_data(cd_value)
+    let java_username = make_java_username(bedrock_name, username_prefix, replace_spaces)
+    let java_uuid_opt: Option<Vec<u8>> = if online {
+        floodgate_uuid_from_xuid(xuid)
+    } else {
+        offline_java_uuid(java_username)
+    }
+    let .Some(java_uuid) = java_uuid_opt else { return .None }
+    let lang = if language_code.is_empty() { "en_US" } else { language_code }
+    let gv = if game_version.is_empty() {
+        xb_bedrock_proto.default_game_version(protocol)
+    } else {
+        game_version
+    }
+    let sid = if skin.skin_id.is_empty() { "Standard_Steve" } else { skin.skin_id.clone() }
+    .Some(BedrockIdentity {
+        bedrock_name: bedrock_name,
+        java_username: java_username,
+        java_uuid: java_uuid,
+        xuid: xuid,
+        device_os: device_os,
+        current_input_mode: current_input_mode,
+        language_code: lang,
+        game_version: gv,
+        skin_id: sid,
+        skin: skin,
+        client_public_key_b64: client_public_key_b64,
+        authenticated_via_oidc: authenticated_via_oidc,
+    })
+}

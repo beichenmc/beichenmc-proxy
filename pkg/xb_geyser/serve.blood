@@ -1,0 +1,518 @@
+/// Geyser entrypoint: binds RakNet UDP and/or starts NetherNet channels, keeps
+/// active Bedrock sessions and bridges each to the Java 778/779 backend.
+namespace xb_geyser
+
+pub struct Config {
+    pub backend: str
+    pub secret: str
+    pub data_dir: str
+    pub bedrock_bind: str
+    pub bedrock_online: bool
+    pub bedrock_transport: str
+    pub bedrock_username_prefix: str
+    pub bedrock_replace_spaces: str
+    pub bedrock_enabled: bool
+    pub backend_protocol: u32
+}
+
+pub struct PendingSend {
+    pub transport: u8
+    pub key: u64
+    pub batch: Vec<u8>
+}
+
+fn empty_pending_send() -> PendingSend {
+    PendingSend { transport: 0u8, key: 0u64, batch: Vec.new() }
+}
+
+fn enqueue_outgoing(outgoing: std.sync.Channel<Vec<u8>>, move msg: Vec<u8>) {
+    let pending: Vec<u8> = move msg
+    loop {
+        let res = std.sync.Channel.send(outgoing, move pending)
+        let .Err(.Full { item }) = res else { return }
+        pending = move item
+    }
+}
+
+fn parse_nether_conn_id(msg: [u8]) -> Option<u64> {
+    if msg.len() < 8u64 {
+        return .None
+    }
+    let conn_id = (msg[0].to_u64())
+        | (msg[1].to_u64() << 8u64)
+        | (msg[2].to_u64() << 16u64)
+        | (msg[3].to_u64() << 24u64)
+        | (msg[4].to_u64() << 32u64)
+        | (msg[5].to_u64() << 40u64)
+        | (msg[6].to_u64() << 48u64)
+        | (msg[7].to_u64() << 56u64)
+    .Some(conn_id)
+}
+
+fn net_transport_failed(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(flag) { a => a.load(std.sync.Ordering.Relaxed) }
+}
+
+fn random_guid() -> Option<u64> needs { xb_ossl.Ossl } {
+    let opt = xb_ossl.random(8u64)
+    let .Some(raw) = opt else { return .None }
+    if raw.len() < 8u64 {
+        return .None
+    }
+    let v: u64 = 0u64
+    for i in 0..8u64 {
+        v = (v << 8u64) | raw[i].to_u64()
+    }
+    if v == 0u64 { .None } else { .Some(v) }
+}
+
+fn build_motd(online: u64, guid: u64, port: u16) -> str {
+    "MCPE;XBeichen;2225;1.26.66;${online};100;${guid};Bedrock;Survival;1;${port};${port};0;"
+}
+
+fn process_frame(
+    mut sessions: Map<u64, Session>,
+    transport: u8,
+    key: u64,
+    payload: [u8],
+    m2225: Mapping,
+    m2259: Mapping,
+    mut sends: Vec<PendingSend>,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, xb_ossl.Ossl } {
+    let held = sessions.remove(key)
+    let .Some(sess_val) = held else { return }
+    let sess = sess_val
+    let out: Vec<Vec<u8>> = Vec.new()
+    if sess.protocol >= 2259u32 {
+        sess.on_bedrock_frame(payload, m2259, mut out)
+    } else {
+        sess.on_bedrock_frame(payload, m2225, mut out)
+    }
+    if !sess.closed && sess.has_java {
+        if sess.java.closed {
+            sess.closed = true
+        } else if sess.protocol >= 2259u32 {
+            sess.process_java(m2259, mut out)
+        } else {
+            sess.process_java(m2225, mut out)
+        }
+    }
+    for batch in move out {
+        sends.push(PendingSend { transport: transport, key: key, batch: move batch })
+    }
+    if sess.closed {
+        sess.close()
+    } else {
+        sessions.insert(key, move sess)
+    }
+}
+
+fn process_all_java(
+    mut sessions: Map<u64, Session>,
+    transport: u8,
+    m2225: Mapping,
+    m2259: Mapping,
+    mut sends: Vec<PendingSend>,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, xb_ossl.Ossl } {
+    let keys = sessions.keys_view()
+    let ids: Vec<u64> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        ids.push(keys[i])
+    }
+    for i in 0..ids.len() {
+        let key = ids[i]
+        let held = sessions.remove(key)
+        let .Some(sess_val) = held else { continue }
+        let sess = sess_val
+        if sess.has_java && sess.java.closed {
+            sess.closed = true
+        }
+        if sess.has_java && !sess.java.closed && !sess.closed {
+            let out: Vec<Vec<u8>> = Vec.new()
+            if sess.protocol >= 2259u32 {
+                sess.process_java(m2259, mut out)
+            } else {
+                sess.process_java(m2225, mut out)
+            }
+            for batch in move out {
+                sends.push(PendingSend { transport: transport, key: key, batch: move batch })
+            }
+        }
+        if sess.closed {
+            sess.close()
+        } else {
+            sessions.insert(key, move sess)
+        }
+    }
+}
+
+fn close_session(mut sessions: Map<u64, Session>, key: u64) needs { std.sys.Net, xb_ossl.Ossl } {
+    let held = sessions.remove(key)
+    let .Some(sess_val) = held else { return }
+    sess_val.close()
+}
+
+fn close_all_sessions(mut sessions: Map<u64, Session>) needs { std.sys.Net, xb_ossl.Ossl } {
+    let keys_view = sessions.keys_view()
+    let keys: Vec<u64> = Vec.with_capacity(keys_view.len())
+    for i in 0..keys_view.len() {
+        keys.push(keys_view[i])
+    }
+    for i in 0..keys.len() {
+        let held = sessions.remove(keys[i])
+        let .Some(sess_val) = held else { continue }
+        sess_val.close()
+    }
+}
+
+fn ensure_session(
+    mut sessions: Map<u64, Session>,
+    transport: u8,
+    key: u64,
+    addr_text: str,
+    ip_text: str,
+    backend: str,
+    secret: str,
+    online: bool,
+    username_prefix: str,
+    replace_spaces: str,
+) {
+    ensure_session_proto(
+        mut sessions, transport, key, addr_text, ip_text, backend, secret, online,
+        username_prefix, replace_spaces, JAVA_PROTOCOL.cast_unsigned(),
+    )
+}
+
+fn ensure_session_proto(
+    mut sessions: Map<u64, Session>,
+    transport: u8,
+    key: u64,
+    addr_text: str,
+    ip_text: str,
+    backend: str,
+    secret: str,
+    online: bool,
+    username_prefix: str,
+    replace_spaces: str,
+    backend_protocol: u32,
+) {
+    if !sessions.contains(key) {
+        let sess = Session.new(
+            key, transport, addr_text, ip_text, backend, secret, online, username_prefix, replace_spaces,
+        )
+        sess.backend_protocol = if backend_protocol == 0u32 { JAVA_PROTOCOL.cast_unsigned() } else { backend_protocol }
+        sessions.insert(key, move sess)
+    }
+}
+
+fn handle_nether_message(
+    mut sessions: Map<u64, Session>,
+    msg: Vec<u8>,
+    m2225: Mapping,
+    m2259: Mapping,
+    backend: str,
+    secret: str,
+    online: bool,
+    username_prefix: str,
+    replace_spaces: str,
+    backend_protocol: u32,
+    mut sends: Vec<PendingSend>,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, xb_ossl.Ossl } {
+    let conn_id_opt = parse_nether_conn_id(msg.view_of())
+    let .Some(conn_id) = conn_id_opt else { return }
+    if msg.len() == 8u64 {
+        close_session(mut sessions, conn_id)
+        return
+    }
+    let addr_text = "nethernet:${conn_id}"
+    ensure_session_proto(
+        mut sessions, 1u8, conn_id, addr_text, "127.0.0.1", backend, secret, online,
+        username_prefix, replace_spaces, backend_protocol,
+    )
+    process_frame(
+        mut sessions, 1u8, conn_id, msg.view_range(8u64, msg.len()), m2225, m2259, mut sends,
+    )
+}
+
+fn nether_prefixed(conn_id: u64, batch: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8u64 + batch.len())
+    out.push_u64_le(conn_id)
+    out.push_bytes(batch)
+    out
+}
+
+fn flush_raknet_sends(
+    mut raknet: xb_bedrock_raknet.Server,
+    outgoing: std.sync.Channel<Vec<u8>>,
+    mut sends: Vec<PendingSend>,
+) needs { std.sys.Clock } {
+    for i in 0..sends.len() {
+        let s = std.mem.replace(mut sends[i], empty_pending_send())
+        if s.transport == 1u8 {
+            let msg = nether_prefixed(s.key, s.batch.view_of())
+            enqueue_outgoing(outgoing, move msg)
+        } else {
+            raknet.send(s.key, move s.batch)
+        }
+    }
+}
+
+fn flush_nether_sends(outgoing: std.sync.Channel<Vec<u8>>, mut sends: Vec<PendingSend>) {
+    for i in 0..sends.len() {
+        let s = std.mem.replace(mut sends[i], empty_pending_send())
+        if s.transport == 1u8 {
+            let msg = nether_prefixed(s.key, s.batch.view_of())
+            enqueue_outgoing(outgoing, move msg)
+        }
+    }
+}
+
+fn handle_rak_event(
+    ev: xb_bedrock_raknet.RakEvent,
+    mut sessions: Map<u64, Session>,
+    m2225: Mapping,
+    m2259: Mapping,
+    backend: str,
+    secret: str,
+    online: bool,
+    username_prefix: str,
+    replace_spaces: str,
+    backend_protocol: u32,
+    mut sends: Vec<PendingSend>,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, xb_ossl.Ossl } {
+    match ev {
+        .Opened { id, addr } => {
+            let at = addr.text()
+            let ip = addr.ip().text()
+            ensure_session_proto(
+                mut sessions, 0u8, id, at, ip, backend, secret, online,
+                username_prefix, replace_spaces, backend_protocol,
+            )
+        },
+        .Data { id, payload } => {
+            process_frame(mut sessions, 0u8, id, payload.view_of(), m2225, m2259, mut sends)
+        },
+        .Closed { id } => {
+            close_session(mut sessions, id)
+        },
+    }
+}
+
+fn serve_with_raknet(
+    cfg: Config,
+    net_enabled: bool,
+    incoming: std.sync.Channel<Vec<u8>>,
+    outgoing: std.sync.Channel<Vec<u8>>,
+    net_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, xb_ossl.Ossl } {
+    let m2225_opt = load_for_protocol(cfg.data_dir.clone(), 2225u32)
+    let .Some(m2225) = m2225_opt else {
+        std.sys.Stdio.eprintln("xb_geyser: missing Bedrock runtime mappings for protocol 2225 in ${cfg.data_dir}")
+        return 1u8
+    }
+    let m2259_opt = load_for_protocol(cfg.data_dir.clone(), 2259u32)
+    let .Some(m2259) = m2259_opt else {
+        std.sys.Stdio.eprintln("xb_geyser: missing Bedrock runtime mappings for protocol 2259 in ${cfg.data_dir}")
+        return 1u8
+    }
+    let guid_opt = random_guid()
+    let .Some(guid) = guid_opt else {
+        std.sys.Stdio.eprintln("xb_geyser: random server GUID unavailable")
+        return 1u8
+    }
+    let bind_opt = xb_bedrock_raknet.Server.bind(cfg.bedrock_bind.clone(), "", guid)
+    let .Some(raknet) = bind_opt else {
+        std.sys.Stdio.eprintln("xb_geyser: failed to bind RakNet UDP ${cfg.bedrock_bind}")
+        return 1u8
+    }
+    let port = raknet.local_port()
+    raknet.set_motd(build_motd(0u64, guid, port))
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(poll) = poll_opt else {
+        std.sys.Stdio.eprintln("xb_geyser: failed to open poller")
+        return 1u8
+    }
+    let reg_ok = xb_proxy_core.watch_token(mut poll, raknet.fd(), 0u64, std.sys.Interest.of(.Readable))
+    if !reg_ok {
+        std.sys.Stdio.eprintln("xb_geyser: failed to register RakNet socket")
+        return 1u8
+    }
+    let raknet_sessions: Map<u64, Session> = Map.new()
+    let nether_sessions: Map<u64, Session> = Map.new()
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(16u64)
+    let net_events: Vec<xb_bedrock_raknet.RakEvent> = Vec.with_capacity(32u64)
+    let sends: Vec<PendingSend> = Vec.with_capacity(32u64)
+
+    while !std.tasks.scope_cancelled() && !net_transport_failed(net_flag) {
+        ready.clear()
+        let wait_ns: u64 = if raknet.has_pending() { 1_000_000u64 } else { 5_000_000u64 }
+        let _ = try {
+            std.sys.Poll.wait(mut poll, mut ready, .Some(wait_ns))?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        let woke = false
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == 0u64 {
+                woke = true
+            }
+        }
+        if woke {
+            net_events.clear()
+            raknet.drain_datagrams(mut net_events)
+            for i in 0..net_events.len() {
+                handle_rak_event(
+                    net_events[i], mut raknet_sessions, m2225, m2259,
+                    cfg.backend, cfg.secret, cfg.bedrock_online,
+                    cfg.bedrock_username_prefix, cfg.bedrock_replace_spaces, cfg.backend_protocol, mut sends,
+                )
+            }
+        }
+        if net_enabled {
+            let drained: u64 = 0u64
+            loop {
+                if drained >= 256u64 {
+                    break
+                }
+                let r = std.sync.Channel.try_recv(incoming)
+                match r {
+                    .Ok(msg) => {
+                        handle_nether_message(
+                            mut nether_sessions, msg, m2225, m2259,
+                            cfg.backend, cfg.secret, cfg.bedrock_online,
+                            cfg.bedrock_username_prefix, cfg.bedrock_replace_spaces, cfg.backend_protocol, mut sends,
+                        )
+                        drained += 1u64
+                    },
+                    .Err(_) => break,
+                }
+            }
+        }
+        process_all_java(mut raknet_sessions, 0u8, m2225, m2259, mut sends)
+        process_all_java(mut nether_sessions, 1u8, m2225, m2259, mut sends)
+        flush_raknet_sends(mut raknet, outgoing, mut sends)
+        sends.clear()
+        net_events.clear()
+        raknet.tick(mut net_events)
+        for i in 0..net_events.len() {
+            handle_rak_event(
+                net_events[i], mut raknet_sessions, m2225, m2259,
+                cfg.backend, cfg.secret, cfg.bedrock_online,
+                cfg.bedrock_username_prefix, cfg.bedrock_replace_spaces, cfg.backend_protocol, mut sends,
+            )
+        }
+        flush_raknet_sends(mut raknet, outgoing, mut sends)
+        sends.clear()
+        raknet.flush()
+        let online_n = raknet.online_count()
+        raknet.set_motd(build_motd(online_n, guid, port))
+    }
+    let net_failed = net_transport_failed(net_flag)
+    flush_raknet_sends(mut raknet, outgoing, mut sends)
+    sends.clear()
+    close_all_sessions(mut raknet_sessions)
+    close_all_sessions(mut nether_sessions)
+    raknet.flush()
+    raknet.close()
+    if net_failed { 1u8 } else { 0u8 }
+}
+
+fn serve_nether(
+    cfg: Config,
+    incoming: std.sync.Channel<Vec<u8>>,
+    outgoing: std.sync.Channel<Vec<u8>>,
+    net_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, xb_ossl.Ossl } {
+    let m2225_opt = load_for_protocol(cfg.data_dir.clone(), 2225u32)
+    let .Some(m2225) = m2225_opt else {
+        std.sys.Stdio.eprintln("xb_geyser: missing Bedrock runtime mappings for protocol 2225 in ${cfg.data_dir}")
+        return 1u8
+    }
+    let m2259_opt = load_for_protocol(cfg.data_dir.clone(), 2259u32)
+    let .Some(m2259) = m2259_opt else {
+        std.sys.Stdio.eprintln("xb_geyser: missing Bedrock runtime mappings for protocol 2259 in ${cfg.data_dir}")
+        return 1u8
+    }
+    let nether_sessions: Map<u64, Session> = Map.new()
+    let sends: Vec<PendingSend> = Vec.with_capacity(32u64)
+    while !std.tasks.scope_cancelled() && !net_transport_failed(net_flag) {
+        let drained: u64 = 0u64
+        loop {
+            if drained >= 256u64 {
+                break
+            }
+            let r = std.sync.Channel.try_recv(incoming)
+            match r {
+                .Ok(msg) => {
+                    handle_nether_message(
+                        mut nether_sessions, msg, m2225, m2259,
+                        cfg.backend, cfg.secret, cfg.bedrock_online,
+                        cfg.bedrock_username_prefix, cfg.bedrock_replace_spaces, cfg.backend_protocol, mut sends,
+                    )
+                    drained += 1u64
+                },
+                .Err(_) => break,
+            }
+        }
+        process_all_java(mut nether_sessions, 1u8, m2225, m2259, mut sends)
+        flush_nether_sends(outgoing, mut sends)
+        sends.clear()
+        std.time.sleep(std.time.millis(5))
+    }
+    let net_failed = net_transport_failed(net_flag)
+    flush_nether_sends(outgoing, mut sends)
+    sends.clear()
+    close_all_sessions(mut nether_sessions)
+    if net_failed { 1u8 } else { 0u8 }
+}
+
+pub fn serve(cfg: Config) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, xb_ossl.Ossl } {
+    if !cfg.bedrock_enabled {
+        return 0u8
+    }
+    let transport = std.text.ascii_lower_str(cfg.bedrock_transport.clone())
+    let net_enabled = transport != "raknet"
+    let raknet_enabled = transport != "nethernet"
+    let incoming = std.sync.Channel.new<Vec<u8>>(1024u64)
+    let outgoing = std.sync.Channel.new<Vec<u8>>(1024u64)
+    let bind = cfg.bedrock_bind.clone()
+    let online = cfg.bedrock_online
+    let net_flag = std.sync.Shared.new_atomic(false)
+    let code: u8 = scope {
+        let net_task = fork {
+            let flag_ref = net_flag.share()
+            let rc = if net_enabled {
+                xb_bedrock_nethernet.run(bind.clone(), online, incoming, outgoing)
+            } else {
+                0u8
+            }
+            if net_enabled {
+                std.sync.Shared.with(flag_ref) { a => a.store(true, std.sync.Ordering.Release) }
+            }
+            std.sync.Shared.release_atomic(move flag_ref)
+            rc
+        }
+        let rc = if raknet_enabled {
+            serve_with_raknet(cfg, net_enabled, incoming, outgoing, net_flag)
+        } else {
+            serve_nether(cfg, incoming, outgoing, net_flag)
+        }
+        std.sync.Channel.close(incoming)
+        std.sync.Channel.close(outgoing)
+        let net_rc = std.tasks.Task.join_ok(move net_task)
+        std.sync.Channel.release(move incoming)
+        std.sync.Channel.release(move outgoing)
+        if rc != 0u8 {
+            rc
+        } else {
+            net_rc
+        }
+    }
+    std.sync.Shared.release_atomic(move net_flag)
+    code
+}

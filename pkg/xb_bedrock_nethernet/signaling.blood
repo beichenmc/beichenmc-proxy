@@ -1,0 +1,499 @@
+/// NetherNet built-in HTTP signaling: request parsing, `/status`, `/v1/join`
+/// and text `/signal` commands, with forged-identity rejection before any peer
+/// allocation.
+namespace xb_bedrock_nethernet
+
+const MAX_HTTP_HEADER_BYTES: u64 = 16384u64
+const MAX_HTTP_BODY_BYTES: u64 = 131072u64
+const SERVER_PROTOCOL: u64 = 2225u64
+const SERVER_VERSION: str = "1.26.66"
+
+pub struct HttpHead {
+    pub method: str,
+    pub path: str,
+    pub content_length: u64,
+    pub chunked: bool,
+    pub expect_continue: bool,
+}
+
+pub struct HttpResponse {
+    pub status: str,
+    pub content_type: str,
+    pub body: Vec<u8>,
+}
+
+pub enum SignalCommand {
+    ConnectRequest { connection_id: u64, sdp_offer: str }
+    ConnectResponse { connection_id: u64, sdp_answer: str }
+    CandidateAdd { connection_id: u64, candidate: str }
+    ConnectError { connection_id: u64, error_code: i32 }
+}
+
+pub fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 {
+        return .None
+    }
+    for i in 0..(buf.len() - 3u64) {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 &&
+            buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+pub fn parse_http_head(buf: [u8], header_end: u64) -> Option<HttpHead> {
+    if header_end < 4u64 || header_end > MAX_HTTP_HEADER_BYTES || header_end > buf.len() {
+        return .None
+    }
+    let head_str = try {
+        std.text.from_utf8_slice(buf[0u64..header_end])?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let lines = std.text.split(head_str, "\r\n")
+    if lines.len() == 0u64 {
+        return .None
+    }
+    let first = std.text.split_whitespace(lines[0])
+    if first.len() < 3u64 {
+        return .None
+    }
+    if !first[2].starts_with("HTTP/1.") {
+        return .None
+    }
+    let method = first[0].clone()
+    let target = first[1].clone()
+    let path = path_only(target)
+    let content_length: u64 = 0u64
+    let chunked = false
+    let expect_continue = false
+    let count: u64 = 0u64
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.len() == 0u64 {
+            break
+        }
+        count += 1u64
+        if count > 100u64 {
+            return .None
+        }
+        let pair: Option<std.text.Pair> = try {
+            .Some(std.text.split_once(line, ":")?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        let .Some(p) = pair else { return .None }
+        let name = p.before.trim()
+        let value = p.after.trim()
+        if contains_ignore_ascii_case(name, "content-length") {
+            let v: u64 = try {
+                std.num.parse_u64(value)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None,
+            }
+            if v > MAX_HTTP_BODY_BYTES {
+                return .None
+            }
+            content_length = v
+        } else if contains_ignore_ascii_case(name, "transfer-encoding") {
+            if contains_ignore_ascii_case(value, "chunked") {
+                chunked = true
+            } else {
+                return .None
+            }
+        } else if contains_ignore_ascii_case(name, "expect") {
+            if contains_ignore_ascii_case(value, "100-continue") {
+                expect_continue = true
+            }
+        }
+    }
+    .Some(HttpHead {
+        method: method,
+        path: path,
+        content_length: content_length,
+        chunked: chunked,
+        expect_continue: expect_continue,
+    })
+}
+
+priv fn path_only(target: str) -> str {
+    let q: Option<std.text.Pair> = try {
+        .Some(std.text.split_once(target, "?")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    match q {
+        .Some(p) => p.before.clone(),
+        .None => target.clone(),
+    }
+}
+
+pub fn decode_chunked(raw: [u8]) -> Option<Vec<u8>> {
+    if raw.len() > MAX_HTTP_BODY_BYTES + 512u64 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(256u64)
+    let pos: u64 = 0u64
+    loop {
+        if pos >= raw.len() {
+            return .None
+        }
+        let line_end_opt = find_crlf(raw, pos)
+        let .Some(line_end) = line_end_opt else { return .None }
+        let size_str = std.text.from_utf8_lossy(raw[pos..line_end])
+        let size_clean = if size_str.contains(";") {
+            let p: Option<std.text.Pair> = try {
+                .Some(std.text.split_once(size_str, ";")?)
+            } catch {
+                NotFound { .. } => .None,
+            }
+            match p {
+                .Some(x) => x.before.trim().clone(),
+                .None => size_str.trim().clone(),
+            }
+        } else {
+            size_str.trim().clone()
+        }
+        let .Some(chunk_len) = parse_hex_u64(size_clean) else { return .None }
+        pos = line_end + 2u64
+        if chunk_len == 0u64 {
+            if pos + 2u64 <= raw.len() && raw[pos] == 13u8 && raw[pos + 1u64] == 10u8 {
+                return .Some(out)
+            }
+            return .None
+        }
+        if chunk_len > MAX_HTTP_BODY_BYTES || out.len() + chunk_len > MAX_HTTP_BODY_BYTES {
+            return .None
+        }
+        let data_end = pos + chunk_len
+        if data_end + 2u64 > raw.len() {
+            return .None
+        }
+        out.push_bytes(raw[pos..data_end])
+        if raw[data_end] != 13u8 || raw[data_end + 1u64] != 10u8 {
+            return .None
+        }
+        pos = data_end + 2u64
+    }
+    .None
+}
+
+priv fn find_crlf(raw: [u8], from: u64) -> Option<u64> {
+    if from + 1u64 >= raw.len() {
+        return .None
+    }
+    for i in from..(raw.len() - 1u64) {
+        if raw[i] == 13u8 && raw[i + 1u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    if s.len() == 0u64 || s.len() > 16u64 {
+        return .None
+    }
+    let v: u64 = 0u64
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let d: u64 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u64()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 97u8 + 10u8).to_u64()
+        } else if c >= 65u8 && c <= 70u8 {
+            (c - 65u8 + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        if v > (std.u64.MAX - d) / 16u64 {
+            return .None
+        }
+        v = v * 16u64 + d
+    }
+    .Some(v)
+}
+
+pub fn parse_signal_command(line: str) -> Option<SignalCommand> {
+    let trimmed = line.trim()
+    let parts = std.text.splitn(trimmed, " ", 3u64)
+    if parts.len() < 2u64 {
+        return .None
+    }
+    let verb = parts[0]
+    let conn_id: u64 = try {
+        std.num.parse_u64(parts[1])?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    let rest = if parts.len() >= 3u64 { parts[2].clone() } else { "" }
+    if verb == "CONNECTREQUEST" {
+        return .Some(.ConnectRequest { connection_id: conn_id, sdp_offer: rest })
+    }
+    if verb == "CONNECTRESPONSE" {
+        return .Some(.ConnectResponse { connection_id: conn_id, sdp_answer: rest })
+    }
+    if verb == "CANDIDATEADD" {
+        return .Some(.CandidateAdd { connection_id: conn_id, candidate: rest })
+    }
+    if verb == "CONNECTERROR" {
+        let code64 = std.num.parse_i64(rest.trim()) ?? 0i64
+        let code32 = if code64 < -2147483648i64 || code64 > 2147483647i64 { 0i32 } else { code64.to_i32() }
+        return .Some(.ConnectError { connection_id: conn_id, error_code: code32 })
+    }
+    .None
+}
+
+pub fn status_json(h: Hub) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{\"transport\":\"nethernet\",\"signaling\":\"builtin\",\"server_guid\":")
+    b.push_u64(h.server_guid)
+    b.push_str(",\"protocol\":")
+    b.push_u64(SERVER_PROTOCOL)
+    b.push_str(",\"version\":\"")
+    b.push_str(SERVER_VERSION)
+    b.push_str("\",\"motd\":\"")
+    b.push_str("MCPE;BeichenMC;")
+    b.push_u64(SERVER_PROTOCOL)
+    b.push_byte(59u8)
+    b.push_str(SERVER_VERSION)
+    b.push_str(";0;100;")
+    b.push_u64(h.server_guid)
+    b.push_str(";Bedrock;Survival;1;")
+    b.push_u64(h.udp_port.to_u64())
+    b.push_byte(59u8)
+    b.push_u64(h.udp_port.to_u64())
+    b.push_str(";0;")
+    b.push_str("\",\"online_players\":0,\"max_players\":100,\"udp_port\":")
+    b.push_u64(h.udp_port.to_u64())
+    b.push_str("}")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+pub fn endpoint_status_json() -> str {
+    let b = std.bytes.Bytes.with_capacity(192u64)
+    b.push_str("{\"name\":\"BeichenMC\",\"protocol\":")
+    b.push_u64(SERVER_PROTOCOL)
+    b.push_str(",\"version\":\"")
+    b.push_str(SERVER_VERSION)
+    b.push_str("\",\"level\":\"Bedrock Edition\",\"players\":0,\"maxPlayers\":100,\"gameType\":0}")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+pub fn format_http_response(resp: HttpResponse) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(128u64 + resp.body.len())
+    b.push_str("HTTP/1.1 ")
+    b.push_str(resp.status)
+    b.push_str("\r\nContent-Type: ")
+    b.push_str(resp.content_type)
+    b.push_str("\r\nContent-Length: ")
+    b.push_u64(resp.body.len())
+    b.push_str("\r\nConnection: close\r\n\r\n")
+    if resp.body.len() > 0u64 {
+        b.push_bytes(resp.body.view_of())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn resp(status: str, content_type: str, body: Vec<u8>) -> HttpResponse {
+    HttpResponse { status: status.clone(), content_type: content_type.clone(), body: body.clone() }
+}
+
+priv fn text_resp(status: str, msg: str) -> HttpResponse {
+    resp(status, "text/plain; charset=utf-8", std.bytes.of_str(msg))
+}
+
+priv fn json_resp(body: str) -> HttpResponse {
+    resp("200 OK", "application/json", std.bytes.of_str(body))
+}
+
+priv fn json_str(c: std.json.Cursor, key: str) -> str {
+    let v: Option<str> = try {
+        c.opt_str(key)?
+    } catch {
+        std.json.Bad { .. } => return "",
+    }
+    v ?? ""
+}
+
+priv fn assertion_token(c: std.json.Cursor) -> Option<str> {
+    let k = try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if k is .Str {
+        let s = try {
+            c.as_str()?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let bytes = std.bytes.of_str(s)
+        let obj = std.json.Cursor.new(bytes.view_of())
+        let t = json_str(obj, "token")
+        if t.len() > 0u64 {
+            return .Some(t)
+        }
+        return .None
+    }
+    if k is .Object {
+        let t = json_str(c, "token")
+        if t.len() > 0u64 {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+priv fn identity_needs_jwks(sdp: str) -> bool {
+    for line in std.text.split(sdp, "\n") {
+        let t = line.trim()
+        if t.starts_with("a=identity:") {
+            let b64 = t[11u64..t.len()].trim()
+            if b64.len() == 0u64 || b64.len() > 16384u64 {
+                return false
+            }
+            let raw_opt = b64_decode_any(b64)
+            let .Some(raw) = raw_opt else { return false }
+            let root = std.json.Cursor.new(raw.view_of())
+            let assert_cur = try {
+                root.field("assertion")?
+            } catch {
+                std.json.Bad { .. } => return false,
+            }
+            let tok_opt = assertion_token(assert_cur)
+            let .Some(tok) = tok_opt else { return false }
+            let parts_opt = split_jwt(tok)
+            let .Some(parts) = parts_opt else { return false }
+            let hb_opt = b64_decode_any(parts[0])
+            let .Some(hb) = hb_opt else { return false }
+            let hdr = std.json.Cursor.new(hb.view_of())
+            let alg = json_str(hdr, "alg")
+            let kid = json_str(hdr, "kid")
+            if alg == "RS256" || (alg == "ES384" && kid.len() > 0u64) {
+                return true
+            }
+            return false
+        }
+    }
+    false
+}
+
+priv fn next_conn_id(h: Hub) -> u64 needs { xb_ossl.Ossl } {
+    loop (tries: u64 = 0u64) {
+        let c = random_u64() | 1u64
+        if !h.peers.contains(c) || tries > 16u64 {
+            break c
+        }
+        continue(tries + 1u64)
+    }
+}
+
+pub fn handle_http_request(
+    mut h: Hub,
+    head: HttpHead,
+    body: [u8],
+    ip_key: u32,
+    now_ns: u64,
+    now_secs: i64,
+) -> HttpResponse needs { xb_ossl.Ossl } {
+    let method = head.method.clone()
+    let path = head.path.clone()
+    if method == "GET" && (path == "/v1/join" || path == "/v1/join/") {
+        return json_resp(endpoint_status_json())
+    }
+    if method == "POST" && path.starts_with("/v1/join/") {
+        let id_str = path[9u64..path.len()]
+        let trimmed_id = if id_str.ends_with("/") { id_str[0u64..(id_str.len() - 1u64)] } else { id_str }
+        let net_id: u64 = try {
+            std.num.parse_u64(trimmed_id)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => return text_resp("400 Bad Request", "Network ID must be uint64"),
+        }
+        let _ = net_id
+        if body.len() == 0u64 {
+            return text_resp("400 Bad Request", "Missing SDP offer in request body")
+        }
+        if !h.allow_rate(ip_key, now_ns) {
+            return text_resp("429 Too Many Requests", "Too Many Requests")
+        }
+        let offer_str = std.text.from_utf8_lossy(body)
+        if identity_needs_jwks(offer_str) {
+            let _ = h.ensure_jwks(now_ns)
+        }
+        let id_res = verify_sdp_client_identity(offer_str, h.online, now_secs, h.jwks)
+        match id_res {
+            .Err(msg) => return text_resp("401 Unauthorized", msg),
+            .Ok(_) => {},
+        }
+        let offer_opt = parse_sdp_offer(offer_str, h.allow_loopback)
+        let .Some(offer) = offer_opt else {
+            return text_resp("400 Bad Request", "Invalid WebRTC SDP offer")
+        }
+        let conn_id = next_conn_id(h)
+        let answer_opt = h.accept_offer(conn_id, move offer, now_ns, now_secs)
+        let .Some(answer) = answer_opt else {
+            return text_resp("500 Internal Server Error", "negotiation failed")
+        }
+        return resp("200 OK", "application/sdp", std.bytes.of_str(answer))
+    }
+    if method == "GET" && (path == "/" || path == "/status") {
+        return json_resp(status_json(h))
+    }
+    if method == "POST" {
+        let body_str = std.text.from_utf8_lossy(body)
+        let cmd_opt = parse_signal_command(body_str)
+        let .Some(cmd) = cmd_opt else {
+            return text_resp("400 Bad Request", "invalid signal command")
+        }
+        match cmd {
+            .ConnectRequest { connection_id, sdp_offer } => {
+                if !h.allow_rate(ip_key, now_ns) {
+                    return text_resp("429 Too Many Requests", "Too Many Requests")
+                }
+                if identity_needs_jwks(sdp_offer) {
+                    let _ = h.ensure_jwks(now_ns)
+                }
+                let id_res = verify_sdp_client_identity(sdp_offer, h.online, now_secs, h.jwks)
+                match id_res {
+                    .Err(msg) => return text_resp("401 Unauthorized", msg),
+                    .Ok(_) => {},
+                }
+                let offer_opt = parse_sdp_offer(sdp_offer, h.allow_loopback)
+                let .Some(offer) = offer_opt else {
+                    return text_resp("400 Bad Request", "Invalid WebRTC SDP offer")
+                }
+                if h.peers.contains(connection_id) {
+                    return text_resp("400 Bad Request", "connection_id already active")
+                }
+                let answer_opt = h.accept_offer(connection_id, move offer, now_ns, now_secs)
+                let .Some(answer) = answer_opt else {
+                    return text_resp("500 Internal Server Error", "negotiation failed")
+                }
+                let out = std.bytes.Bytes.with_capacity(32u64 + answer.len())
+                out.push_str("CONNECTRESPONSE ")
+                out.push_u64(connection_id)
+                out.push_byte(32u8)
+                out.push_str(answer)
+                return resp("200 OK", "text/plain; charset=utf-8", std.bytes.Bytes.into_vec(move out))
+            },
+            .CandidateAdd { connection_id, candidate } => {
+                let c_opt = parse_candidate_line(candidate, h.allow_loopback)
+                let .Some(c) = c_opt else {
+                    return text_resp("400 Bad Request", "invalid candidate")
+                }
+                let _ = h.add_candidate(connection_id, c)
+                return resp("204 No Content", "text/plain; charset=utf-8", Vec.new())
+            },
+            .ConnectError { connection_id, error_code: _ } => {
+                h.drop_peer(connection_id, false)
+                return resp("204 No Content", "text/plain; charset=utf-8", Vec.new())
+            },
+            .ConnectResponse { connection_id: _, sdp_answer: _ } => {
+                return resp("204 No Content", "text/plain; charset=utf-8", Vec.new())
+            },
+        }
+    }
+    text_resp("404 Not Found", "Not Found")
+}

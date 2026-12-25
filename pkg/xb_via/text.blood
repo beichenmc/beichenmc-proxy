@@ -1,0 +1,959 @@
+/// Text component translation across JSON strings (763..764), legacy camelCase
+/// Network NBT (765..769), and modern snake_case Network NBT (770..779).
+namespace xb_via
+
+pub const MAX_JSON_TEXT_CHARS: u64 = 262144u64
+
+pub enum TVal {
+    Str(str)
+    Bool(bool)
+    Short(i16)
+    Int(i32)
+    Long(i64)
+    Float(u32)
+    Double(u64)
+    ByteArray(Vec<u8>)
+    IntArray(Vec<i32>)
+    LongArray(Vec<i64>)
+    Comp(Vec<(str, TVal)>)
+    List(Vec<TVal>)
+    Null
+}
+
+pub fn needs_text_rewrite(src: u32, dst: u32) -> bool {
+    if src == dst {
+        return false
+    }
+    let src_nbt = ver_has_nbt_text(src)
+    let dst_nbt = ver_has_nbt_text(dst)
+    if src_nbt != dst_nbt {
+        return true
+    }
+    if (src >= P_1_21_5) != (dst >= P_1_21_5) {
+        return true
+    }
+    if dst < src {
+        return true
+    }
+    src < P_1_20_5 && dst >= P_1_20_5
+}
+
+// ---- Tiny JSON parser for text components ----
+
+@derive(Copy)
+struct JParser {
+    priv data: [u8],
+    priv pos: u64,
+}
+
+fn jp_skip_ws(mut p: JParser) {
+    while p.pos < p.data.len() {
+        let b = p.data[p.pos]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+fn jp_peek(p: JParser) -> Option<u8> {
+    if p.pos >= p.data.len() { .None } else { .Some(p.data[p.pos]) }
+}
+
+fn jp_parse_string(mut p: JParser) -> Option<str> {
+    if jp_peek(p)? != 34u8 {
+        return .None
+    }
+    p.pos += 1u64
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    loop {
+        let b = jp_peek(p)?
+        p.pos += 1u64
+        if b == 34u8 {
+            break
+        }
+        if b == 92u8 {
+            let e = jp_peek(p)?
+            p.pos += 1u64
+            if e == 110u8 {
+                out.push_byte(10u8)
+            } else if e == 116u8 {
+                out.push_byte(9u8)
+            } else if e == 114u8 {
+                out.push_byte(13u8)
+            } else if e == 98u8 {
+                out.push_byte(8u8)
+            } else if e == 102u8 {
+                out.push_byte(12u8)
+            } else {
+                out.push_byte(e)
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    .Some(out.into_str_lossy())
+}
+
+fn jp_parse_value(mut p: JParser, depth: u64) -> Option<TVal> {
+    if depth > 64u64 {
+        return .None
+    }
+    jp_skip_ws(mut p)
+    let b = jp_peek(p)?
+    if b == 34u8 {
+        return .Some(TVal.Str(jp_parse_string(mut p)?))
+    }
+    if b == 123u8 {
+        // object
+        p.pos += 1u64
+        let entries: Vec<(str, TVal)> = []
+        jp_skip_ws(mut p)
+        if jp_peek(p)? == 125u8 {
+            p.pos += 1u64
+            return .Some(TVal.Comp(entries))
+        }
+        loop {
+            jp_skip_ws(mut p)
+            let key = jp_parse_string(mut p)?
+            jp_skip_ws(mut p)
+            if jp_peek(p)? != 58u8 {
+                return .None
+            }
+            p.pos += 1u64
+            let val = jp_parse_value(mut p, depth + 1u64)?
+            entries.push((key, val))
+            jp_skip_ws(mut p)
+            let c = jp_peek(p)?
+            if c == 44u8 {
+                p.pos += 1u64
+            } else if c == 125u8 {
+                p.pos += 1u64
+                break
+            } else {
+                return .None
+            }
+        }
+        return .Some(TVal.Comp(entries))
+    }
+    if b == 91u8 {
+        // array
+        p.pos += 1u64
+        let items: Vec<TVal> = []
+        jp_skip_ws(mut p)
+        if jp_peek(p)? == 93u8 {
+            p.pos += 1u64
+            return .Some(TVal.List(items))
+        }
+        loop {
+            let val = jp_parse_value(mut p, depth + 1u64)?
+            items.push(val)
+            jp_skip_ws(mut p)
+            let c = jp_peek(p)?
+            if c == 44u8 {
+                p.pos += 1u64
+            } else if c == 93u8 {
+                p.pos += 1u64
+                break
+            } else {
+                return .None
+            }
+        }
+        return .Some(TVal.List(items))
+    }
+    if b == 116u8 {
+        if p.data.len() - p.pos >= 4u64 && p.data[p.pos + 1u64] == 114u8
+            && p.data[p.pos + 2u64] == 117u8 && p.data[p.pos + 3u64] == 101u8 {
+            p.pos += 4u64
+            return .Some(TVal.Bool(true))
+        }
+        return .None
+    }
+    if b == 102u8 {
+        if p.data.len() - p.pos >= 5u64 && p.data[p.pos + 1u64] == 97u8
+            && p.data[p.pos + 2u64] == 108u8 && p.data[p.pos + 3u64] == 115u8
+            && p.data[p.pos + 4u64] == 101u8 {
+            p.pos += 5u64
+            return .Some(TVal.Bool(false))
+        }
+        return .None
+    }
+    if b == 110u8 {
+        if p.data.len() - p.pos >= 4u64 && p.data[p.pos + 1u64] == 117u8
+            && p.data[p.pos + 2u64] == 108u8 && p.data[p.pos + 3u64] == 108u8 {
+            p.pos += 4u64
+            return .Some(TVal.Null)
+        }
+        return .None
+    }
+    // number (integer text fields such as page/count)
+    let neg = b == 45u8
+    if neg {
+        p.pos += 1u64
+    }
+    let start = p.pos
+    while p.pos < p.data.len() {
+        let c = p.data[p.pos]
+        if c >= 48u8 && c <= 57u8 {
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+    if p.pos == start {
+        return .None
+    }
+    let digits = std.text.from_utf8_slice(p.data[start..p.pos]) catch {
+        std.Malformed { .. } => { return .None },
+    }
+    let raw = if neg { "-$digits" } else { digits }
+    let n = std.num.parse_i32(raw) catch {
+        std.Malformed { .. } => { return .Some(TVal.Str(raw.clone())) },
+        std.Overflow { .. } => { return .Some(TVal.Str(raw.clone())) },
+    }
+    .Some(TVal.Int(n))
+}
+
+fn parse_json_text(raw: str) -> Option<TVal> {
+    let bytes = std.bytes.of_str(raw)
+    let p = JParser { data: bytes.view_of(), pos: 0u64 }
+    jp_parse_value(mut p, 0u64)
+}
+
+fn write_json_val(mut out: std.bytes.Bytes, v: TVal, depth: u64) {
+    if depth > 64u64 {
+        out.push_str("\"\"")
+        return
+    }
+    match v {
+        .Str(s) => {
+            let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+            std.json.push_str_with(mut out, s, opts)
+        },
+        .Bool(b) => { out.push_str(if b { "true" } else { "false" }) },
+        .Short(n) => {
+            let s = ""
+            std.text.push_i64(mut s, n.to_i64())
+            out.push_str(s)
+        },
+        .Int(n) => {
+            let s = ""
+            std.text.push_i64(mut s, n.to_i64())
+            out.push_str(s)
+        },
+        .Long(n) => {
+            let s = ""
+            std.text.push_i64(mut s, n)
+            out.push_str(s)
+        },
+        .Float(bits) => {
+            let x = std.f32.from_bits(bits)
+            if std.f32.is_finite(x) {
+                let s = ""
+                std.text.push_f32_shortest(mut s, x)
+                out.push_str(s)
+            } else {
+                out.push_str("0")
+            }
+        },
+        .Double(bits) => {
+            let x = std.f64.from_bits(bits)
+            if std.f64.is_finite(x) {
+                let s = ""
+                std.text.push_f64_shortest(mut s, x)
+                out.push_str(s)
+            } else {
+                out.push_str("0")
+            }
+        },
+        .ByteArray(xs) => {
+            out.push_byte(91u8)
+            for i in 0..xs.len() {
+                if i > 0u64 {
+                    out.push_byte(44u8)
+                }
+                let s = ""
+                std.text.push_i64(mut s, xs[i].to_i8().to_i64())
+                out.push_str(s)
+            }
+            out.push_byte(93u8)
+        },
+        .IntArray(xs) => {
+            out.push_byte(91u8)
+            for i in 0..xs.len() {
+                if i > 0u64 {
+                    out.push_byte(44u8)
+                }
+                let s = ""
+                std.text.push_i64(mut s, xs[i].to_i64())
+                out.push_str(s)
+            }
+            out.push_byte(93u8)
+        },
+        .LongArray(xs) => {
+            out.push_byte(91u8)
+            for i in 0..xs.len() {
+                if i > 0u64 {
+                    out.push_byte(44u8)
+                }
+                let s = ""
+                std.text.push_i64(mut s, xs[i])
+                out.push_str(s)
+            }
+            out.push_byte(93u8)
+        },
+        .Null => { out.push_str("null") },
+        .List(items) => {
+            out.push_byte(91u8)
+            for i in 0..items.len() {
+                if i > 0u64 {
+                    out.push_byte(44u8)
+                }
+                write_json_val(mut out, items[i], depth + 1u64)
+            }
+            out.push_byte(93u8)
+        },
+        .Comp(entries) => {
+            out.push_byte(123u8)
+            for i in 0..entries.len() {
+                if i > 0u64 {
+                    out.push_byte(44u8)
+                }
+                let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+                std.json.push_str_with(mut out, entries[i].0, opts)
+                out.push_byte(58u8)
+                write_json_val(mut out, entries[i].1, depth + 1u64)
+            }
+            out.push_byte(125u8)
+        },
+    }
+}
+
+// ---- Minimal NBT text tree parser/writer ----
+
+fn parse_nbt_val(mut r: Reader, tag: u8, depth: u64) -> Option<TVal> {
+    if depth > 64u64 {
+        return .None
+    }
+    if tag == 8u8 {
+        let len = r.read_u16()?.to_u64()
+        let raw = r.read_bytes(len)?
+        let s = std.text.from_utf8_slice(raw) catch {
+            std.Malformed { .. } => { return .None },
+        }
+        return .Some(TVal.Str(s))
+    }
+    if tag == 1u8 {
+        return .Some(TVal.Bool(r.read_u8()? != 0u8))
+    }
+    if tag == 2u8 {
+        return .Some(TVal.Short(r.read_i16()?))
+    }
+    if tag == 3u8 {
+        return .Some(TVal.Int(r.read_i32()?))
+    }
+    if tag == 4u8 {
+        return .Some(TVal.Long(r.read_i64()?))
+    }
+    if tag == 5u8 {
+        return .Some(TVal.Float(r.read_u32()?))
+    }
+    if tag == 6u8 {
+        return .Some(TVal.Double(r.read_u64()?))
+    }
+    if tag == 7u8 {
+        let n = r.read_i32()?
+        if n < 0 || n.to_u64() > 65536u64 {
+            return .None
+        }
+        let raw = r.read_bytes(n.to_u64())?
+        let xs: Vec<u8> = Vec.with_capacity(n.to_u64())
+        xs.push_bytes(raw)
+        return .Some(TVal.ByteArray(xs))
+    }
+    if tag == 11u8 {
+        let n = r.read_i32()?
+        if n < 0 || n.to_u64() > 65536u64 {
+            return .None
+        }
+        let xs: Vec<i32> = Vec.with_capacity(n.to_u64())
+        for _ in 0..n.to_u64() {
+            xs.push(r.read_i32()?)
+        }
+        return .Some(TVal.IntArray(xs))
+    }
+    if tag == 12u8 {
+        let n = r.read_i32()?
+        if n < 0 || n.to_u64() > 65536u64 {
+            return .None
+        }
+        let xs: Vec<i64> = Vec.with_capacity(n.to_u64())
+        for _ in 0..n.to_u64() {
+            xs.push(r.read_i64()?)
+        }
+        return .Some(TVal.LongArray(xs))
+    }
+    if tag == 10u8 {
+        let entries: Vec<(str, TVal)> = []
+        loop {
+            let child = r.read_u8()?
+            if child == 0u8 {
+                break
+            }
+            let nlen = r.read_u16()?.to_u64()
+            let nraw = r.read_bytes(nlen)?
+            let name = std.text.from_utf8_slice(nraw) catch {
+                std.Malformed { .. } => { return .None },
+            }
+            let val = parse_nbt_val(mut r, child, depth + 1u64)?
+            entries.push((name, val))
+        }
+        return .Some(TVal.Comp(entries))
+    }
+    if tag == 9u8 {
+        let elem = r.read_u8()?
+        let n = r.read_i32()?
+        if n < 0 || n.to_u64() > 65536u64 {
+            return .None
+        }
+        let items: Vec<TVal> = Vec.with_capacity(n.to_u64())
+        for _ in 0..n.to_u64() {
+            items.push(parse_nbt_val(mut r, elem, depth + 1u64)?)
+        }
+        return .Some(TVal.List(items))
+    }
+    .None
+}
+
+fn parse_text_nbt(mut r: Reader, src: u32) -> Option<TVal> {
+    let tag = r.read_u8()?
+    if tag == 0u8 {
+        return .Some(TVal.Str(""))
+    }
+    if !ver_has_nameless_nbt(src) {
+        let nlen = r.read_u16()?.to_u64()
+        let _ = r.read_bytes(nlen)?
+    }
+    parse_nbt_val(mut r, tag, 0u64)
+}
+
+fn write_nbt_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u16_be(s.len().to_u16())
+    out.push_str(s)
+}
+
+fn write_nbt_val(mut out: std.bytes.Bytes, v: TVal, depth: u64) -> u8 {
+    if depth > 64u64 {
+        out.push_byte(0u8)
+        return 0u8
+    }
+    match v {
+        .Str(s) => {
+            out.push_byte(8u8)
+            write_nbt_str(mut out, s)
+            8u8
+        },
+        .Bool(b) => {
+            out.push_byte(1u8)
+            out.push_byte(if b { 1u8 } else { 0u8 })
+            1u8
+        },
+        .Short(n) => {
+            out.push_byte(2u8)
+            out.push_u16_be(n.to_u16())
+            2u8
+        },
+        .Int(n) => {
+            out.push_byte(3u8)
+            push_i32(mut out, n)
+            3u8
+        },
+        .Long(n) => {
+            out.push_byte(4u8)
+            push_i64(mut out, n)
+            4u8
+        },
+        .Float(bits) => {
+            out.push_byte(5u8)
+            out.push_u32_be(bits)
+            5u8
+        },
+        .Double(bits) => {
+            out.push_byte(6u8)
+            out.push_u64_be(bits)
+            6u8
+        },
+        .ByteArray(xs) => {
+            out.push_byte(7u8)
+            push_i32(mut out, xs.len().to_i32())
+            out.push_bytes(xs.view_of())
+            7u8
+        },
+        .IntArray(xs) => {
+            out.push_byte(11u8)
+            push_i32(mut out, xs.len().to_i32())
+            for i in 0..xs.len() {
+                push_i32(mut out, xs[i])
+            }
+            11u8
+        },
+        .LongArray(xs) => {
+            out.push_byte(12u8)
+            push_i32(mut out, xs.len().to_i32())
+            for i in 0..xs.len() {
+                push_i64(mut out, xs[i])
+            }
+            12u8
+        },
+        .Null => {
+            out.push_byte(8u8)
+            write_nbt_str(mut out, "")
+            8u8
+        },
+        .List(items) => {
+            out.push_byte(9u8)
+            if items.len() == 0u64 {
+                out.push_byte(0u8)
+                push_i32(mut out, 0)
+                return 9u8
+            }
+            // Infer element tag from the first item.
+            let first = items[0u64]
+            let elem_tag = tag_of(first)
+            out.push_byte(elem_tag)
+            push_i32(mut out, items.len().to_i32())
+            for i in 0..items.len() {
+                write_nbt_payload(mut out, items[i], depth + 1u64)
+            }
+            9u8
+        },
+        .Comp(entries) => {
+            out.push_byte(10u8)
+            for i in 0..entries.len() {
+                let child_tag = tag_of(entries[i].1)
+                if child_tag != 0u8 {
+                    out.push_byte(child_tag)
+                    write_nbt_str(mut out, entries[i].0)
+                    write_nbt_payload(mut out, entries[i].1, depth + 1u64)
+                }
+            }
+            out.push_byte(0u8)
+            10u8
+        },
+    }
+}
+
+fn tag_of(v: TVal) -> u8 {
+    match v {
+        .Str(_) => 8u8,
+        .Bool(_) => 1u8,
+        .Short(_) => 2u8,
+        .Int(_) => 3u8,
+        .Long(_) => 4u8,
+        .Float(_) => 5u8,
+        .Double(_) => 6u8,
+        .ByteArray(_) => 7u8,
+        .IntArray(_) => 11u8,
+        .LongArray(_) => 12u8,
+        .Null => 8u8,
+        .List(_) => 9u8,
+        .Comp(_) => 10u8,
+    }
+}
+
+fn write_nbt_payload(mut out: std.bytes.Bytes, v: TVal, depth: u64) {
+    match v {
+        .Str(s) => write_nbt_str(mut out, s),
+        .Bool(b) => out.push_byte(if b { 1u8 } else { 0u8 }),
+        .Short(n) => out.push_u16_be(n.to_u16()),
+        .Int(n) => push_i32(mut out, n),
+        .Long(n) => push_i64(mut out, n),
+        .Float(bits) => out.push_u32_be(bits),
+        .Double(bits) => out.push_u64_be(bits),
+        .ByteArray(xs) => {
+            push_i32(mut out, xs.len().to_i32())
+            out.push_bytes(xs.view_of())
+        },
+        .IntArray(xs) => {
+            push_i32(mut out, xs.len().to_i32())
+            for i in 0..xs.len() {
+                push_i32(mut out, xs[i])
+            }
+        },
+        .LongArray(xs) => {
+            push_i32(mut out, xs.len().to_i32())
+            for i in 0..xs.len() {
+                push_i64(mut out, xs[i])
+            }
+        },
+        .Null => write_nbt_str(mut out, ""),
+        .List(items) => {
+            if items.len() == 0u64 {
+                out.push_byte(0u8)
+                push_i32(mut out, 0)
+            } else {
+                let elem_tag = tag_of(items[0u64])
+                out.push_byte(elem_tag)
+                push_i32(mut out, items.len().to_i32())
+                for i in 0..items.len() {
+                    write_nbt_payload(mut out, items[i], depth + 1u64)
+                }
+            }
+        },
+        .Comp(entries) => {
+            for i in 0..entries.len() {
+                let child_tag = tag_of(entries[i].1)
+                if child_tag != 0u8 {
+                    out.push_byte(child_tag)
+                    write_nbt_str(mut out, entries[i].0)
+                    write_nbt_payload(mut out, entries[i].1, depth + 1u64)
+                }
+            }
+            out.push_byte(0u8)
+        },
+    }
+}
+
+// ---- Schema rewrite ----
+
+fn comp_get(c: TVal, key: str) -> Option<TVal> {
+    if c is .Comp(entries) {
+        for i in 0..entries.len() {
+            if entries[i].0 == key {
+                return .Some(entries[i].1.clone())
+            }
+        }
+    }
+    .None
+}
+
+fn comp_remove(entries: Vec<(str, TVal)>, key: str) -> Option<(Vec<(str, TVal)>, TVal)> {
+    let found = -1i64
+    let val = TVal.Null
+    let kept: Vec<(str, TVal)> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        if entries[i].0 == key && found < 0i64 {
+            found = i.to_i64()
+            val = entries[i].1.clone()
+        } else {
+            kept.push((entries[i].0.clone(), entries[i].1.clone()))
+        }
+    }
+    if found < 0i64 {
+        .None
+    } else {
+        .Some((kept, val))
+    }
+}
+
+fn rewrite_text_val(v: TVal, src: u32, dst: u32, depth: u64) -> TVal {
+    if depth > 64u64 {
+        return v.clone()
+    }
+    let to_modern = dst >= P_1_21_5
+    if v is .List(items) {
+        let out: Vec<TVal> = Vec.with_capacity(items.len())
+        for i in 0..items.len() {
+            out.push(rewrite_text_val(items[i], src, dst, depth + 1u64))
+        }
+        return TVal.List(out)
+    }
+    if v is .Comp(entries) {
+        let cur: Vec<(str, TVal)> = entries.clone()
+        // shadow_color removed below 1.21.4 (proto 769)
+        if dst < P_1_21_4 {
+            if comp_remove(cur.clone(), "shadow_color") is .Some(res) {
+                cur = res.0
+            }
+        }
+        if to_modern {
+            // clickEvent -> click_event with typed value fields
+            if comp_remove(cur.clone(), "clickEvent") is .Some(res) {
+                cur = res.0
+                let converted = convert_click_to_modern(res.1)
+                if converted is .Some(ce) {
+                    cur.push(("click_event", ce.clone()))
+                }
+            }
+            if comp_remove(cur.clone(), "hoverEvent") is .Some(res) {
+                cur = res.0
+                let converted = convert_hover_to_modern(res.1, src, dst, depth + 1u64)
+                if converted is .Some(he) {
+                    cur.push(("hover_event", he.clone()))
+                }
+            }
+            // Strip newer click actions when targeting <1.21.6 (proto 771).
+            if dst < P_1_21_6 {
+                if comp_get(TVal.Comp(cur.clone()), "click_event") is .Some(ce) {
+                    if comp_get(ce, "action") is .Some(act) {
+                        if act is .Str(name) {
+                            if name == "show_dialog" || name == "custom" {
+                                if comp_remove(cur.clone(), "click_event") is .Some(res) {
+                                    cur = res.0
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if comp_remove(cur.clone(), "click_event") is .Some(res) {
+                cur = res.0
+                let converted = convert_click_to_legacy(res.1)
+                if converted is .Some(ce) {
+                    cur.push(("clickEvent", ce.clone()))
+                }
+            }
+            if comp_remove(cur.clone(), "hover_event") is .Some(res) {
+                cur = res.0
+                let converted = convert_hover_to_legacy(res.1, src, dst, depth + 1u64)
+                if converted is .Some(he) {
+                    cur.push(("hoverEvent", he.clone()))
+                }
+            }
+        }
+        // Recurse into nested component fields.
+        let out: Vec<(str, TVal)> = Vec.with_capacity(cur.len())
+        for i in 0..cur.len() {
+            let k = cur[i].0.clone()
+            let val = cur[i].1.clone()
+            if k == "extra" || k == "with" || k == "separator" || k == "fallback" || k == "contents" || k == "value" || k == "name" {
+                out.push((k, rewrite_text_val(val, src, dst, depth + 1u64)))
+            } else {
+                out.push((k, val))
+            }
+        }
+        return TVal.Comp(out)
+    }
+    v.clone()
+}
+
+fn convert_click_to_modern(v: TVal) -> Option<TVal> {
+    let action_opt = comp_get(v, "action")
+    let action = match action_opt {
+        .Some(.Str(s)) => s,
+        _ => return .None,
+    }
+    let value_opt = comp_get(v, "value")
+    let .Some(value) = value_opt else { return .None }
+    let out: Vec<(str, TVal)> = []
+    out.push(("action", TVal.Str(action.clone())))
+    if action == "open_url" {
+        out.push(("url", value))
+    } else if action == "open_file" {
+        out.push(("path", value))
+    } else if action == "run_command" || action == "suggest_command" {
+        out.push(("command", value))
+    } else if action == "change_page" {
+        let page = match value {
+            .Str(s) => {
+                let n = std.num.parse_i32(s) catch {
+                    std.Malformed { .. } => 1i32,
+                    std.Overflow { .. } => 1i32,
+                }
+                if n < 1i32 { 1i32 } else { n }
+            },
+            .Int(n) => if n < 1i32 { 1i32 } else { n },
+            _ => 1i32,
+        }
+        out.push(("page", TVal.Int(page)))
+    } else if action == "copy_to_clipboard" {
+        out.push(("value", value))
+    } else {
+        return .None
+    }
+    .Some(TVal.Comp(out))
+}
+
+fn val_to_str(v: TVal) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        .Short(n) => "$n",
+        .Int(n) => "$n",
+        .Long(n) => "$n",
+        .Bool(b) => if b { "true" } else { "false" },
+        _ => "",
+    }
+}
+
+fn convert_click_to_legacy(v: TVal) -> Option<TVal> {
+    let action_opt = comp_get(v, "action")
+    let action = match action_opt {
+        .Some(.Str(s)) => s,
+        _ => return .None,
+    }
+    let out: Vec<(str, TVal)> = []
+    out.push(("action", TVal.Str(action.clone())))
+    if action == "open_url" {
+        let .Some(x) = comp_get(v, "url") else { return .None }
+        out.push(("value", TVal.Str(val_to_str(x))))
+    } else if action == "open_file" {
+        let .Some(x) = comp_get(v, "path") else { return .None }
+        out.push(("value", TVal.Str(val_to_str(x))))
+    } else if action == "run_command" || action == "suggest_command" {
+        let .Some(x) = comp_get(v, "command") else { return .None }
+        out.push(("value", TVal.Str(val_to_str(x))))
+    } else if action == "change_page" {
+        let .Some(x) = comp_get(v, "page") else { return .None }
+        out.push(("value", TVal.Str(val_to_str(x))))
+    } else if action == "copy_to_clipboard" {
+        let .Some(x) = comp_get(v, "value") else { return .None }
+        out.push(("value", TVal.Str(val_to_str(x))))
+    } else {
+        return .None
+    }
+    .Some(TVal.Comp(out))
+}
+
+fn convert_hover_to_modern(v: TVal, src: u32, dst: u32, depth: u64) -> Option<TVal> {
+    let action_opt = comp_get(v, "action")
+    let action = match action_opt {
+        .Some(.Str(s)) => s,
+        _ => return .None,
+    }
+    let out: Vec<(str, TVal)> = []
+    out.push(("action", TVal.Str(action.clone())))
+    if action == "show_text" {
+        let val_opt = comp_get(v, "contents")
+        let val = if val_opt is .Some(x) { x } else {
+            let .Some(x2) = comp_get(v, "value") else { return .None }
+            x2
+        }
+        out.push(("value", rewrite_text_val(val, src, dst, depth)))
+    } else if action == "show_item" {
+        let .Some(contents) = comp_get(v, "contents") else { return .None }
+        if contents is .Comp(items) {
+            for i in 0..items.len() {
+                out.push((items[i].0.clone(), items[i].1.clone()))
+            }
+        } else if contents is .Str(id) {
+            out.push(("id", TVal.Str(id.clone())))
+        } else {
+            return .None
+        }
+    } else if action == "show_entity" {
+        let .Some(contents) = comp_get(v, "contents") else { return .None }
+        let .Some(etype) = comp_get(contents, "type") else { return .None }
+        let .Some(uuid) = comp_get(contents, "id") else { return .None }
+        out.push(("id", etype))
+        out.push(("uuid", uuid))
+        if comp_get(contents, "name") is .Some(name) {
+            out.push(("name", rewrite_text_val(name, src, dst, depth)))
+        }
+    } else {
+        return .None
+    }
+    .Some(TVal.Comp(out))
+}
+
+fn convert_hover_to_legacy(v: TVal, src: u32, dst: u32, depth: u64) -> Option<TVal> {
+    let action_opt = comp_get(v, "action")
+    let action = match action_opt {
+        .Some(.Str(s)) => s,
+        _ => return .None,
+    }
+    let out: Vec<(str, TVal)> = []
+    out.push(("action", TVal.Str(action.clone())))
+    if action == "show_text" {
+        let val_opt = comp_get(v, "value")
+        let val = if val_opt is .Some(x) { x } else {
+            let .Some(x2) = comp_get(v, "contents") else { return .None }
+            x2
+        }
+        out.push(("contents", rewrite_text_val(val, src, dst, depth)))
+    } else if action == "show_item" {
+        let contents: Vec<(str, TVal)> = []
+        if v is .Comp(items) {
+            for i in 0..items.len() {
+                if items[i].0 != "action" {
+                    contents.push((items[i].0.clone(), items[i].1.clone()))
+                }
+            }
+        }
+        out.push(("contents", TVal.Comp(contents)))
+    } else if action == "show_entity" {
+        let .Some(etype) = comp_get(v, "id") else { return .None }
+        let .Some(uuid) = comp_get(v, "uuid") else { return .None }
+        let contents: Vec<(str, TVal)> = []
+        contents.push(("type", etype))
+        contents.push(("id", uuid))
+        if comp_get(v, "name") is .Some(name) {
+            contents.push(("name", rewrite_text_val(name, src, dst, depth)))
+        }
+        out.push(("contents", TVal.Comp(contents)))
+    } else {
+        return .None
+    }
+    .Some(TVal.Comp(out))
+}
+
+// ---- Wire copy ----
+
+pub fn copy_text_nbt(mut r: Reader, mut out: std.bytes.Bytes, src: u32, dst: u32) -> Option<()> {
+    if !needs_text_rewrite(src, dst) {
+        if ver_has_nbt_text(src) {
+            copy_nbt_ver(mut r, mut out, src, dst)?
+        } else {
+            copy_str(mut r, mut out, MAX_JSON_TEXT_CHARS)?
+        }
+        return .Some(())
+    }
+    let val = if ver_has_nbt_text(src) {
+        parse_text_nbt(mut r, src)?
+    } else {
+        let raw = r.read_str(MAX_JSON_TEXT_CHARS)?
+        parse_json_text(raw)?
+    }
+    let rewritten = rewrite_text_val(val, src, dst, 0u64)
+    if ver_has_nbt_text(dst) {
+        let tag = tag_of(rewritten)
+        out.push_byte(tag)
+        if !ver_has_nameless_nbt(dst) {
+            out.push_u16_be(0u16)
+        }
+        write_nbt_payload(mut out, rewritten, 0u64)
+    } else {
+        let jb = std.bytes.Bytes.with_capacity(64u64)
+        write_json_val(mut jb, rewritten, 0u64)
+        let js = jb.into_str_lossy()
+        push_str(mut out, js)
+    }
+    .Some(())
+}
+
+pub fn copy_opt_text_nbt(mut r: Reader, mut out: std.bytes.Bytes, src: u32, dst: u32) -> Option<()> {
+    if !needs_text_rewrite(src, dst) && ver_has_nbt_text(src) {
+        let present = r.read_bool()?
+        push_bool(mut out, present)
+        if present {
+            copy_nbt_ver(mut r, mut out, src, dst)?
+        }
+        return .Some(())
+    }
+    let present = r.read_bool()?
+    push_bool(mut out, present)
+    if present {
+        copy_text_nbt(mut r, mut out, src, dst)?
+    }
+    .Some(())
+}
+
+/// Copy a wire text component that is the first field of a packet, then copy the
+/// remaining bytes verbatim.
+pub fn translate_text_packet_body(
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<u8>> {
+    if !needs_text_rewrite(src, dst) {
+        let v: Vec<u8> = Vec.with_capacity(body.len())
+        v.push_bytes(body)
+        return .Some(v)
+    }
+    let r = Reader.new(body)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+    copy_text_nbt(mut r, mut out, src, dst)?
+    out.push_bytes(r.rest())
+    .Some(finish(move out))
+}

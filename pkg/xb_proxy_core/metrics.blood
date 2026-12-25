@@ -1,0 +1,34 @@
+/// Minimal HTTP/1.1 responder for the Prometheus `/metrics` endpoint.
+namespace xb_proxy_core
+
+pub fn metrics_http_response(request: [u8], body: str) -> Vec<u8> {
+    let text_opt: Option<str> = try {
+        let request_text = std.text.from_utf8_slice(request)?
+        .Some(request_text)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(text) = text_opt else {
+        return http_response_bytes("400 Bad Request", "text/plain", "")
+    }
+    let lines = text.lines()
+    let first = if lines.len() > 0 { lines[0].clone() } else { "" }
+    let parts = first.split(" ")
+    let method = if parts.len() > 0 { parts[0].clone() } else { "" }
+    let path = if parts.len() > 1 { parts[1].clone() } else { "" }
+    if method != "GET" {
+        return http_response_bytes("405 Method Not Allowed", "text/plain", "")
+    }
+    if path != "/metrics" && path != "/" {
+        return http_response_bytes("404 Not Found", "text/plain", "")
+    }
+    http_response_bytes("200 OK", "text/plain; version=0.0.4; charset=utf-8", body)
+}
+
+pub fn http_response_bytes(status: str, content_type: str, body: str) -> Vec<u8> {
+    let header = "HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let out = std.bytes.Bytes.with_capacity(header.len() + body.len())
+    out.push_str(header)
+    out.push_str(body)
+    std.bytes.Bytes.into_vec(move out)
+}

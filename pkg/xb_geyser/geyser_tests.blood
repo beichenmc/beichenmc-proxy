@@ -1,0 +1,525 @@
+/// Targeted tests for batch compression, session crypto, auth identity helpers
+/// and runtime mapping archive decoding.
+namespace xb_geyser
+
+test "batch_roundtrip_zlib_snappy_none_and_bounds" {
+    let pkts: Vec<RawPacket> = Vec.with_capacity(2u64)
+    let body1: Vec<u8> = Vec.with_capacity(4u64)
+    body1.push_bytes([1u8, 2u8, 3u8, 4u8])
+    pkts.push(RawPacket { id: 0x90u32, body: body1 })
+    let body2: Vec<u8> = Vec.with_capacity(2u64)
+    body2.push_bytes([9u8, 8u8])
+    pkts.push(RawPacket { id: 0x09u32, body: body2 })
+
+    let p_zlib = encode_batch_payload(pkts, true, COMPRESSION_ZLIB) ?? Vec.new()
+    assert p_zlib.len() > 1u64
+    assert p_zlib[0] == COMPRESSION_ZLIB
+    let d_zlib = decode_batch_payload(p_zlib.view_of(), true) ?? Vec.new()
+    assert d_zlib.len() == 2u64
+    assert d_zlib[0].id == 0x90u32 && d_zlib[0].body.len() == 4u64
+    assert d_zlib[1].id == 0x09u32 && d_zlib[1].body[1] == 8u8
+
+    let p_snap = encode_batch_payload(pkts, true, COMPRESSION_SNAPPY) ?? Vec.new()
+    assert p_snap[0] == COMPRESSION_SNAPPY
+    let d_snap = decode_batch_payload(p_snap.view_of(), true) ?? Vec.new()
+    assert d_snap.len() == 2u64
+    assert d_snap[0].body[3] == 4u8
+
+    let p_none = encode_batch_payload(pkts, true, 0xFEu8) ?? Vec.new()
+    assert p_none[0] == COMPRESSION_NONE
+    let d_none = decode_batch_payload(p_none.view_of(), true) ?? Vec.new()
+    assert d_none.len() == 2u64
+
+    let p_raw = encode_batch_payload(pkts, false, COMPRESSION_ZLIB) ?? Vec.new()
+    assert p_raw[0] != COMPRESSION_ZLIB
+    let d_raw = decode_batch_payload(p_raw.view_of(), false) ?? Vec.new()
+    assert d_raw.len() == 2u64
+
+    let bad: [u8; 3] = [0x7Au8, 1u8, 2u8]
+    assert decode_batch_payload(bad, true) is .None
+}
+
+test "snappy_copy_decode_and_corruption" {
+    // uncompressed length 9, literal "abc", copy offset 3 length 6.
+    let raw: [u8; 8] = [9u8, 8u8, 97u8, 98u8, 99u8, 22u8, 3u8, 0u8]
+    let out = snappy_decompress(raw, 64u64) ?? Vec.new()
+    assert out.len() == 9u64
+    assert out[0] == 97u8 && out[3] == 97u8 && out[8] == 99u8
+    // Offset 0 is invalid and must be rejected.
+    let bad: [u8; 8] = [9u8, 8u8, 97u8, 98u8, 99u8, 22u8, 0u8, 0u8]
+    assert snappy_decompress(bad, 64u64) is .None
+    // Output cap rejects oversized declared length.
+    let huge: [u8; 6] = [100u8, 8u8, 97u8, 98u8, 99u8, 0u8]
+    assert snappy_decompress(huge, 10u64) is .None
+}
+
+test "offline_and_floodgate_uuid_and_username" {
+    provide { xb_ossl.Ossl } {
+    let u_opt = offline_java_uuid("Notch")
+    let .Some(u) = u_opt else { assert false; return }
+    assert u.len() == 16u64
+    assert u[0] == 0xB5u8 && u[1] == 0x0Au8 && u[2] == 0xD3u8 && u[3] == 0x85u8
+    assert u[6] == 0x31u8
+    assert (u[8] & 0xC0u8) == 0x80u8
+
+    let f_opt = floodgate_uuid_from_xuid("123456789")
+    let .Some(f) = f_opt else { assert false; return }
+    assert f[0] == 0u8 && f[7] == 0u8
+    assert f[8] == 0u8 && f[12] == 0x07u8 && f[13] == 0x5Bu8 && f[14] == 0xCDu8 && f[15] == 0x15u8
+    assert floodgate_uuid_from_xuid("0") is .None
+    assert floodgate_uuid_from_xuid("not-a-number") is .None
+
+    let n = make_java_username("Cool Player", "B_", "_")
+    assert n == "B_Cool_Player"
+    let long = make_java_username("abcdefghijklmnopqrstuvwxyz", "B_", "_")
+    assert long.len() <= 16u64
+    assert long.starts_with("B_")
+    let empty = make_java_username("", "B_", "_")
+    assert empty.len() > 2u64 && empty.len() <= 16u64
+    }
+}
+
+test "p384_handshake_and_aes_ctr_bidirectional" {
+    provide { xb_ossl.Ossl } {
+    let client_key = xb_ossl.p384_new()
+    assert client_key != 0u64
+    let cder_opt = xb_ossl.public_der(client_key)
+    let .Some(cder) = cder_opt else { xb_ossl.key_free(client_key); assert false; return }
+    let client_b64 = b64_encode_standard(cder.view_of())
+    let hs_opt = server_handshake(client_b64)
+    let .Some(hs) = hs_opt else { xb_ossl.key_free(client_key); assert false; return }
+
+    // Verify the server handshake JWT with its advertised SPKI key and extract salt.
+    let payload_opt = verify_es384_jwt(hs.jwt, hs.server_spki_b64)
+    let .Some(payload_bytes) = payload_opt else {
+        xb_ossl.key_free(client_key)
+        hs.cipher.free()
+        assert false
+        return
+    }
+    let pv_opt = parse_json_bytes(payload_bytes.view_of())
+    let .Some(pv) = pv_opt else {
+        xb_ossl.key_free(client_key)
+        hs.cipher.free()
+        assert false
+        return
+    }
+    let salt_b64 = json_claim_str(pv, "salt")
+    let salt_opt = b64_decode_any(salt_b64)
+    let .Some(salt) = salt_opt else {
+        xb_ossl.key_free(client_key)
+        hs.cipher.free()
+        assert false
+        return
+    }
+    let sder_opt = b64_decode_any(hs.server_spki_b64)
+    let .Some(sder) = sder_opt else {
+        xb_ossl.key_free(client_key)
+        hs.cipher.free()
+        assert false
+        return
+    }
+    let shared_opt = xb_ossl.derive(client_key, sder.view_of())
+    let .Some(shared) = shared_opt else {
+        xb_ossl.key_free(client_key)
+        hs.cipher.free()
+        assert false
+        return
+    }
+    let km: Vec<u8> = Vec.with_capacity(16u64 + shared.len())
+    km.push_bytes(salt.view_of())
+    km.push_bytes(shared.view_of())
+    let key_opt = xb_ossl.sha256(km.view_of())
+    let .Some(key32) = key_opt else {
+        xb_ossl.key_free(client_key)
+        hs.cipher.free()
+        assert false
+        return
+    }
+    let client_cipher_opt = BedrockCipher.new(key32.view_of())
+    let .Some(client_cipher) = client_cipher_opt else {
+        xb_ossl.key_free(client_key)
+        hs.cipher.free()
+        assert false
+        return
+    }
+    xb_ossl.key_free(client_key)
+
+    let server_cipher = hs.cipher
+    let msg: Vec<u8> = Vec.with_capacity(5u64)
+    msg.push_bytes([1u8, 2u8, 3u8, 4u8, 5u8])
+    let enc_c = client_cipher.encrypt(msg.view_of()) ?? Vec.new()
+    assert enc_c.len() == msg.len() + 8u64
+    let dec_s = server_cipher.decrypt(enc_c.view_of()) ?? Vec.new()
+    assert dec_s.len() == 5u64 && dec_s[0] == 1u8 && dec_s[4] == 5u8
+
+    let enc_s = server_cipher.encrypt(msg.view_of()) ?? Vec.new()
+    let dec_c = client_cipher.decrypt(enc_s.view_of()) ?? Vec.new()
+    assert dec_c.len() == 5u64 && dec_c[2] == 3u8
+
+    // Tampering with ciphertext must fail the checksum.
+    let bad = enc_s.clone()
+    bad[0] = bad[0] ^ 0x01u8
+    assert client_cipher.decrypt(bad.view_of()) is .None
+
+    client_cipher.free()
+    server_cipher.free()
+    }
+}
+
+test "mapping_archive_minimal_decode" {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_bytes(MAPPINGS_MAGIC)
+    b.push_u32_le(MAPPINGS_FORMAT_VERSION)
+    b.push_u32_le(2225u32)
+    b.push_u16_le(7u16)
+    b.push_str("1.26.66")
+    b.push_u32_le(778u32)
+    // blocks, items, registry, entities, biomes, sounds, particles, effects, block_entities
+    for _ in 0..9u64 {
+        b.push_u32_le(0u32)
+    }
+    // 3 empty blobs
+    for _ in 0..3u64 {
+        b.push_u32_le(0u32)
+    }
+    let m_opt = decode_archive(b.view_of())
+    let .Some(m) = m_opt else { assert false; return }
+    assert m.bedrock_protocol == 2225
+    assert m.bedrock_version == "1.26.66"
+    assert m.java_protocol == 778
+    assert m.item_registry.is_empty()
+    assert m.block_states.is_empty()
+
+    let bad: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    assert decode_archive(bad) is .None
+}
+
+test "nether_and_raknet_session_ids_do_not_alias" {
+    let high: u64 = 0x8000_0000_0000_0001u64
+    let low: u64 = 1u64
+    let payload: [u8; 3] = [0x11u8, 0x22u8, 0x33u8]
+
+    let high_wire = nether_prefixed(high, payload)
+    let low_wire = nether_prefixed(low, payload)
+    let high_opt = parse_nether_conn_id(high_wire.view_of())
+    let low_opt = parse_nether_conn_id(low_wire.view_of())
+    let .Some(high_back) = high_opt else { assert false; return }
+    let .Some(low_back) = low_opt else { assert false; return }
+    assert high_back == high
+    assert low_back == low
+    assert high_back != low_back
+    assert high_wire.len() == 11u64 && low_wire.len() == 11u64
+    assert high_wire[0] == 0x01u8 && high_wire[7] == 0x80u8
+    assert high_wire[8] == 0x11u8 && high_wire[10] == 0x33u8
+
+    let raknet_sessions: Map<u64, Session> = Map.new()
+    let nether_sessions: Map<u64, Session> = Map.new()
+    ensure_session(mut raknet_sessions, 0u8, high, "raknet:high", "127.0.0.1", "127.0.0.1:778", "", false, "B_", "_")
+    ensure_session(mut nether_sessions, 1u8, high, "nethernet:high", "127.0.0.1", "127.0.0.1:778", "", false, "B_", "_")
+    ensure_session(mut raknet_sessions, 0u8, low, "raknet:low", "127.0.0.1", "127.0.0.1:778", "", false, "B_", "_")
+    ensure_session(mut nether_sessions, 1u8, low, "nethernet:low", "127.0.0.1", "127.0.0.1:778", "", false, "B_", "_")
+    assert raknet_sessions.len() == 2u64 && nether_sessions.len() == 2u64
+    assert raknet_sessions.contains(high) && raknet_sessions.contains(low)
+    assert nether_sessions.contains(high) && nether_sessions.contains(low)
+    let .Some(rak_high) = raknet_sessions.get_view(high) else { assert false; return }
+    let .Some(net_high) = nether_sessions.get_view(high) else { assert false; return }
+    assert rak_high.key == high && rak_high.transport == 0u8
+    assert net_high.key == high && net_high.transport == 1u8
+    let .Some(rak_low) = raknet_sessions.get_view(low) else { assert false; return }
+    let .Some(net_low) = nether_sessions.get_view(low) else { assert false; return }
+    assert rak_low.key == low && net_low.key == low
+    assert rak_low.transport == 0u8 && net_low.transport == 1u8
+}
+
+test "geyser_username_config_and_custom_template" {
+    provide { xb_ossl.Ossl } {
+    let defaults = xb_proxy_core.Config.defaults()
+    assert defaults.bedrock_username_prefix == "B_"
+    assert defaults.bedrock_replace_spaces == "_"
+    let cfg = xb_proxy_core.parse_config_text(
+        "[geyser]\nenabled = true\nusername-prefix = \"X_\"\nreplace-spaces = \".\"\n", "/tmp",
+    )
+    assert cfg.bedrock_username_prefix == "X_"
+    assert cfg.bedrock_replace_spaces == "."
+    let name = make_java_username("Cool Player", cfg.bedrock_username_prefix, cfg.bedrock_replace_spaces)
+    assert name == "X_Cool.Player"
+    let fallback = make_java_username("!!", cfg.bedrock_username_prefix, cfg.bedrock_replace_spaces)
+    assert fallback.starts_with("X_")
+    assert fallback.len() <= 16u64
+    }
+}
+
+test "crack_rate_haste_fatigue_and_effect_id_mapping" {
+    provide { xb_ossl.Ossl } {
+        let s = Session.new(1u64, 0u8, "t", "127.0.0.1", "127.0.0.1:25565", "", false, "B_", "_")
+        let base = s.crack_rate_data()
+        assert base == 436
+        s.haste_level = 2
+        let haste2 = s.crack_rate_data()
+        assert haste2 > base
+        s.haste_level = 0
+        s.fatigue_level = 1
+        let fat1 = s.crack_rate_data()
+        assert fat1 > 0 && fat1 < base
+
+        let m = Mapping {
+            bedrock_protocol: 2225,
+            bedrock_version: "1.26.60",
+            java_protocol: 778,
+            block_states: Vec.new(),
+            waterlogged: Vec.new(),
+            item_registry: Vec.new(),
+            java_items: Vec.new(),
+            entities: Vec.new(),
+            biomes: Vec.new(),
+            sounds: Vec.new(),
+            particles: Vec.new(),
+            effects: [
+                ("minecraft:speed", 1u32),
+                ("minecraft:slowness", 2u32),
+                ("minecraft:haste", 3u32),
+                ("minecraft:mining_fatigue", 4u32),
+            ],
+            block_entities: Vec.new(),
+            biome_definitions_blob: Vec.new(),
+            creative_content_blob: Vec.new(),
+            available_actor_identifiers_blob: Vec.new(),
+            recipes: Vec.new(),
+            block_actor_ranges: Vec.new(),
+        }
+        assert m.effect_id(0) == 1
+        assert m.effect_id(2) == 3
+        assert m.effect_id(3) == 4
+        assert m.effect_id(99) == 100
+        assert m.effect_id(-1) == 0
+    }
+}
+
+test "pending_break_particles_emit_once_on_air_and_clear_on_reject" {
+    provide { xb_ossl.Ossl } {
+        let s = Session.new(2u64, 0u8, "t", "127.0.0.1", "127.0.0.1:25565", "", false, "B_", "_")
+        let out: Vec<Vec<u8>> = Vec.new()
+
+        // Confirm break to air emits exactly one LevelEvent(2001) with cached RID.
+        s.last_break_valid = true
+        s.last_break_x = 0
+        s.last_break_y = 76
+        s.last_break_z = 2
+        s.last_break_rid = 825916963u32
+        s.emit_pending_break_particles(0, 76, 2, 0, mut out)
+        assert out.len() == 1u64
+        assert !s.last_break_valid
+        let frame = out[0].view_of()
+        assert frame.len() > 2u64 && frame[0] == GAME_PACKET_ID
+        let pkts_opt = decode_batch_payload(frame[1u64..frame.len()], false)
+        let .Some(pkts) = pkts_opt else { assert false; return }
+        assert pkts.len() == 1u64
+        assert pkts[0].id == xb_bedrock_proto.PKT_LEVEL_EVENT
+        let r = xb_bedrock_proto.Reader.new(pkts[0].body.view_of())
+        assert (r.read_var_i32() ?? 0) == 2001
+        let _px = r.read_f32_le()
+        let _py = r.read_f32_le()
+        let _pz = r.read_f32_le()
+        assert (r.read_var_i32() ?? 0) == 825916963
+
+        // Rejected break (non-air state) clears without emitting.
+        s.last_break_valid = true
+        s.last_break_x = 1
+        s.last_break_y = 76
+        s.last_break_z = 2
+        s.last_break_rid = 2148803874u32
+        s.emit_pending_break_particles(1, 76, 2, 1, mut out)
+        assert out.len() == 1u64
+        assert !s.last_break_valid
+
+        // Server-sent 2001 clears pending break to avoid duplicate particles.
+        s.last_break_valid = true
+        s.last_break_x = 2
+        s.last_break_y = 76
+        s.last_break_z = 2
+        s.last_break_rid = 2150698529u32
+        s.clear_last_break_if_match(2, 76, 2)
+        assert !s.last_break_valid
+        s.emit_pending_break_particles(2, 76, 2, 0, mut out)
+        assert out.len() == 1u64
+    }
+}
+
+test "crafting_set_slot_zero_does_not_confirm_or_clobber_cursor_and_flushes_close" {
+    provide { xb_ossl.Ossl } {
+        let s = Session.new(3u64, 0u8, "t", "127.0.0.1", "127.0.0.1:25565", "", false, "B_", "_")
+        let m = Mapping {
+            bedrock_protocol: 2225,
+            bedrock_version: "1.26.60",
+            java_protocol: 779,
+            block_states: Vec.new(),
+            waterlogged: Vec.new(),
+            item_registry: Vec.new(),
+            java_items: [
+                ItemMap { network_id: 0i16, name: "minecraft:air", block_runtime_id: 0, component_based: false },
+                ItemMap { network_id: 5i16, name: "minecraft:oak_planks", block_runtime_id: 100, component_based: false },
+            ],
+            entities: Vec.new(),
+            biomes: Vec.new(),
+            sounds: Vec.new(),
+            particles: Vec.new(),
+            effects: Vec.new(),
+            block_entities: Vec.new(),
+            biome_definitions_blob: Vec.new(),
+            creative_content_blob: Vec.new(),
+            available_actor_identifiers_blob: Vec.new(),
+            recipes: Vec.new(),
+            block_actor_ranges: Vec.new(),
+        }
+        let cursor_orig = xb_bedrock_proto.ItemStack.make(5, 2u16, 0u32, 100)
+        cursor_orig.stack_network_id = 77
+        s.cursor_item = cursor_orig.clone()
+        s.last_container_state_id = 4
+        s.pending_requests.push(PendingStackRequest {
+            request_id: 11,
+            affected: Vec.new(),
+            remaining_syncs: 1u32,
+            has_craft_result: false,
+        })
+        let out: Vec<Vec<u8>> = Vec.new()
+
+        // Side-effect crafting output SET_SLOT(cid=0, sid=5, slot=0) must NOT confirm pending
+        // and must NOT emit an InventorySlot overwrite for UI cursor (124, 0).
+        s.on_java_set_slot(
+            JavaSetSlot {
+                container_id: 0,
+                state_id: 5,
+                slot: 0i16,
+                item: JavaItemStack { item_id: 1, count: 4 },
+            },
+            m,
+            mut out,
+        )
+        assert s.pending_requests.len() == 1u64
+        assert s.pending_requests[0].remaining_syncs == 1u32
+        assert s.cursor_item.network_id == 5 && s.cursor_item.stack_network_id == 77
+        assert out.is_empty()
+
+        // Real slot update (slot=1) confirms the pending request.
+        s.on_java_set_slot(
+            JavaSetSlot {
+                container_id: 0,
+                state_id: 6,
+                slot: 1i16,
+                item: JavaItemStack { item_id: 0, count: 0 },
+            },
+            m,
+            mut out,
+        )
+        assert s.pending_requests.is_empty()
+
+        // Closing window 0 via SET_SLOT (no SET_CONTENT) flushes ContainerClose(0, -1, false).
+        s.pending_close_echo = true
+        s.close_echo_wid = 0u8
+        s.close_echo_type = 0xFFu8
+        let out_close: Vec<Vec<u8>> = Vec.new()
+        s.on_java_set_slot(
+            JavaSetSlot {
+                container_id: 0,
+                state_id: 7,
+                slot: 1i16,
+                item: JavaItemStack { item_id: 0, count: 0 },
+            },
+            m,
+            mut out_close,
+        )
+        assert !s.pending_close_echo
+        let saw_close = false
+        for i in 0..out_close.len() {
+            let f = out_close[i].view_of()
+            if f.len() > 2u64 && f[0] == GAME_PACKET_ID {
+                if decode_batch_payload(f[1u64..f.len()], false) is .Some(pkts) {
+                    for j in 0..pkts.len() {
+                        if pkts[j].id == xb_bedrock_proto.PKT_CONTAINER_CLOSE {
+                            saw_close = true
+                        }
+                    }
+                }
+            }
+        }
+        assert saw_close
+    }
+}
+
+test "craft_result_waits_past_grid_set_slots_for_set_content" {
+    provide { xb_ossl.Ossl } {
+        let s = Session.new(4u64, 0u8, "t", "127.0.0.1", "127.0.0.1:25565", "", false, "B_", "_")
+        let m = Mapping {
+            bedrock_protocol: 2225,
+            bedrock_version: "1.26.60",
+            java_protocol: 779,
+            block_states: Vec.new(),
+            waterlogged: Vec.new(),
+            item_registry: Vec.new(),
+            java_items: [
+                ItemMap { network_id: 0i16, name: "minecraft:air", block_runtime_id: 0, component_based: false },
+                ItemMap { network_id: 60i16, name: "minecraft:crafting_table", block_runtime_id: 1752181952, component_based: false },
+            ],
+            entities: Vec.new(),
+            biomes: Vec.new(),
+            sounds: Vec.new(),
+            particles: Vec.new(),
+            effects: Vec.new(),
+            block_entities: Vec.new(),
+            biome_definitions_blob: Vec.new(),
+            creative_content_blob: Vec.new(),
+            available_actor_identifiers_blob: Vec.new(),
+            recipes: Vec.new(),
+            block_actor_ranges: Vec.new(),
+        }
+        let aff: Vec<StackSlot> = Vec.new()
+        aff.push(StackSlot { container_id: 14u8, dynamic_id: 0u32, has_dynamic: false, slot: 50u8, stack_network_id: 0 })
+        aff.push(StackSlot { container_id: 28u8, dynamic_id: 0u32, has_dynamic: false, slot: 2u8, stack_network_id: 0 })
+        s.last_container_state_id = 18
+        s.pending_requests.push(PendingStackRequest {
+            request_id: 21,
+            affected: aff,
+            remaining_syncs: 2u32,
+            has_craft_result: true,
+        })
+        let out: Vec<Vec<u8>> = Vec.new()
+        // Consumed 2x2 grid SET_SLOT(1..4) must NOT prematurely confirm before SET_CONTENT.
+        for gslot in 1i16..=4i16 {
+            s.on_java_set_slot(
+                JavaSetSlot {
+                    container_id: 0,
+                    state_id: 18 + gslot.to_i32(),
+                    slot: gslot,
+                    item: JavaItemStack { item_id: 0, count: 0 },
+                },
+                m,
+                mut out,
+            )
+            assert s.pending_requests.len() == 1u64
+            assert s.pending_requests[0].remaining_syncs == 2u32
+        }
+        // Final SET_CONTENT places crafting_table into Java slot 38 (hotbar 2) -> confirms with snid > 0.
+        let items: Vec<JavaItemStack> = Vec.with_capacity(46u64)
+        for i in 0..46u64 {
+            if i == 38u64 {
+                items.push(JavaItemStack { item_id: 1, count: 1 })
+            } else {
+                items.push(JavaItemStack { item_id: 0, count: 0 })
+            }
+        }
+        s.on_java_set_content(
+            JavaSetContent {
+                container_id: 0,
+                state_id: 27,
+                items: items,
+                carried: JavaItemStack { item_id: 0, count: 0 },
+            },
+            m,
+            mut out,
+        )
+        assert s.pending_requests.is_empty()
+        assert s.player_items[38].network_id == 60
+        assert s.player_items[38].stack_network_id > 0
+    }
+}

@@ -1,0 +1,983 @@
+/// Bedrock BDS sub-chunk-request streaming cache, block-entity NBT bridge and
+/// sound-name resolution helpers shared by the Geyser session.
+namespace xb_geyser
+
+pub const MAX_CACHED_CHUNKS: u64 = 512u64
+
+pub struct SubChunkOffset {
+    pub dx: i8
+    pub dy: i8
+    pub dz: i8
+}
+
+pub struct SubChunkRequest {
+    pub dimension: i32
+    pub base_x: i32
+    pub base_y: i32
+    pub base_z: i32
+    pub offsets: Vec<SubChunkOffset>
+}
+
+/// Decode `SubChunkRequest` (`0xAF`): dimension VarInt32, offset count VarUInt32,
+/// `count * (i8, i8, i8)` offsets, then the absolute sub-chunk center (3x i32_le).
+pub fn decode_sub_chunk_request(body: [u8]) -> Option<SubChunkRequest> {
+    let r = R.new(body)
+    let dimension = r.var_i32()?
+    let count = r.var_u32()?.to_u64()
+    if count > 4096u64 {
+        return .None
+    }
+    if r.remaining() < count * 3u64 + 12u64 {
+        return .None
+    }
+    let offsets: Vec<SubChunkOffset> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let dx = r.i8()?
+        let dy = r.i8()?
+        let dz = r.i8()?
+        offsets.push(SubChunkOffset { dx: dx, dy: dy, dz: dz })
+    }
+    let base_x = r.i32_le()?
+    let base_y = r.i32_le()?
+    let base_z = r.i32_le()?
+    if r.remaining() != 0u64 {
+        return .None
+    }
+    .Some(SubChunkRequest {
+        dimension: dimension,
+        base_x: base_x,
+        base_y: base_y,
+        base_z: base_z,
+        offsets: offsets,
+    })
+}
+
+pub struct CachedSection {
+    pub sub_y: i8
+    pub all_air: bool
+    pub blocks: Vec<u32>
+    pub has_water: bool
+    pub water_blocks: Vec<u32>
+    pub water_count: u32
+}
+
+pub struct CachedChunk {
+    pub min_section_y: i8
+    pub section_count: u64
+    pub air_rid: u32
+    pub water_rid: u32
+    pub sections: Vec<CachedSection>
+    pub block_entities: Vec<ChunkBlockEntity>
+}
+
+pub fn chunk_key(cx: i32, cz: i32) -> u64 {
+    (cx.cast_unsigned().to_u64() & 0xFFFF_FFFFu64)
+        | ((cz.cast_unsigned().to_u64() & 0xFFFF_FFFFu64) << 32u64)
+}
+
+pub fn block_key(x: i32, y: i32, z: i32) -> u64 {
+    let xv = x.cast_unsigned().to_u64() & 0xFFF_FFFFu64
+    let zv = z.cast_unsigned().to_u64() & 0xFFF_FFFFu64
+    let yv = y.cast_unsigned().to_u64() & 0xFFFu64
+    (xv << 38u64) | (zv << 12u64) | yv
+}
+
+fn chunk_distance(key: u64, center_x: i32, center_z: i32) -> i64 {
+    let cx = (key & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let cz = (key >> 32u64).to_u32().cast_signed()
+    let dx = cx.to_i64() - center_x.to_i64()
+    let dz = cz.to_i64() - center_z.to_i64()
+    let ax = if dx < 0i64 { -dx } else { dx }
+    let az = if dz < 0i64 { -dz } else { dz }
+    if ax > az { ax } else { az }
+}
+
+fn cache_eviction_victim(
+    cache: Map<u64, CachedChunk>,
+    incoming_key: u64,
+    center_x: i32,
+    center_z: i32,
+) -> Option<u64> {
+    let keys = cache.keys_view()
+    if keys.len() == 0u64 {
+        return .None
+    }
+    let victim = keys[0]
+    let victim_distance = chunk_distance(victim, center_x, center_z)
+    for i in 1..keys.len() {
+        let candidate = keys[i]
+        let distance = chunk_distance(candidate, center_x, center_z)
+        if distance > victim_distance {
+            victim = candidate
+            victim_distance = distance
+        }
+    }
+    if chunk_distance(incoming_key, center_x, center_z) > victim_distance {
+        return .None
+    }
+    .Some(victim)
+}
+
+pub fn cache_store(
+    mut cache: Map<u64, CachedChunk>,
+    key: u64,
+    move chunk: CachedChunk,
+    center_x: i32,
+    center_z: i32,
+) {
+    let existed = cache.contains(key)
+    if existed {
+        let _ = cache.remove(key)
+    } else if cache.len() >= MAX_CACHED_CHUNKS {
+        let victim_opt = cache_eviction_victim(cache, key, center_x, center_z)
+        let .Some(victim) = victim_opt else { return }
+        let _ = cache.remove(victim)
+    }
+    cache.insert(key, move chunk)
+}
+
+/// Apply one Java block change directly to a cached section in place.
+/// Returns the old section state marker: 1 when the block was air, 2 when it
+/// was waterlogged, 0 otherwise.
+fn apply_cached_block_update(
+    mut sec: CachedSection,
+    bidx: u64,
+    rid: u32,
+    air_rid: u32,
+    water_rid: u32,
+    waterlogged: bool,
+) -> u8 {
+    let old_all_air = sec.all_air
+    let old_was_water = sec.has_water && bidx < sec.water_blocks.len()
+        && sec.water_blocks[bidx] == water_rid
+    if sec.blocks.len() == 0u64 {
+        let blocks: Vec<u32> = Vec.with_capacity(4096u64)
+        for _ in 0..4096u64 {
+            blocks.push(air_rid)
+        }
+        sec.blocks = blocks
+    }
+    if bidx < sec.blocks.len() {
+        sec.blocks[bidx] = rid
+    }
+    if waterlogged {
+        if sec.water_blocks.len() == 0u64 {
+            let wb: Vec<u32> = Vec.with_capacity(4096u64)
+            for _ in 0..4096u64 {
+                wb.push(air_rid)
+            }
+            sec.water_blocks = wb
+        }
+        if bidx < sec.water_blocks.len() {
+            if !old_was_water {
+                sec.water_blocks[bidx] = water_rid
+                sec.water_count += 1u32
+            }
+            sec.has_water = true
+        }
+    } else if old_was_water {
+        if bidx < sec.water_blocks.len() {
+            sec.water_blocks[bidx] = air_rid
+        }
+        if sec.water_count > 0u32 {
+            sec.water_count -= 1u32
+        }
+        sec.has_water = sec.water_count > 0u32
+    }
+    sec.all_air = sec.water_count == 0u32 && rid == air_rid
+    if old_all_air { 1u8 } else if old_was_water { 2u8 } else { 0u8 }
+}
+
+/// Apply one Java block change to the cached section (if the chunk is cached).
+/// Returns the old section state marker: 1 when the block was air, 2 when it
+/// was waterlogged, 0 otherwise.
+pub fn update_cached_block(
+    mut cache: Map<u64, CachedChunk>,
+    x: i32,
+    y: i32,
+    z: i32,
+    rid: u32,
+    water_rid: u32,
+    waterlogged: bool,
+) -> u8 {
+    let cx = x >> 4i32
+    let cz = z >> 4i32
+    let key = chunk_key(cx, cz)
+    let held = cache.remove(key)
+    let .Some(chunk) = held else { return 0u8 }
+    let sy_i32 = y >> 4i32
+    let rel = sy_i32 - chunk.min_section_y.to_i32()
+    if rel < 0 || rel.to_u64() >= chunk.section_count || rel.to_u64() >= chunk.sections.len() {
+        cache.insert(key, move chunk)
+        return 0u8
+    }
+    let idx = rel.to_u64()
+    let lx = (x & 15i32).to_u64()
+    let ly = (y & 15i32).to_u64()
+    let lz = (z & 15i32).to_u64()
+    let bidx = (lx << 8u64) | (lz << 4u64) | ly
+    let air_rid = chunk.air_rid
+    let marker = apply_cached_block_update(
+        mut chunk.sections[idx], bidx, rid, air_rid, water_rid, waterlogged,
+    )
+    cache.insert(key, move chunk)
+    marker
+}
+
+/// Encode one cached section as a Version 9 sub-chunk payload, appending any
+/// block entities belonging to `sub_y`.
+pub fn encode_section_v9(sec: CachedSection, block_entities: [ChunkBlockEntity]) -> Option<Vec<u8>> {
+    if sec.all_air {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(512u64 + block_entities.len() * 64u64)
+    out.push_byte(9u8)
+    out.push_byte(if sec.has_water { 2u8 } else { 1u8 })
+    out.push_byte(sec.sub_y.to_u8())
+    encode_paletted_storage(mut out, sec.blocks.view_of())
+    if sec.has_water {
+        encode_paletted_storage(mut out, sec.water_blocks.view_of())
+    }
+    for i in 0..block_entities.len() {
+        let be = block_entities[i]
+        if (be.y >> 4i32) == sec.sub_y.to_i32() && be.nbt.len() > 0u64 {
+            out.push_bytes(be.nbt.view_of())
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Lookup and encode one requested sub-chunk offset into a `SubChunk` entry.
+pub fn resolve_sub_chunk_entry(
+    cache: Map<u64, CachedChunk>,
+    dimension: i32,
+    current_dimension: i32,
+    base_x: i32,
+    base_y: i32,
+    base_z: i32,
+    off: SubChunkOffset,
+) -> xb_bedrock_proto.SubChunkEntryOut {
+    if dimension != current_dimension {
+        return xb_bedrock_proto.SubChunkEntryOut {
+            dx: off.dx, dy: off.dy, dz: off.dz,
+            result: 3u8, payload: Vec.new(), height_map_type: 0u8,
+        }
+    }
+    let cx64 = base_x.to_i64() + off.dx.to_i32().to_i64()
+    let sy64 = base_y.to_i64() + off.dy.to_i32().to_i64()
+    let cz64 = base_z.to_i64() + off.dz.to_i32().to_i64()
+    if cx64 < -30_000_000i64 || cx64 > 30_000_000i64 || cz64 < -30_000_000i64 || cz64 > 30_000_000i64 {
+        return xb_bedrock_proto.SubChunkEntryOut {
+            dx: off.dx, dy: off.dy, dz: off.dz,
+            result: 2u8, payload: Vec.new(), height_map_type: 0u8,
+        }
+    }
+    let key = chunk_key(cx64.to_i32(), cz64.to_i32())
+    let held = cache.get_view(key)
+    let .Some(ch) = held else {
+        return xb_bedrock_proto.SubChunkEntryOut {
+            dx: off.dx, dy: off.dy, dz: off.dz,
+            result: 2u8, payload: Vec.new(), height_map_type: 0u8,
+        }
+    }
+    let rel = sy64 - ch.min_section_y.to_i64()
+    if rel < 0i64 || rel.to_u64() >= ch.section_count || rel.to_u64() >= ch.sections.len() {
+        return xb_bedrock_proto.SubChunkEntryOut {
+            dx: off.dx, dy: off.dy, dz: off.dz,
+            result: 5u8, payload: Vec.new(), height_map_type: 0u8,
+        }
+    }
+    let sec = ch.sections[rel.to_u64()]
+    if sec.all_air {
+        return xb_bedrock_proto.SubChunkEntryOut {
+            dx: off.dx, dy: off.dy, dz: off.dz,
+            result: 6u8, payload: Vec.new(), height_map_type: 0u8,
+        }
+    }
+    let payload_opt = encode_section_v9(sec, ch.block_entities.view_of())
+    match payload_opt {
+        .Some(payload) => xb_bedrock_proto.SubChunkEntryOut {
+            dx: off.dx, dy: off.dy, dz: off.dz,
+            result: 1u8, payload: payload, height_map_type: 0u8,
+        },
+        .None => xb_bedrock_proto.SubChunkEntryOut {
+            dx: off.dx, dy: off.dy, dz: off.dz,
+            result: 6u8, payload: Vec.new(), height_map_type: 0u8,
+        },
+    }
+}
+
+// ---- Java network NBT block-entity bridge ----
+
+pub struct JavaBlockEntityData {
+    pub java_id: str
+    pub front_text: str
+    pub back_text: str
+    pub front_color: i32
+    pub back_color: i32
+    pub front_glowing: bool
+    pub back_glowing: bool
+    pub is_waxed: bool
+    pub burn_time: i16
+    pub cook_time: i16
+    pub burn_duration: i16
+    pub has_pair: bool
+    pub pair_x: i32
+    pub pair_z: i32
+    pub pair_lead: bool
+}
+
+pub fn JavaBlockEntityData.empty() -> JavaBlockEntityData {
+    JavaBlockEntityData {
+        java_id: "",
+        front_text: "",
+        back_text: "",
+        front_color: -16777216i32,
+        back_color: -16777216i32,
+        front_glowing: false,
+        back_glowing: false,
+        is_waxed: false,
+        burn_time: 0i16,
+        cook_time: 0i16,
+        burn_duration: 0i16,
+        has_pair: false,
+        pair_x: 0i32,
+        pair_z: 0i32,
+        pair_lead: false,
+    }
+}
+
+/// Java `minecraft:block_entity_type` registry id -> Java name. Used when a
+/// `ClientboundBlockEntityDataPacket` / chunk block entity carries no `id`
+/// (vanilla `getUpdateTag`/`saveCustomOnly` omits it for sign, chest, ...).
+pub fn java_block_entity_type_name(entity_type: i32) -> Option<str> {
+    if entity_type == 0i32 { return .Some("minecraft:furnace") }
+    if entity_type == 1i32 { return .Some("minecraft:chest") }
+    if entity_type == 2i32 { return .Some("minecraft:trapped_chest") }
+    if entity_type == 3i32 { return .Some("minecraft:ender_chest") }
+    if entity_type == 7i32 { return .Some("minecraft:sign") }
+    if entity_type == 8i32 { return .Some("minecraft:hanging_sign") }
+    if entity_type == 9i32 { return .Some("minecraft:mob_spawner") }
+    if entity_type == 10i32 { return .Some("minecraft:creaking_heart") }
+    if entity_type == 15i32 { return .Some("minecraft:beacon") }
+    if entity_type == 16i32 { return .Some("minecraft:skull") }
+    if entity_type == 20i32 { return .Some("minecraft:banner") }
+    if entity_type == 21i32 { return .Some("minecraft:structure_block") }
+    if entity_type == 22i32 { return .Some("minecraft:end_gateway") }
+    if entity_type == 24i32 { return .Some("minecraft:shulker_box") }
+    if entity_type == 25i32 { return .Some("minecraft:conduit") }
+    if entity_type == 26i32 { return .Some("minecraft:barrel") }
+    if entity_type == 27i32 { return .Some("minecraft:smoker") }
+    if entity_type == 28i32 { return .Some("minecraft:blast_furnace") }
+    if entity_type == 31i32 { return .Some("minecraft:jigsaw") }
+    if entity_type == 32i32 { return .Some("minecraft:campfire") }
+    if entity_type == 39i32 { return .Some("minecraft:shelf") }
+    if entity_type == 40i32 { return .Some("minecraft:brushable_block") }
+    if entity_type == 41i32 { return .Some("minecraft:decorated_pot") }
+    if entity_type == 43i32 { return .Some("minecraft:trial_spawner") }
+    if entity_type == 44i32 { return .Some("minecraft:vault") }
+    if entity_type == 45i32 { return .Some("minecraft:test_block") }
+    if entity_type == 46i32 { return .Some("minecraft:test_instance_block") }
+    if entity_type == 47i32 { return .Some("minecraft:copper_golem_statue") }
+    .None
+}
+
+fn jnbt_str(mut r: R, max_len: u64) -> Option<str> {
+    let len = r.u16_be()?.to_u64()
+    if len > max_len || len > r.remaining() {
+        return .None
+    }
+    let raw = r.fixed(len)?
+    let s_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    s_opt
+}
+
+fn jnbt_skip(mut r: R, tag: u8, depth: u64) -> Option<()> {
+    if depth > 32u64 {
+        return .None
+    }
+    if tag == 0u8 {
+        return .Some(())
+    }
+    if tag == 1u8 {
+        return r.skip(1u64)
+    }
+    if tag == 2u8 {
+        return r.skip(2u64)
+    }
+    if tag == 3u8 || tag == 5u8 {
+        return r.skip(4u64)
+    }
+    if tag == 4u8 || tag == 6u8 {
+        return r.skip(8u64)
+    }
+    if tag == 7u8 || tag == 11u8 || tag == 12u8 {
+        let len = r.i32_be()?
+        if len < 0 {
+            return .None
+        }
+        let n = len.to_u64()
+        let width: u64 = if tag == 7u8 { 1u64 } else if tag == 11u8 { 4u64 } else { 8u64 }
+        if n > 16_777_216u64 / width {
+            return .None
+        }
+        return r.skip(n * width)
+    }
+    if tag == 8u8 {
+        let len = r.u16_be()?.to_u64()
+        if len > 1_048_576u64 || len > r.remaining() {
+            return .None
+        }
+        return r.skip(len)
+    }
+    if tag == 9u8 {
+        let elem = r.u8()?
+        let count = r.i32_be()?
+        if count < 0 || count.to_u64() > 65_536u64 {
+            return .None
+        }
+        for _ in 0..count.to_u64() {
+            jnbt_skip(mut r, elem, depth + 1u64)?
+        }
+        return .Some(())
+    }
+    if tag == 10u8 {
+        loop {
+            let t = r.u8()?
+            if t == 0u8 {
+                break
+            }
+            let _ = jnbt_str(mut r, 65_536u64)?
+            jnbt_skip(mut r, t, depth + 1u64)?
+        }
+        return .Some(())
+    }
+    .None
+}
+
+fn sign_color_argb(name: str) -> i32 {
+    if name == "white" { return -1i32 }
+    if name == "orange" { return -65536i32 + 32768i32 } // 0xFFFF8000
+    if name == "magenta" { return -65282i32 } // 0xFFFF00FF
+    if name == "light_blue" { return -16744320i32 } // 0xFF00FFFF
+    if name == "yellow" { return -256i32 } // 0xFFFFFF00
+    if name == "lime" { return -16711936i32 } // 0xFF00FF00
+    if name == "pink" { return -659200i32 } // 0xFFFF80FF
+    if name == "gray" { return -8355712i32 } // 0xFF808080
+    if name == "light_gray" { return -4144960i32 } // 0xFFC0C0C0
+    if name == "cyan" { return -16776961i32 } // 0xFF00FFFF? dark cyan 0xFF008080
+    if name == "purple" { return -8388480i32 } // 0xFF800080
+    if name == "blue" { return -16776961i32 } // 0xFF0000FF
+    if name == "brown" { return -5952982i32 } // 0xFFA52A2A
+    if name == "green" { return -16744448i32 } // 0xFF008000
+    if name == "red" { return -65536i32 } // 0xFFFF0000
+    if name == "black" { return -16777216i32 }
+    -16777216i32
+}
+
+pub struct SignSideParsed {
+    pub text: str
+    pub color: i32
+    pub glowing: bool
+}
+
+fn parse_sign_side(mut r: R, depth: u64) -> Option<SignSideParsed> {
+    let text: str = ""
+    let color = -16777216i32
+    let glowing = false
+    let line_count = 0u64
+    loop {
+        let t = r.u8()?
+        if t == 0u8 {
+            break
+        }
+        let name = jnbt_str(mut r, 65_536u64)?
+        if t == 9u8 && name == "messages" {
+            let elem = r.u8()?
+            let count = r.i32_be()?
+            if count < 0 || count.to_u64() > 64u64 {
+                return .None
+            }
+            for i in 0..count.to_u64() {
+                if elem == 8u8 {
+                    let line = jnbt_str(mut r, 65_536u64)?
+                    if i < 4u64 {
+                        if line_count > 0u64 {
+                            text.push("\n")
+                        }
+                        text.push(line)
+                        line_count += 1u64
+                    }
+                } else {
+                    jnbt_skip(mut r, elem, depth + 1u64)?
+                }
+            }
+        } else if t == 8u8 && name == "color" {
+            let cname = jnbt_str(mut r, 64u64)?
+            color = sign_color_argb(cname)
+        } else if t == 1u8 && name == "has_glowing_text" {
+            glowing = r.i8()? != 0i8
+        } else {
+            jnbt_skip(mut r, t, depth + 1u64)?
+        }
+    }
+    .Some(SignSideParsed { text: text, color: color, glowing: glowing })
+}
+
+/// Read a Java network NBT compound at the current position (leading type byte
+/// included; `0x00` yields an empty data record).
+pub fn read_java_block_entity_nbt(mut r: R) -> Option<JavaBlockEntityData> {
+    let root = r.u8()?
+    if root == 0u8 {
+        return .Some(JavaBlockEntityData.empty())
+    }
+    if root != 10u8 {
+        return .None
+    }
+    let data = JavaBlockEntityData.empty()
+    loop {
+        let t = r.u8()?
+        if t == 0u8 {
+            break
+        }
+        let name = jnbt_str(mut r, 65_536u64)?
+        if t == 8u8 && name == "id" {
+            data.java_id = jnbt_str(mut r, 1024u64)?
+        } else if t == 1u8 && name == "is_waxed" {
+            data.is_waxed = r.i8()? != 0i8
+        } else if t == 10u8 && name == "front_text" {
+            let side_opt = parse_sign_side(mut r, 2u64)
+            let .Some(side) = side_opt else { return .None }
+            data.front_text = side.text
+            data.front_color = side.color
+            data.front_glowing = side.glowing
+        } else if t == 10u8 && name == "back_text" {
+            let side_opt = parse_sign_side(mut r, 2u64)
+            let .Some(side) = side_opt else { return .None }
+            data.back_text = side.text
+            data.back_color = side.color
+            data.back_glowing = side.glowing
+        } else if t == 2u8 && name == "lit_time_remaining" {
+            data.burn_time = r.i16_be()?
+        } else if t == 3u8 && name == "lit_time_remaining" {
+            data.burn_time = r.i32_be()?.to_i16()
+        } else if t == 2u8 && name == "cooking_time_spent" {
+            data.cook_time = r.i16_be()?
+        } else if t == 3u8 && name == "cooking_time_spent" {
+            data.cook_time = r.i32_be()?.to_i16()
+        } else if t == 2u8 && name == "lit_total_time" {
+            data.burn_duration = r.i16_be()?
+        } else if t == 3u8 && name == "lit_total_time" {
+            data.burn_duration = r.i32_be()?.to_i16()
+        } else if t == 2u8 && name == "BurnTime" {
+            data.burn_time = r.i16_be()?
+        } else if t == 2u8 && name == "CookTime" {
+            data.cook_time = r.i16_be()?
+        } else if t == 3u8 && name == "pairx" {
+            data.pair_x = r.i32_be()?
+            data.has_pair = true
+        } else if t == 3u8 && name == "pairz" {
+            data.pair_z = r.i32_be()?
+            data.has_pair = true
+        } else if t == 1u8 && name == "pairlead" {
+            data.pair_lead = r.i8()? != 0i8
+        } else {
+            jnbt_skip(mut r, t, 1u64)?
+        }
+    }
+    .Some(data)
+}
+
+pub fn java_block_entity_id_to_bedrock(java_id: str) -> Option<str> {
+    let short = if java_id.starts_with("minecraft:") {
+        java_id[10u64..java_id.len()]
+    } else {
+        java_id
+    }
+    if short == "sign" { return .Some("Sign") }
+    if short == "hanging_sign" { return .Some("HangingSign") }
+    if short == "chest" || short == "trapped_chest" || short == "copper_chest" { return .Some("Chest") }
+    if short == "ender_chest" { return .Some("EnderChest") }
+    if short == "barrel" { return .Some("Barrel") }
+    if short == "shulker_box" { return .Some("ShulkerBox") }
+    if short == "furnace" { return .Some("Furnace") }
+    if short == "blast_furnace" { return .Some("BlastFurnace") }
+    if short == "smoker" { return .Some("Smoker") }
+    if short == "banner" { return .Some("Banner") }
+    if short == "skull" { return .Some("Skull") }
+    if short == "mob_spawner" { return .Some("MobSpawner") }
+    if short == "campfire" { return .Some("Campfire") }
+    if short == "enchanting_table" { return .Some("EnchantTable") }
+    if short == "beacon" { return .Some("Beacon") }
+    if short == "bed" { return .Some("Bed") }
+    if short == "flower_pot" { return .Some("FlowerPot") }
+    if short == "lectern" { return .Some("Lectern") }
+    if short == "jukebox" { return .Some("Jukebox") }
+    if short == "hopper" { return .Some("Hopper") }
+    if short == "dispenser" { return .Some("Dispenser") }
+    if short == "dropper" { return .Some("Dropper") }
+    if short == "brewing_stand" { return .Some("BrewingStand") }
+    if short == "bell" { return .Some("Bell") }
+    if short == "conduit" { return .Some("Conduit") }
+    if short == "decorated_pot" { return .Some("DecoratedPot") }
+    if short == "chiseled_bookshelf" { return .Some("ChiseledBookshelf") }
+    .None
+}
+
+fn push_be_str_entry(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_byte(8u8)
+    xb_bedrock_proto.push_string(mut out, name)
+    xb_bedrock_proto.push_string(mut out, value)
+}
+
+fn push_be_int_entry(mut out: std.bytes.Bytes, name: str, value: i32) {
+    out.push_byte(3u8)
+    xb_bedrock_proto.push_string(mut out, name)
+    xb_bedrock_proto.push_var_i32(mut out, value)
+}
+
+fn push_be_short_entry(mut out: std.bytes.Bytes, name: str, value: i16) {
+    out.push_byte(2u8)
+    xb_bedrock_proto.push_string(mut out, name)
+    xb_bedrock_proto.push_i16_le(mut out, value)
+}
+
+fn push_be_byte_entry(mut out: std.bytes.Bytes, name: str, value: i8) {
+    out.push_byte(1u8)
+    xb_bedrock_proto.push_string(mut out, name)
+    out.push_byte(value.to_u8())
+}
+
+fn push_be_long_entry(mut out: std.bytes.Bytes, name: str, value: i64) {
+    out.push_byte(4u8)
+    xb_bedrock_proto.push_string(mut out, name)
+    xb_bedrock_proto.push_var_i64(mut out, value)
+}
+
+fn push_be_sign_side(mut out: std.bytes.Bytes, name: str, text: str, color: i32, glowing: bool) {
+    out.push_byte(10u8)
+    xb_bedrock_proto.push_string(mut out, name)
+    push_be_str_entry(mut out, "Text", text)
+    push_be_str_entry(mut out, "TextOwner", "")
+    push_be_int_entry(mut out, "SignTextColor", color)
+    push_be_byte_entry(mut out, "IgnoreLighting", if glowing { 1i8 } else { 0i8 })
+    push_be_byte_entry(mut out, "PersistFormatting", 1i8)
+    push_be_byte_entry(mut out, "HideGlowOutline", 0i8)
+    out.push_byte(0u8)
+}
+
+/// Encode a Java block entity into a Bedrock network NBT compound.
+pub fn encode_bedrock_block_entity_nbt(
+    x: i32,
+    y: i32,
+    z: i32,
+    data: JavaBlockEntityData,
+    pair: Option<(i32, i32, bool)>,
+) -> Vec<u8> {
+    let bedrock_id = java_block_entity_id_to_bedrock(data.java_id)
+    let id_name = match bedrock_id {
+        .Some(v) => v,
+        .None => data.java_id,
+    }
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_byte(10u8)
+    xb_bedrock_proto.push_string(mut out, "")
+    push_be_str_entry(mut out, "id", id_name)
+    push_be_int_entry(mut out, "x", x)
+    push_be_int_entry(mut out, "y", y)
+    push_be_int_entry(mut out, "z", z)
+    push_be_byte_entry(mut out, "isMovable", 1i8)
+    if id_name == "Sign" || id_name == "HangingSign" {
+        push_be_sign_side(mut out, "FrontText", data.front_text, data.front_color, data.front_glowing)
+        push_be_sign_side(mut out, "BackText", data.back_text, data.back_color, data.back_glowing)
+        push_be_byte_entry(mut out, "IsWaxed", if data.is_waxed { 1i8 } else { 0i8 })
+        push_be_long_entry(mut out, "LockedForEditingBy", -1i64)
+    } else if id_name == "Chest" {
+        push_be_byte_entry(mut out, "Findable", 0i8)
+        match pair {
+            .Some((px, pz, lead)) => {
+                push_be_int_entry(mut out, "pairx", px)
+                push_be_int_entry(mut out, "pairz", pz)
+                push_be_byte_entry(mut out, "pairlead", if lead { 1i8 } else { 0i8 })
+            },
+            .None => {
+                if data.has_pair {
+                    push_be_int_entry(mut out, "pairx", data.pair_x)
+                    push_be_int_entry(mut out, "pairz", data.pair_z)
+                    push_be_byte_entry(mut out, "pairlead", if data.pair_lead { 1i8 } else { 0i8 })
+                }
+            },
+        }
+    } else if id_name == "Furnace" || id_name == "BlastFurnace" || id_name == "Smoker" {
+        push_be_short_entry(mut out, "BurnTime", data.burn_time)
+        push_be_short_entry(mut out, "CookTime", data.cook_time)
+        push_be_short_entry(mut out, "BurnDuration", data.burn_duration)
+    }
+    out.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Resolve a Java sound registry name to its Bedrock PlaySound name.
+pub fn Mapping.sound_name(m: Mapping, java_name: str) -> str {
+    for i in 0..m.sounds.len() {
+        let pair = m.sounds[i]
+        if pair.0 == java_name {
+            return pair.1.clone()
+        }
+    }
+    let bare = if java_name.starts_with("minecraft:") {
+        java_name[10u64..java_name.len()]
+    } else {
+        java_name
+    }
+    if bare == "entity.experience_orb.pickup" { return "random.orb" }
+    if bare == "entity.item.pickup" { return "random.pop" }
+    if bare == "entity.generic.explode" { return "random.explode" }
+    if bare == "entity.player.hurt" || bare == "entity.player.death" { return "damage.hit" }
+    if bare == "entity.player.levelup" { return "random.levelup" }
+    if bare == "block.note_block.pling" { return "note.pling" }
+    java_name.clone()
+}
+
+pub fn bedrock_dimension_from_name(name: str) -> i32 {
+    if name == "minecraft:the_nether" { return 1i32 }
+    if name == "minecraft:the_end" { return 2i32 }
+    0i32
+}
+
+pub struct JavaLevelEventPacket {
+    pub event_type: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub data: i32
+    pub global_event: bool
+}
+
+pub fn decode_java_level_event(body: [u8]) -> Option<JavaLevelEventPacket> {
+    let r = R.new(body)
+    let event_type = r.i32_be()?
+    let packed = r.i64_be()?
+    let data = r.i32_be()?
+    let global_event = r.bool()?
+    let x = (packed >> 38i64).to_i32()
+    let y = ((packed << 52i64) >> 52i64).to_i32()
+    let z = ((packed << 26i64) >> 38i64).to_i32()
+    .Some(JavaLevelEventPacket {
+        event_type: event_type,
+        x: x, y: y, z: z,
+        data: data,
+        global_event: global_event,
+    })
+}
+
+pub struct JavaMobEffectPacket {
+    pub entity_id: i32
+    pub effect_id: i32
+    pub amplifier: i32
+    pub duration: i32
+    pub flags: u8
+}
+
+pub fn decode_java_update_mob_effect(body: [u8]) -> Option<JavaMobEffectPacket> {
+    let r = R.new(body)
+    let entity_id = r.var_i32()?
+    let effect_id = r.var_i32()?
+    let amplifier = r.var_i32()?
+    let duration = r.var_i32()?
+    let flags = r.u8()?
+    .Some(JavaMobEffectPacket {
+        entity_id: entity_id,
+        effect_id: effect_id,
+        amplifier: amplifier,
+        duration: duration,
+        flags: flags,
+    })
+}
+
+pub fn decode_java_remove_mob_effect(body: [u8]) -> Option<(i32, i32)> {
+    let r = R.new(body)
+    let entity_id = r.var_i32()?
+    let effect_id = r.var_i32()?
+    .Some((entity_id, effect_id))
+}
+
+fn decode_java_sound_event(mut r: R) -> Option<str> {
+    let id = r.var_i32()?
+    if id == 0i32 {
+        let name = r.str(32767u64)?
+        let has_range = r.bool()?
+        if has_range {
+            let _ = r.f32_be()?
+        }
+        return .Some(name)
+    }
+    .Some("random.pop")
+}
+
+pub struct JavaSoundPacket {
+    pub name: str
+    pub entity_id: i32
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub volume: f32
+    pub pitch: f32
+    pub has_entity: bool
+}
+
+pub fn decode_java_sound(body: [u8]) -> Option<JavaSoundPacket> {
+    let r = R.new(body)
+    let name = decode_java_sound_event(mut r)?
+    let _source = r.var_i32()?
+    let xb = r.i32_be()?
+    let yb = r.i32_be()?
+    let zb = r.i32_be()?
+    let volume = r.f32_be()?
+    let pitch = r.f32_be()?
+    let _seed = r.i64_be()?
+    .Some(JavaSoundPacket {
+        name: name,
+        entity_id: 0,
+        x: xb.to_f32() / 8.0f32,
+        y: yb.to_f32() / 8.0f32,
+        z: zb.to_f32() / 8.0f32,
+        volume: volume,
+        pitch: pitch,
+        has_entity: false,
+    })
+}
+
+pub fn decode_java_sound_entity(body: [u8]) -> Option<JavaSoundPacket> {
+    let r = R.new(body)
+    let name = decode_java_sound_event(mut r)?
+    let _source = r.var_i32()?
+    let entity_id = r.var_i32()?
+    let volume = r.f32_be()?
+    let pitch = r.f32_be()?
+    let _seed = r.i64_be()?
+    .Some(JavaSoundPacket {
+        name: name,
+        entity_id: entity_id,
+        x: 0.0f32, y: 0.0f32, z: 0.0f32,
+        volume: volume,
+        pitch: pitch,
+        has_entity: true,
+    })
+}
+
+pub struct JavaBlockEntityPacket {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub entity_type: i32
+    pub data: JavaBlockEntityData
+}
+
+pub fn decode_java_block_entity_packet(body: [u8]) -> Option<JavaBlockEntityPacket> {
+    let r = R.new(body)
+    let packed = r.i64_be()?
+    let entity_type = r.var_i32()?
+    let data_opt = read_java_block_entity_nbt(mut r)
+    let .Some(data) = data_opt else { return .None }
+    if data.java_id.is_empty() {
+        if java_block_entity_type_name(entity_type) is .Some(name) {
+            data.java_id = name
+        }
+    }
+    let x = (packed >> 38i64).to_i32()
+    let y = ((packed << 52i64) >> 52i64).to_i32()
+    let z = ((packed << 26i64) >> 38i64).to_i32()
+    .Some(JavaBlockEntityPacket { x: x, y: y, z: z, entity_type: entity_type, data: data })
+}
+
+test "cache_store_keeps_center_after_burst_and_movement" {
+    assert MAX_CACHED_CHUNKS >= 169u64
+    let cache: Map<u64, CachedChunk> = Map.new()
+    // A view=6 burst (169 chunks) must fit without evicting the center.
+    for dz_i in 0..13u64 {
+        let dz = dz_i.to_i32() - 6i32
+        for dx_i in 0..13u64 {
+            let dx = dx_i.to_i32() - 6i32
+            let chunk = CachedChunk {
+                min_section_y: 0i8,
+                section_count: 0u64,
+                air_rid: 0u32,
+                water_rid: 0u32,
+                sections: Vec.new(),
+                block_entities: Vec.new(),
+            }
+            cache_store(mut cache, chunk_key(dx, dz), move chunk, 0i32, 0i32)
+        }
+    }
+    assert cache.len() == 169u64
+    let center_key = chunk_key(0i32, 0i32)
+    assert cache.contains(center_key)
+
+    cache.clear()
+    // Overflow the budget along a ray from the center. The center is inserted
+    // first and must survive; farther chunks beyond the budget are not cached.
+    loop (i: u64 = 0u64) {
+        if i >= MAX_CACHED_CHUNKS + 64u64 { break }
+        let chunk = CachedChunk {
+            min_section_y: 0i8,
+            section_count: 0u64,
+            air_rid: 0u32,
+            water_rid: 0u32,
+            sections: Vec.new(),
+            block_entities: Vec.new(),
+        }
+        cache_store(mut cache, chunk_key(i.to_i32(), 0i32), move chunk, 0i32, 0i32)
+        continue(i + 1u64)
+    }
+    assert cache.len() == MAX_CACHED_CHUNKS
+    assert cache.contains(center_key)
+    let far_key = chunk_key(MAX_CACHED_CHUNKS.to_i32() + 100i32, 0i32)
+    let far_chunk = CachedChunk {
+        min_section_y: 0i8,
+        section_count: 0u64,
+        air_rid: 0u32,
+        water_rid: 0u32,
+        sections: Vec.new(),
+        block_entities: Vec.new(),
+    }
+    cache_store(mut cache, far_key, move far_chunk, 0i32, 0i32)
+    assert cache.len() == MAX_CACHED_CHUNKS
+    assert cache.contains(center_key)
+    assert !cache.contains(far_key)
+
+    // Moving the focus to the far end evicts the old center first.
+    let new_cx = MAX_CACHED_CHUNKS.to_i32() - 1i32
+    let moved_chunk = CachedChunk {
+        min_section_y: 0i8,
+        section_count: 0u64,
+        air_rid: 0u32,
+        water_rid: 0u32,
+        sections: Vec.new(),
+        block_entities: Vec.new(),
+    }
+    cache_store(mut cache, chunk_key(new_cx, 1i32), move moved_chunk, new_cx, 0i32)
+    assert cache.len() == MAX_CACHED_CHUNKS
+    assert !cache.contains(center_key)
+    assert cache.contains(chunk_key(new_cx, 0i32))
+    assert cache.contains(chunk_key(new_cx, 1i32))
+}
+
+pub struct PendingForm {
+    pub form_id: u32
+    pub form_kind: u8 // 0 simple, 1 modal, 2 custom
+    pub actions_kind: Vec<u8> // 0 none, 1 custom click, 2 run_command
+    pub action_ids: Vec<str>
+    pub action_payloads: Vec<Vec<u8>>
+    pub action_commands: Vec<str>
+    pub label_offset: u64
+    pub input_keys: Vec<str>
+    pub input_types: Vec<u8> // 0 toggle, 1 text, 2 dropdown, 3 slider
+    pub input_true: Vec<str>
+    pub input_false: Vec<str>
+    pub input_options: Vec<Vec<str>>
+}

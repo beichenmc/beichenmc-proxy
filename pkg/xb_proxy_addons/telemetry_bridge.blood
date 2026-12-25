@@ -1,0 +1,168 @@
+/// Edge telemetry: authenticated `beichen:client_meta` payloads (protocol version,
+/// bedrock flag, translator kind), bounded Prometheus metrics rendering, and a
+/// TCP_INFO sample type. Kernel TCP_INFO sampling is not available without libc FFI
+/// and returns `None` (the proxy still emits client_meta).
+namespace xb_proxy_addons
+
+pub const CLIENT_META_CHANNEL: str = "beichen:client_meta"
+pub const CLIENT_META_WIRE_VERSION: u8 = 1
+pub const CLIENT_META_PAYLOAD_LEN: u64 = 23
+pub const CLIENT_META_FLAG_BEDROCK: u8 = 1
+pub const TRANSLATOR_KIND_NATIVE: u8 = 0
+pub const TRANSLATOR_KIND_BEICHEN_VIA: u8 = 2
+pub const TRANSLATOR_KIND_GEYSER: u8 = 3
+
+@derive(Copy)
+pub struct ClientMeta {
+    pub protocol_version: i32
+    pub is_bedrock: bool
+    pub translator_kind: u8
+}
+
+@derive(Copy)
+pub struct TelemetrySample {
+    pub timestamp_us: u64
+    pub rtt_us: u32
+    pub rttvar_us: u32
+    pub min_rtt_us: u32
+    pub total_retrans: u32
+    pub lost: u32
+    pub retrans: u32
+    pub last_ack_age_us: u32
+}
+
+/// Encodes `version(1) | protocol BE(4) | flags(1) | kind(1) | hmac16`.
+pub fn encode_client_meta(meta: ClientMeta, secret: [u8]) -> Option<Vec<u8>> needs { xb_ossl.Ossl } {
+    if secret.len() == 0 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(CLIENT_META_PAYLOAD_LEN)
+    out.push_byte(CLIENT_META_WIRE_VERSION)
+    out.push_u32_be(meta.protocol_version.cast_unsigned())
+    let flags: u8 = if meta.is_bedrock { CLIENT_META_FLAG_BEDROCK } else { 0u8 }
+    out.push_byte(flags)
+    out.push_byte(meta.translator_kind)
+    let tag_opt = xb_ossl.hmac_sha256(secret, out.view_of())
+    let .Some(tag) = tag_opt else { return .None }
+    if tag.len() < 16 {
+        return .None
+    }
+    out.push_bytes(tag[0..16])
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn decode_and_verify_client_meta(payload: [u8], secret: [u8]) -> Option<ClientMeta> needs { xb_ossl.Ossl } {
+    if secret.len() == 0 || payload.len() != CLIENT_META_PAYLOAD_LEN || payload[0] != CLIENT_META_WIRE_VERSION {
+        return .None
+    }
+    let tag_opt = xb_ossl.hmac_sha256(secret, payload[0..7])
+    let .Some(tag) = tag_opt else { return .None }
+    if tag.len() < 16 {
+        return .None
+    }
+    if !xb_ossl.equal(tag[0..16], payload[7..23]) {
+        return .None
+    }
+    let proto = ((payload[1].to_u32() << 24u32) | (payload[2].to_u32() << 16u32) | (payload[3].to_u32() << 8u32) | payload[4].to_u32()).cast_signed()
+    .Some(ClientMeta {
+        protocol_version: proto,
+        is_bedrock: (payload[5] & CLIENT_META_FLAG_BEDROCK) != 0,
+        translator_kind: payload[6],
+    })
+}
+
+pub fn encode_tcp_info(sample: TelemetrySample, secret: [u8]) -> Option<Vec<u8>> needs { xb_ossl.Ossl } {
+    if secret.len() == 0 {
+        return .None
+    }
+    let body = std.bytes.Bytes.with_capacity(53)
+    body.push_byte(1u8)
+    body.push_u64_be(sample.timestamp_us)
+    body.push_u32_be(sample.rtt_us)
+    body.push_u32_be(sample.rttvar_us)
+    body.push_u32_be(sample.min_rtt_us)
+    body.push_u32_be(sample.total_retrans)
+    body.push_u32_be(sample.lost)
+    body.push_u32_be(sample.retrans)
+    body.push_u32_be(0u32)
+    body.push_u32_be(sample.last_ack_age_us)
+    let tag_opt = xb_ossl.hmac_sha256(secret, body.view_of())
+    let .Some(tag) = tag_opt else { return .None }
+    if tag.len() < 32 {
+        return .None
+    }
+    body.push_bytes(tag[0..32])
+    .Some(std.bytes.Bytes.into_vec(move body))
+}
+
+/// Returns `None`: sampling Linux `TCP_INFO` needs raw socket FFI, which this
+/// package intentionally avoids. Callers skip tcp_info packets when absent.
+pub fn sample_tcp_info(_fd: i32) -> Option<TelemetrySample> {
+    .None
+}
+
+pub struct ProxyMetrics {
+    pub connections_accepted: u64
+    pub status_pings: u64
+    pub logins_succeeded: u64
+    pub logins_failed: u64
+    pub packets_client_to_backend: u64
+    pub packets_backend_to_client: u64
+    pub bytes_client_to_backend: u64
+    pub bytes_backend_to_client: u64
+    pub backends_connected: u64
+    pub backends_failed: u64
+}
+
+pub fn ProxyMetrics.new() -> ProxyMetrics {
+    ProxyMetrics {
+        connections_accepted: 0,
+        status_pings: 0,
+        logins_succeeded: 0,
+        logins_failed: 0,
+        packets_client_to_backend: 0,
+        packets_backend_to_client: 0,
+        bytes_client_to_backend: 0,
+        bytes_backend_to_client: 0,
+        backends_connected: 0,
+        backends_failed: 0,
+    }
+}
+
+pub fn ProxyMetrics.render_prometheus(m: ProxyMetrics, online_players: u64, active_connections: u64, rejected: u64) -> str {
+    let out = ""
+    out.push("# HELP beichen_proxy_connections_total Accepted TCP connections.\n")
+    out.push("# TYPE beichen_proxy_connections_total counter\n")
+    out.push("beichen_proxy_connections_total ${m.connections_accepted}\n")
+    out.push("# HELP beichen_proxy_status_pings_total Server-list status pings served.\n")
+    out.push("# TYPE beichen_proxy_status_pings_total counter\n")
+    out.push("beichen_proxy_status_pings_total ${m.status_pings}\n")
+    out.push("# HELP beichen_proxy_logins_total Completed proxy logins.\n")
+    out.push("# TYPE beichen_proxy_logins_total counter\n")
+    out.push("beichen_proxy_logins_total ${m.logins_succeeded}\n")
+    out.push("# HELP beichen_proxy_login_failures_total Failed proxy logins.\n")
+    out.push("# TYPE beichen_proxy_login_failures_total counter\n")
+    out.push("beichen_proxy_login_failures_total ${m.logins_failed}\n")
+    out.push("# HELP beichen_proxy_players_online Players currently in Play phase.\n")
+    out.push("# TYPE beichen_proxy_players_online gauge\n")
+    out.push("beichen_proxy_players_online $online_players\n")
+    out.push("# HELP beichen_proxy_active_connections Current admitted TCP connections.\n")
+    out.push("# TYPE beichen_proxy_active_connections gauge\n")
+    out.push("beichen_proxy_active_connections $active_connections\n")
+    out.push("# HELP beichen_proxy_rejected_total Connections rejected by the firewall.\n")
+    out.push("# TYPE beichen_proxy_rejected_total counter\n")
+    out.push("beichen_proxy_rejected_total $rejected\n")
+    out.push("# HELP beichen_proxy_packets_total Relayed Minecraft packets by direction.\n")
+    out.push("# TYPE beichen_proxy_packets_total counter\n")
+    out.push("beichen_proxy_packets_client_to_backend ${m.packets_client_to_backend}\n")
+    out.push("beichen_proxy_packets_backend_to_client ${m.packets_backend_to_client}\n")
+    out.push("# HELP beichen_proxy_bytes_total Relayed Minecraft wire bytes by direction.\n")
+    out.push("# TYPE beichen_proxy_bytes_total counter\n")
+    out.push("beichen_proxy_bytes_client_to_backend ${m.bytes_client_to_backend}\n")
+    out.push("beichen_proxy_bytes_backend_to_client ${m.bytes_backend_to_client}\n")
+    out.push("# HELP beichen_proxy_backends_total Backend connection outcomes.\n")
+    out.push("# TYPE beichen_proxy_backends_total counter\n")
+    out.push("beichen_proxy_backends_connected ${m.backends_connected}\n")
+    out.push("beichen_proxy_backends_failed ${m.backends_failed}\n")
+    out
+}

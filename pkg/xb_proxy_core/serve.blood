@@ -1,0 +1,631 @@
+/// Proxy entrypoint: bind the Java listener, initialize addon state, print the
+/// `Listening on /...` readiness line, and run the poll reactor until `stop`.
+namespace xb_proxy_core
+
+priv fn read_bounded_text(path: str, max_bytes: u64) -> str needs { std.sys.Fs } {
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else { return "" }
+    if text.len() > max_bytes {
+        return ""
+    }
+    text
+}
+
+priv fn load_favicon(path: str) -> str needs { std.sys.Fs } {
+    if path.len() == 0 {
+        return ""
+    }
+    let bytes_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(bytes) = bytes_opt else { return "" }
+    if bytes.len() == 0 || bytes.len() > 1_048_576 {
+        return ""
+    }
+    base64_encode(bytes.view_of())
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(s)? } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: failed to write stdout") },
+    }
+}
+
+priv fn stop_requested(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop) { a => a.load(std.sync.Ordering.Relaxed) }
+}
+
+priv fn raise_stop(stop: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Release) }
+}
+
+pub fn serve(cfg: Config) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, xb_ossl.Ossl, std.os.Libc } {
+    let .Some(probe_addr) = resolve_addr(cfg.bind.clone()) else {
+        std.sys.Stdio.eprintln("error: invalid bind address `${cfg.bind}` (expected host:port)")
+        return 1
+    }
+    let width = std.num.min(std.tasks.Tasks.width(), 4u64)
+    let use_workers = if width > 1u64 && probe_addr.port() != 0u16 { width } else { 1u64 }
+    let punishments_path = join_path(cfg.data_dir, cfg.bans_file)
+    let punishments_text = read_bounded_text(punishments_path, xb_proxy_addons.MAX_PUNISHMENTS_BYTES)
+    let mod_store_init = xb_proxy_addons.ModerationStore.from_json(cfg.bans_enabled, punishments_text)
+    let mod_store = std.sync.Shared.new_mutex(move mod_store_init)
+    let hub = std.sync.Shared.new_mutex(ProxyHub.new(use_workers))
+    let bus_version = std.sync.Shared.new_atomic(0u64)
+
+    if use_workers <= 1u64 {
+        let stop = std.sync.Shared.new_atomic(false)
+        let rt = SharedRuntime {
+            mod_store: mod_store,
+            hub: hub,
+            bus_version: bus_version,
+            worker_id: 0u64,
+            worker_count: 1u64,
+            punishments_path: punishments_path,
+        }
+        let rc = serve_worker(cfg, 0u64, true, false, stop, rt)
+        std.sync.Shared.release_atomic(move stop)
+        return rc
+    }
+    let stop = std.sync.Shared.new_atomic(false)
+    let code: u8 = scope {
+        let tasks: Vec<std.tasks.Task<u8, std.tasks.NoError>> = Vec.new_linear()
+        let wid = 0u64
+        while wid < use_workers {
+            let worker_id = wid
+            let is_primary = worker_id == 0u64
+            let t = fork {
+                let stop_ref = stop.share()
+                let pp = join_path(cfg.data_dir, cfg.bans_file)
+                let rt = SharedRuntime {
+                    mod_store: mod_store.share(),
+                    hub: hub.share(),
+                    bus_version: bus_version.share(),
+                    worker_id: worker_id,
+                    worker_count: use_workers,
+                    punishments_path: pp,
+                }
+                let rc = serve_worker(cfg, worker_id, is_primary, true, stop_ref, rt)
+                std.sync.Shared.release_atomic(move stop_ref)
+                rc
+            }
+            tasks.push_linear(move t)
+            wid += 1
+        }
+        let worst = 0u8
+        for t in move tasks {
+            let rc = std.tasks.Task.join_ok(move t)
+            if rc != 0u8 {
+                worst = rc
+            }
+        }
+        worst
+    }
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_mutex(move mod_store)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_atomic(move bus_version)
+    code
+}
+
+priv fn serve_worker(cfg: Config, worker_id: u64, primary: bool, reuse_port: bool, stop: std.sync.Shared<std.sync.Atomic<bool>>, move rt: SharedRuntime) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, xb_ossl.Ossl, std.os.Libc } {
+    let .Some(bind_addr) = resolve_addr(cfg.bind) else {
+        std.sys.Stdio.eprintln("error: invalid bind address `${cfg.bind}` (expected host:port)")
+        SharedRuntime.release(move rt)
+        return 1
+    }
+    let listener_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.listen(bind_addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: reuse_port, backlog: 128 })?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(listener) = listener_opt else {
+        std.sys.Stdio.eprintln("error: failed to bind ${cfg.bind}")
+        raise_stop(stop)
+        SharedRuntime.release(move rt)
+        return 1
+    }
+    let actual_port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        std.sys.IoError { .. } => 0u16
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.eprintln("error: failed to set listener non-blocking")
+        SharedRuntime.release(move rt)
+        return 1
+    }
+    let listener_fd = std.os.into_raw(move listener)
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(poll) = poll_opt else {
+        close_raw_fd(listener_fd)
+        std.sys.Stdio.eprintln("error: failed to open poller")
+        SharedRuntime.release(move rt)
+        return 1
+    }
+    if !watch_token(mut poll, listener_fd, LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
+        std.sys.Poll.close(mut poll) ?? ()
+        close_raw_fd(listener_fd)
+        std.sys.Stdio.eprintln("error: failed to watch listener")
+        SharedRuntime.release(move rt)
+        return 1
+    }
+
+    // Optional Prometheus metrics listener.
+    let metrics_fd = -1
+    if primary && cfg.telemetry_metrics_bind.trim().len() > 0 {
+        if resolve_addr(cfg.telemetry_metrics_bind) is .Some(maddr) {
+            let mlistener_opt: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.listen(maddr, std.sys.ListenOptions { reuse_addr: true, backlog: 16 })?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            match move mlistener_opt {
+                .Some(ml) => {
+                    let mnb = try {
+                        std.sys.Net.set_nonblocking(ml, true)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if mnb {
+                        let raw_m = std.os.into_raw(move ml)
+                        if watch_token(mut poll, raw_m, METRICS_LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
+                            metrics_fd = raw_m
+                        } else {
+                            close_raw_fd(raw_m)
+                        }
+                    } else {
+                        std.sys.Net.close_quiet(move ml)
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+
+    // Interactive console watches stdin when it is pollable.
+    let console_watched = if primary {
+        try {
+            std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: CONSOLE_TOKEN }, std.sys.Interest.of(.Readable))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    } else {
+        false
+    }
+
+    // Addon state.
+    let ab_cfg = xb_proxy_addons.AntiBotConfig {
+        enabled: cfg.antibot_enabled,
+        max_per_ip: cfg.antibot_max_per_ip,
+        max_global: cfg.antibot_max_global,
+        connections_per_ip_per_minute: cfg.antibot_connections_per_minute,
+        ping_before_join: cfg.antibot_ping_before_join,
+        ping_ttl_secs: cfg.antibot_ping_ttl_secs,
+        blocked_ips: cfg.antibot_blocked_ips.clone(),
+    }
+    let firewall = xb_proxy_addons.AntiBotFirewall.new(ab_cfg)
+    let perms_path = join_path(cfg.data_dir, "permissions.json")
+    let perms_text = read_bounded_text(perms_path, 1_048_576)
+    let perms = xb_proxy_addons.PermissionStore.from_json(cfg.luckperms_enabled, perms_text)
+    let skins_path = join_path(cfg.data_dir, "skins.json")
+    let skins_text = read_bounded_text(skins_path, 1_048_576)
+    let skins = xb_proxy_addons.SkinService.from_json(cfg.skins_enabled, skins_text)
+    let limbo_cfg = xb_proxy_addons.LimboConfig {
+        enabled: cfg.limbo_enabled,
+        reconnect_on_backend_drop: cfg.limbo_reconnect,
+        verify_timeout_secs: cfg.limbo_verify_timeout_secs,
+        verify_cache_ttl_secs: cfg.limbo_verify_cache_ttl_secs,
+        reconnect_max_wait_secs: cfg.limbo_reconnect_max_wait_secs,
+        brand: cfg.limbo_brand.clone(),
+    }
+    let limbo = xb_proxy_addons.LimboGate.new(limbo_cfg)
+    let plhide = xb_proxy_addons.PlHideConfig {
+        enabled: cfg.plhide_enabled,
+        mode: cfg.plhide_mode.clone(),
+        commands: cfg.plhide_commands.clone(),
+        bypass_permission: cfg.plhide_bypass_permission.clone(),
+    }
+    let favicon_b64 = load_favicon(cfg.favicon_path)
+    let maps_opt = xb_via.load(cfg.data_dir)
+
+    let state = ServerState {
+        listener_fd: listener_fd,
+        poll: move poll,
+        conns: Map.new(),
+        backend_to_client: Map.new(),
+        maps: maps_opt,
+        firewall: firewall,
+        perms: perms,
+        skins: skins,
+        limbo: limbo,
+        plhide: plhide,
+        metrics: xb_proxy_addons.ProxyMetrics.new(),
+        favicon_b64: favicon_b64,
+        ready: Vec.with_capacity(std.sys.POLL_BATCH),
+        console: ConsoleBuffer.new(),
+        console_watched: console_watched,
+        stop: false,
+        metrics_fd: metrics_fd,
+        metrics_conns: Map.new(),
+        started_ms: std.sys.Clock.now() / 1_000_000,
+        seen_bus_version: 0u64,
+    }
+    // metrics counters start at zero
+
+    let host_part = cfg.bind.clone()
+    let colon = host_part.len()
+    let hb = std.bytes.of_str(host_part)
+    for i in 0..hb.len() {
+        if hb[i] == ':' {
+            colon = i
+        }
+    }
+    let host_only = if colon < host_part.len() { host_part[0..colon].clone() } else { host_part.clone() }
+    let display = "${host_only}:$actual_port"
+    if primary {
+        write_stdout("Listening on /${display} — Done! XBeichen Proxy listening\n")
+    }
+
+    let poll_timeout_ns = if rt.worker_count > 1u64 { 15_000_000u64 } else { 50_000_000u64 }
+    loop {
+        if state.stop || stop_requested(stop) {
+            break
+        }
+        drain_hub_actions(mut state, rt)
+        state.ready.clear()
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut state.poll, mut state.ready, .Some(poll_timeout_ns))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wait_ok {
+            break
+        }
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        let n = state.ready.len()
+        for i in 0..n {
+            let ev = state.ready[i]
+            let tok = ev.token.raw
+            if tok == LISTENER_TOKEN {
+                accept_clients(mut state, cfg, now_ms)
+            } else if tok == CONSOLE_TOKEN {
+                if state.console_watched {
+                    let got = try {
+                        std.sys.Stdio.read_in_max(mut state.console.inbox, 1024u64)?
+                    } catch {
+                        std.sys.IoError { .. } => 0u64
+                    }
+                    if got == 0 {
+                        std.sys.Poll.deregister(mut state.poll, 0) ?? ()
+                        state.console_watched = false
+                    } else {
+                        let lines = take_console_lines(mut state.console)
+                        process_console(mut state, cfg, rt, lines)
+                        if state.stop {
+                            raise_stop(stop)
+                        }
+                    }
+                }
+            } else if tok == METRICS_LISTENER_TOKEN {
+                accept_metrics(mut state)
+            } else if (tok & METRICS_CONN_BIT) != 0 {
+                let mfd = (tok - METRICS_CONN_BIT - 1).to_i32()
+                handle_metrics_conn(mut state, mfd, ev.readable, ev.writable, ev.hangup || ev.error)
+            } else if (tok & BACKEND_BIT) != 0 {
+                let bfd = (tok - BACKEND_BIT - 1).to_i32()
+                if state.backend_to_client.lookup(bfd) is .Some(client_fd) {
+                    on_backend_event(mut state, client_fd, bfd, ev.readable, ev.writable, ev.hangup || ev.error, cfg, rt, now_ms)
+                }
+            } else {
+                let cfd = (tok - 1).to_i32()
+                on_client_event(mut state, cfd, ev.readable, ev.writable, ev.hangup || ev.error, cfg, rt, now_ms)
+            }
+        }
+        drain_hub_actions(mut state, rt)
+        if state.stop {
+            raise_stop(stop)
+        }
+        tick_timeouts(mut state, cfg, rt, now_ms)
+    }
+
+    // Teardown.
+    let keys: Vec<i32> = Vec.with_capacity(state.conns.len())
+    let ck = state.conns.keys_view()
+    for i in 0..ck.len() {
+        keys.push(ck[i])
+    }
+    for i in 0..keys.len() {
+        let held = state.conns.remove(keys[i])
+        let .Some(c) = held else { continue }
+        if c.hub_registered {
+            unregister_online_player(rt, keys[i], c.username)
+            c.hub_registered = false
+        }
+        cleanup_conn(mut state, keys[i], mut c)
+    }
+    let mk: Vec<i32> = Vec.with_capacity(state.metrics_conns.len())
+    let mkeys = state.metrics_conns.keys_view()
+    for i in 0..mkeys.len() {
+        mk.push(mkeys[i])
+    }
+    for i in 0..mk.len() {
+        std.sys.Poll.deregister(mut state.poll, mk[i]) ?? ()
+        close_raw_fd(mk[i])
+    }
+    if state.metrics_fd > 0 {
+        std.sys.Poll.deregister(mut state.poll, state.metrics_fd) ?? ()
+        close_raw_fd(state.metrics_fd)
+    }
+    if state.console_watched {
+        std.sys.Poll.deregister(mut state.poll, 0) ?? ()
+    }
+    std.sys.Poll.close(mut state.poll) ?? ()
+    close_raw_fd(state.listener_fd)
+    SharedRuntime.release(move rt)
+    0
+}
+
+priv fn cleanup_and_unregister(mut state: ServerState, rt: SharedRuntime, fd: i32, mut c: ClientConn) needs { std.sys.Poll, std.sys.Net, xb_ossl.Ossl } {
+    if c.hub_registered {
+        unregister_online_player(rt, fd, c.username)
+        c.hub_registered = false
+    }
+    cleanup_conn(mut state, fd, mut c)
+}
+
+priv fn on_client_event(mut state: ServerState, fd: i32, readable: bool, writable: bool, dead: bool, cfg: Config, rt: SharedRuntime, now_ms: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, xb_ossl.Ossl } {
+    let held = state.conns.remove(fd)
+    let .Some(conn_val) = held else { return }
+    let c = conn_val
+    let open = true
+    if dead {
+        open = false
+    }
+    if open && readable && !c.closing {
+        match read_into(fd, mut c.inbox, RECV_CHUNK_BYTES) {
+            .Moved { n } => {
+                if !decrypt_client_tail(mut c, n) {
+                    open = false
+                } else {
+                    c.last_active_ms = now_ms
+                    process_client_frames(mut state, mut c, cfg, rt, now_ms)
+                }
+            },
+            .Blocked => {},
+            _ => { open = false },
+        }
+    }
+    if open && (writable || c.outbox.len() > 0) {
+        if !flush_outbox(fd, mut c.outbox) {
+            open = false
+        }
+    }
+    if open && c.backend_fd > 0 && c.backend_outbox.len() > 0 {
+        if !flush_outbox(c.backend_fd, mut c.backend_outbox) {
+            open = false
+        }
+    }
+    if open && c.closing && c.outbox.len() == 0 {
+        open = false
+    }
+    if open {
+        watch_token(mut state.poll, fd, fd.to_u64() + 1, client_interest(c))
+        if c.backend_fd > 0 {
+            watch_token(mut state.poll, c.backend_fd, BACKEND_BIT | (c.backend_fd.to_u64() + 1), backend_interest(c))
+        }
+        state.conns.insert(fd, move c)
+    } else {
+        cleanup_and_unregister(mut state, rt, fd, mut c)
+    }
+}
+
+priv fn on_backend_event(mut state: ServerState, client_fd: i32, backend_fd: i32, readable: bool, writable: bool, dead: bool, cfg: Config, rt: SharedRuntime, now_ms: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, xb_ossl.Ossl } {
+    let held = state.conns.remove(client_fd)
+    let .Some(conn_val) = held else { return }
+    let c = conn_val
+    if c.backend_fd != backend_fd {
+        state.conns.insert(client_fd, move c)
+        return
+    }
+    let open = true
+    let backend_dead = dead
+    if c.backend_phase == BackendPhase.Connecting && !backend_dead {
+        if writable || readable {
+            match finish_connect_raw(backend_fd) {
+                .Moved { n: _ } => {
+                    c.backend_phase = BackendPhase.Login
+                    if !send_backend_login_start(mut state, mut c, cfg, c.backend_proto) {
+                        backend_dead = true
+                    }
+                },
+                .Blocked => {},
+                _ => { backend_dead = true },
+            }
+        }
+    }
+    if !backend_dead && c.backend_phase == BackendPhase.Login {
+        if readable {
+            match read_into(backend_fd, mut c.backend_inbox, RECV_CHUNK_BYTES) {
+                .Moved { n: _ } => {
+                    c.last_active_ms = now_ms
+                    if !process_backend_login_packets(mut state, mut c, cfg) {
+                        backend_dead = true
+                    }
+                },
+                .Blocked => {},
+                _ => { backend_dead = true },
+            }
+        }
+        if !backend_dead && c.backend_outbox.len() > 0 {
+            if !flush_outbox(backend_fd, mut c.backend_outbox) {
+                backend_dead = true
+            }
+        }
+        if !backend_dead && (c.backend_phase == BackendPhase.Config || c.backend_phase == BackendPhase.Play) {
+            on_backend_ready(mut state, mut c, cfg, rt, now_ms)
+        }
+    }
+    if !backend_dead && !c.closing && (c.backend_phase == BackendPhase.Config || c.backend_phase == BackendPhase.Play) {
+        let synthetic_wait = c.phase == Phase.Config && c.backend_proto < 764 && !c.config_client_done
+        if !synthetic_wait && readable && c.backend_fd == backend_fd {
+            match read_into(backend_fd, mut c.backend_inbox, RECV_CHUNK_BYTES) {
+                .Moved { n: _ } => {
+                    c.last_active_ms = now_ms
+                    process_backend_frames(mut state, mut c, cfg, rt, now_ms)
+                },
+                .Blocked => {},
+                _ => { backend_dead = true },
+            }
+        }
+        if !backend_dead && !c.closing && (writable || c.backend_outbox.len() > 0) && c.backend_fd == backend_fd {
+            if !flush_outbox(backend_fd, mut c.backend_outbox) {
+                backend_dead = true
+            }
+        }
+    }
+    if backend_dead && c.backend_fd > 0 {
+        handle_backend_failure(mut state, mut c, cfg, now_ms, "Backend connection closed.")
+    }
+    if c.outbox.len() > 0 {
+        if !flush_outbox(client_fd, mut c.outbox) {
+            open = false
+        }
+    }
+    if c.closing && c.outbox.len() == 0 {
+        open = false
+    }
+    if open {
+        watch_token(mut state.poll, client_fd, client_fd.to_u64() + 1, client_interest(c))
+        if c.backend_fd > 0 {
+            watch_token(mut state.poll, c.backend_fd, BACKEND_BIT | (c.backend_fd.to_u64() + 1), backend_interest(c))
+        }
+        state.conns.insert(client_fd, move c)
+    } else {
+        cleanup_and_unregister(mut state, rt, client_fd, mut c)
+    }
+}
+
+priv fn tick_timeouts(mut state: ServerState, cfg: Config, rt: SharedRuntime, now_ms: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    let keys: Vec<i32> = Vec.with_capacity(state.conns.len())
+    let all = state.conns.keys_view()
+    for i in 0..all.len() {
+        keys.push(all[i])
+    }
+    let timeout = cfg.read_timeout_ms
+    for i in 0..keys.len() {
+        let fd = keys[i]
+        let held = state.conns.remove(fd)
+        let .Some(conn_val) = held else { continue }
+        let c = conn_val
+        let close_it = retry_backend_if_due(mut state, mut c, cfg, now_ms)
+        let timed_out = timeout > 0 && !c.reconnecting && now_ms >= c.last_active_ms && now_ms - c.last_active_ms > timeout
+        if close_it || timed_out {
+            if timed_out && !c.closing {
+                let _ = send_disconnect_mapped(state, mut c, "Timed out.")
+            }
+            if c.outbox.len() > 0 {
+                let _ = flush_outbox(fd, mut c.outbox)
+            }
+            cleanup_and_unregister(mut state, rt, fd, mut c)
+        } else {
+            state.conns.insert(fd, move c)
+        }
+    }
+    state.limbo.expire(now_ms)
+}
+
+priv fn accept_metrics(mut state: ServerState) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let l = std.os.from_raw(state.metrics_fd)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let _ = std.os.into_raw(move l)
+        let .Some(client) = next else { break }
+        let raw = std.os.into_raw(move client)
+        let nb = set_nonblocking_raw(raw, true)
+        if !nb {
+            close_raw_fd(raw)
+            continue
+        }
+        let token = METRICS_CONN_BIT | (raw.to_u64() + 1)
+        if watch_token(mut state.poll, raw, token, std.sys.Interest.of(.Readable)) {
+            state.metrics_conns.insert(raw, std.bytes.Bytes.with_capacity(512))
+        } else {
+            close_raw_fd(raw)
+        }
+    }
+}
+
+priv fn contains_header_end(bytes: [u8]) -> bool {
+    if bytes.len() < 4 {
+        return false
+    }
+    for i in 0..bytes.len() - 3 {
+        if bytes[i] == '\r' && bytes[i + 1] == '\n' && bytes[i + 2] == '\r' && bytes[i + 3] == '\n' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn handle_metrics_conn(mut state: ServerState, fd: i32, readable: bool, writable: bool, dead: bool) needs { std.sys.Poll, std.sys.Net } {
+    let held = state.metrics_conns.remove(fd)
+    let .Some(buf) = held else { return }
+    let close_it = dead
+    if !close_it && readable {
+        match read_into(fd, mut buf, 4096) {
+            .Moved { n: _ } => {
+                let view = buf.view_of()
+                let done = contains_header_end(view) || buf.len() >= 4096
+                if done {
+                    let body = state.metrics.render_prometheus(count_players(state), state.firewall.active_connections(), state.firewall.rejected_total())
+                    let resp = metrics_http_response(view, body)
+                    let out = std.bytes.Bytes.with_capacity(resp.len())
+                    out.push_bytes(resp.view_of())
+                    let _ = flush_outbox(fd, mut out)
+                    std.sys.Poll.deregister(mut state.poll, fd) ?? ()
+                    close_raw_fd(fd)
+                    return
+                }
+            },
+            .Blocked => {},
+            _ => {
+                std.sys.Poll.deregister(mut state.poll, fd) ?? ()
+                close_raw_fd(fd)
+                return
+            },
+        }
+    }
+    if close_it {
+        std.sys.Poll.deregister(mut state.poll, fd) ?? ()
+        close_raw_fd(fd)
+    } else {
+        state.metrics_conns.insert(fd, move buf)
+    }
+}
+

@@ -1,0 +1,298 @@
+/// NetherNet WebRTC SDP offer parsing, candidate filtering and answer generation.
+namespace xb_bedrock_nethernet
+
+pub struct SdpOfferInfo {
+    pub remote_ufrag: str,
+    pub remote_pwd: str,
+    pub remote_fingerprint: str,
+    pub offer_passive: bool,
+    pub sctp_port: u16,
+    pub candidates: Vec<std.sys.SocketAddr>,
+}
+
+pub fn is_loopback_addr(a: std.sys.SocketAddr) -> bool {
+    match a {
+        .V4 { ip, .. } => (std.sys.Ipv4Addr.bits(ip) >> 24u32) == 127u32,
+        .V6 { ip, .. } => {
+            let oct = std.sys.Ipv6Addr.octets(ip)
+            let zero_prefix = true
+            for i in 0..15u64 {
+                if oct[i] != 0u8 {
+                    zero_prefix = false
+                    break
+                }
+            }
+            zero_prefix && oct[15] == 1u8
+        },
+    }
+}
+
+pub fn is_forbidden_candidate_ip(ip: std.sys.IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        .V4(v4) => {
+            let o = std.sys.Ipv4Addr.octets(v4)
+            let b0 = o[0]
+            let b1 = o[1]
+            if b0 == 0u8 || b0 >= 240u8 {
+                return true
+            }
+            if b0 >= 224u8 {
+                return true
+            }
+            if b0 == 127u8 {
+                return !allow_loopback
+            }
+            if b0 == 169u8 && b1 == 254u8 {
+                return true
+            }
+            if b0 == 100u8 && b1 >= 64u8 && b1 <= 127u8 {
+                return true
+            }
+            false
+        },
+        .V6(v6) => {
+            let o = std.sys.Ipv6Addr.octets(v6)
+            let all_zero = true
+            for i in 0..16u64 {
+                if o[i] != 0u8 {
+                    all_zero = false
+                    break
+                }
+            }
+            if all_zero {
+                return true
+            }
+            if o[0] == 0xFFu8 {
+                return true
+            }
+            if o[0] == 0xFEu8 && (o[1] & 0xC0u8) == 0x80u8 {
+                return true
+            }
+            if o[0] == 0xFCu8 || o[0] == 0xFDu8 {
+                return true
+            }
+            if o[0] == 0u8 && o[1] == 0u8 && o[2] == 0u8 && o[3] == 0u8 &&
+                o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8 &&
+                o[8] == 0u8 && o[9] == 0u8 && o[10] == 0u8 && o[11] == 0u8 &&
+                o[12] == 0u8 && o[13] == 0u8 && o[14] == 0u8 && o[15] == 1u8 {
+                return !allow_loopback
+            }
+            false
+        },
+    }
+}
+
+pub fn parse_candidate_line(line: str, allow_loopback: bool) -> Option<std.sys.SocketAddr> {
+    let t = line.trim().clone()
+    if t.starts_with("a=") {
+        t = t[2u64..t.len()].clone()
+    }
+    if !t.starts_with("candidate:") {
+        return .None
+    }
+    let rest = t[10u64..t.len()]
+    let toks = std.text.split_whitespace(rest)
+    if toks.len() < 8u64 {
+        return .None
+    }
+    if toks[1] != "1" || !contains_ignore_ascii_case(toks[2], "udp") {
+        return .None
+    }
+    if !contains_ignore_ascii_case(toks[6], "typ") {
+        return .None
+    }
+    let ip = try {
+        std.sys.IpAddr.parse(toks[4])?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if is_forbidden_candidate_ip(ip, allow_loopback) {
+        return .None
+    }
+    let port_u64: u64 = try {
+        std.num.parse_u64(toks[5])?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if port_u64 == 0u64 || port_u64 > 65535u64 {
+        return .None
+    }
+    .Some(std.sys.SocketAddr.from_ip(ip, port_u64.to_u16()))
+}
+
+pub fn normalize_sha256_fingerprint(s: str) -> Option<str> {
+    let cleaned = s.replace(":", "")
+    if cleaned.len() != 64u64 {
+        return .None
+    }
+    let .Some(bytes) = hex_decode(cleaned) else { return .None }
+    .Some(hex_colon_upper(bytes.view_of()))
+}
+
+pub fn parse_sdp_offer(offer: str, allow_loopback: bool) -> Option<SdpOfferInfo> {
+    let ufrag = ""
+    let pwd = ""
+    let fp = ""
+    let offer_passive = false
+    let sctp_port: u16 = 5000u16
+    let candidates: Vec<std.sys.SocketAddr> = Vec.new()
+    for line in std.text.split(offer, "\n") {
+        let t = line.trim()
+        if t.starts_with("a=ice-ufrag:") {
+            let v = t[12u64..t.len()].trim()
+            if v.len() > 0u64 && ufrag.len() == 0u64 {
+                ufrag = v.clone()
+            }
+        } else if t.starts_with("a=ice-pwd:") {
+            let v = t[10u64..t.len()].trim()
+            if v.len() > 0u64 && pwd.len() == 0u64 {
+                pwd = v.clone()
+            }
+        } else if t.starts_with("a=fingerprint:") {
+            let rest = t[14u64..t.len()].trim()
+            let parts = std.text.split_whitespace(rest)
+            if parts.len() >= 2u64 && contains_ignore_ascii_case(parts[0], "sha-256") {
+                if normalize_sha256_fingerprint(parts[1]) is .Some(norm) {
+                    if fp.len() == 0u64 {
+                        fp = norm
+                    }
+                }
+            }
+        } else if t.starts_with("a=setup:") {
+            let v = t[8u64..t.len()].trim()
+            if v == "passive" {
+                offer_passive = true
+            }
+        } else if t.starts_with("a=sctp-port:") {
+            let v = t[12u64..t.len()].trim()
+            let p = std.num.parse_u64(v) ?? 0u64
+            if p > 0u64 && p <= 65535u64 {
+                sctp_port = p.to_u16()
+            }
+        } else if t.starts_with("a=candidate:") {
+            if candidates.len() < 32u64 {
+                if parse_candidate_line(t, allow_loopback) is .Some(c) {
+                    candidates.push(c)
+                }
+            }
+        }
+    }
+    if ufrag.len() == 0u64 || pwd.len() == 0u64 || fp.len() == 0u64 {
+        return .None
+    }
+    .Some(SdpOfferInfo {
+        remote_ufrag: ufrag,
+        remote_pwd: pwd,
+        remote_fingerprint: fp,
+        offer_passive: offer_passive,
+        sctp_port: sctp_port,
+        candidates: candidates,
+    })
+}
+
+pub fn build_sdp_answer(
+    conn_id: u64,
+    local_ufrag: str,
+    local_pwd: str,
+    fingerprint_hex: str,
+    dtls_server: bool,
+    advertise_ips: Vec<str>,
+    udp_port: u16,
+    sctp_port: u16,
+) -> str {
+    let b = std.bytes.Bytes.with_capacity(768u64)
+    b.push_str("v=0\r\n")
+    b.push_str("o=- ")
+    b.push_u64(conn_id)
+    b.push_str(" 2 IN IP4 127.0.0.1\r\n")
+    b.push_str("s=-\r\n")
+    b.push_str("t=0 0\r\n")
+    b.push_str("a=group:BUNDLE 0\r\n")
+    b.push_str("a=ice-lite\r\n")
+    b.push_str("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n")
+    b.push_str("c=IN IP4 0.0.0.0\r\n")
+    b.push_str("a=ice-ufrag:")
+    b.push_str(local_ufrag)
+    b.push_str("\r\n")
+    b.push_str("a=ice-pwd:")
+    b.push_str(local_pwd)
+    b.push_str("\r\n")
+    b.push_str("a=ice-options:trickle\r\n")
+    b.push_str("a=fingerprint:sha-256 ")
+    b.push_str(fingerprint_hex)
+    b.push_str("\r\n")
+    b.push_str("a=setup:")
+    if dtls_server {
+        b.push_str("passive\r\n")
+    } else {
+        b.push_str("active\r\n")
+    }
+    b.push_str("a=mid:0\r\n")
+    b.push_str("a=sctp-port:")
+    b.push_u64(sctp_port.to_u64())
+    b.push_str("\r\n")
+    b.push_str("a=max-message-size:262144\r\n")
+    for i in 0..advertise_ips.len() {
+        b.push_str("a=candidate:")
+        b.push_u64(i + 1u64)
+        b.push_str(" 1 udp 2122260223 ")
+        b.push_str(advertise_ips[i])
+        b.push_byte(32u8)
+        b.push_u64(udp_port.to_u64())
+        b.push_str(" typ host\r\n")
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+pub fn collect_advertise_ips(bind: std.sys.SocketAddr) -> Vec<str> needs { std.sys.Net } {
+    let out: Vec<str> = Vec.new()
+    match bind {
+        .V4 { ip, .. } => {
+            let bits = std.sys.Ipv4Addr.bits(ip)
+            if bits != 0u32 {
+                out.push(std.sys.Ipv4Addr.text(ip))
+                return out
+            }
+            out.push("127.0.0.1")
+            let locals_opt: Option<Vec<std.sys.Ipv4Addr>> = try {
+                .Some(std.sys.Net.local_addrs()?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if locals_opt is .Some(locals) {
+                for i in 0..locals.len() {
+                    if out.len() >= 8u64 {
+                        break
+                    }
+                    let s = std.sys.Ipv4Addr.text(locals[i])
+                    let dup = false
+                    for j in 0..out.len() {
+                        if out[j] == s {
+                            dup = true
+                            break
+                        }
+                    }
+                    if !dup {
+                        out.push(s)
+                    }
+                }
+            }
+        },
+        .V6 { ip, .. } => {
+            let oct = std.sys.Ipv6Addr.octets(ip)
+            let all_zero = true
+            for i in 0..16u64 {
+                if oct[i] != 0u8 {
+                    all_zero = false
+                    break
+                }
+            }
+            if all_zero {
+                out.push("::1")
+            } else {
+                out.push(std.sys.Ipv6Addr.text(ip))
+            }
+        },
+    }
+    out
+}

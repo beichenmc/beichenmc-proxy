@@ -1,0 +1,495 @@
+/// Bedrock Edition wire primitives: little-endian integers/floats, LEB128
+/// VarUInt32/VarUInt64, ZigZag VarInt32/VarInt64, length-prefixed UTF-8,
+/// network little-endian NBT helpers, and packet-ID framing.
+namespace xb_bedrock_proto
+
+pub const PROTOCOL_944: u32 = 944
+pub const PROTOCOL_2225: u32 = 2225
+pub const PROTOCOL_2259: u32 = 2259
+
+// Official Bedrock packet IDs.
+pub const PKT_LOGIN: u32 = 0x01
+pub const PKT_PLAY_STATUS: u32 = 0x02
+pub const PKT_SERVER_TO_CLIENT_HANDSHAKE: u32 = 0x03
+pub const PKT_CLIENT_TO_SERVER_HANDSHAKE: u32 = 0x04
+pub const PKT_DISCONNECT: u32 = 0x05
+pub const PKT_RESOURCE_PACKS_INFO: u32 = 0x06
+pub const PKT_RESOURCE_PACK_STACK: u32 = 0x07
+pub const PKT_RESOURCE_PACK_CLIENT_RESPONSE: u32 = 0x08
+pub const PKT_TEXT: u32 = 0x09
+pub const PKT_SET_TIME: u32 = 0x0A
+pub const PKT_START_GAME: u32 = 0x0B
+pub const PKT_ADD_PLAYER: u32 = 0x0C
+pub const PKT_ADD_ACTOR: u32 = 0x0D
+pub const PKT_REMOVE_ACTOR: u32 = 0x0E
+pub const PKT_ADD_ITEM_ACTOR: u32 = 0x0F
+pub const PKT_TAKE_ITEM_ACTOR: u32 = 0x11
+pub const PKT_MOVE_ACTOR_ABSOLUTE: u32 = 0x12
+pub const PKT_MOVE_PLAYER: u32 = 0x13
+pub const PKT_UPDATE_BLOCK: u32 = 0x15
+pub const PKT_LEVEL_EVENT: u32 = 0x19
+pub const PKT_ACTOR_EVENT: u32 = 0x1B
+pub const PKT_MOB_EFFECT: u32 = 0x1C
+pub const PKT_UPDATE_ATTRIBUTES: u32 = 0x1D
+pub const PKT_INVENTORY_TRANSACTION: u32 = 0x1E
+pub const PKT_MOB_EQUIPMENT: u32 = 0x1F
+pub const PKT_MOB_ARMOR_EQUIPMENT: u32 = 0x20
+pub const PKT_INTERACT: u32 = 0x21
+pub const PKT_PLAYER_ACTION: u32 = 0x24
+pub const PKT_SET_ACTOR_DATA: u32 = 0x27
+pub const PKT_SET_ACTOR_MOTION: u32 = 0x28
+pub const PKT_ANIMATE: u32 = 0x2C
+pub const PKT_RESPAWN: u32 = 0x2D
+pub const PKT_CONTAINER_OPEN: u32 = 0x2E
+pub const PKT_CONTAINER_CLOSE: u32 = 0x2F
+pub const PKT_PLAYER_HOTBAR: u32 = 0x30
+pub const PKT_INVENTORY_CONTENT: u32 = 0x31
+pub const PKT_INVENTORY_SLOT: u32 = 0x32
+pub const PKT_CONTAINER_SET_DATA: u32 = 0x33
+pub const PKT_CRAFTING_DATA: u32 = 0x34
+pub const PKT_BLOCK_ENTITY_DATA: u32 = 0x38
+pub const PKT_LEVEL_CHUNK: u32 = 0x3A
+pub const PKT_SET_DIFFICULTY: u32 = 0x3C
+pub const PKT_CHANGE_DIMENSION: u32 = 0x3D
+pub const PKT_SET_PLAYER_GAME_TYPE: u32 = 0x3E
+pub const PKT_PLAYER_LIST: u32 = 0x3F
+pub const PKT_CLIENTBOUND_MAP_ITEM_DATA: u32 = 0x43
+pub const PKT_REQUEST_CHUNK_RADIUS: u32 = 0x45
+pub const PKT_CHUNK_RADIUS_UPDATED: u32 = 0x46
+pub const PKT_BOSS_EVENT: u32 = 0x4A
+pub const PKT_AVAILABLE_COMMANDS: u32 = 0x4C
+pub const PKT_COMMAND_REQUEST: u32 = 0x4D
+pub const PKT_UPDATE_TRADE: u32 = 0x50
+pub const PKT_TRANSFER: u32 = 0x55
+pub const PKT_PLAY_SOUND: u32 = 0x56
+pub const PKT_SET_TITLE: u32 = 0x58
+pub const PKT_PLAYER_SKIN: u32 = 0x5D
+pub const PKT_MODAL_FORM_REQUEST: u32 = 0x64
+pub const PKT_MODAL_FORM_RESPONSE: u32 = 0x65
+pub const PKT_REMOVE_OBJECTIVE: u32 = 0x6A
+pub const PKT_SET_DISPLAY_OBJECTIVE: u32 = 0x6B
+pub const PKT_SET_SCORE: u32 = 0x6C
+pub const PKT_MOVE_ACTOR_DELTA: u32 = 0x6F
+pub const PKT_SET_LOCAL_PLAYER_AS_INITIALIZED: u32 = 0x71
+pub const PKT_NETWORK_STACK_LATENCY: u32 = 0x73
+pub const PKT_AVAILABLE_ACTOR_IDENTIFIERS: u32 = 0x77
+pub const PKT_NETWORK_CHUNK_PUBLISHER_UPDATE: u32 = 0x79
+pub const PKT_BIOME_DEFINITION_LIST: u32 = 0x7A
+pub const PKT_LEVEL_SOUND_EVENT: u32 = 0x7B
+pub const PKT_LECTERN_UPDATE: u32 = 0x7D
+pub const PKT_EMOTE: u32 = 0x8A
+pub const PKT_CLIENT_CACHE_STATUS: u32 = 0x81
+pub const PKT_NETWORK_SETTINGS: u32 = 0x8F
+pub const PKT_PLAYER_AUTH_INPUT: u32 = 0x90
+pub const PKT_CREATIVE_CONTENT: u32 = 0x91
+pub const PKT_ITEM_STACK_REQUEST: u32 = 0x93
+pub const PKT_ITEM_STACK_RESPONSE: u32 = 0x94
+pub const PKT_UPDATE_PLAYER_GAME_TYPE: u32 = 0x97
+pub const PKT_POSITION_TRACKING_DB_SERVER_BROADCAST: u32 = 0x99
+pub const PKT_POSITION_TRACKING_DB_CLIENT_REQUEST: u32 = 0x9A
+pub const PKT_PACKET_VIOLATION_WARNING: u32 = 0x9C
+pub const PKT_CORRECT_PLAYER_MOVE_PREDICTION: u32 = 0xA1
+pub const PKT_ITEM_REGISTRY: u32 = 0xA2
+pub const PKT_UPDATE_SUB_CHUNK_BLOCKS: u32 = 0xAC
+pub const PKT_SUB_CHUNK: u32 = 0xAE
+pub const PKT_SUB_CHUNK_REQUEST: u32 = 0xAF
+pub const PKT_CLIENT_START_ITEM_COOLDOWN: u32 = 0xB0
+pub const PKT_UPDATE_ABILITIES: u32 = 0xBB
+pub const PKT_REQUEST_NETWORK_SETTINGS: u32 = 0xC1
+pub const PKT_TRIM_DATA: u32 = 0x12E
+pub const PKT_CLIENTBOUND_CLOSE_FORM: u32 = 0x136
+pub const PKT_JIGSAW_STRUCTURE_DATA: u32 = 0x139
+pub const PKT_CLIENT_CAMERA_AIM_ASSIST: u32 = 0x141
+pub const PKT_CLIENT_MOVEMENT_PREDICTION_SYNC: u32 = 0x142
+pub const PKT_VOXEL_SHAPES: u32 = 0x151
+pub const PKT_CHAT: u32 = 0x169
+
+/// Bounded reader over a borrowed Bedrock packet body.
+@derive(Copy)
+pub struct Reader {
+    priv data: [u8],
+    priv pos: u64,
+}
+
+pub fn Reader.new(data: [u8]) -> Reader {
+    Reader { data, pos: 0 }
+}
+
+pub fn Reader.remaining(r: Reader) -> u64 {
+    if r.pos >= r.data.len() { 0 } else { r.data.len() - r.pos }
+}
+
+pub fn Reader.is_empty(r: Reader) -> bool {
+    r.pos >= r.data.len()
+}
+
+pub fn Reader.offset(r: Reader) -> u64 {
+    r.pos
+}
+
+pub fn Reader.advance(mut r: Reader, n: u64) -> Option<()> {
+    if n > r.remaining() {
+        return .None
+    }
+    r.pos += n
+    .Some(())
+}
+
+pub fn Reader.read_u8(mut r: Reader) -> Option<u8> {
+    if r.pos >= r.data.len() {
+        return .None
+    }
+    let v = r.data[r.pos]
+    r.pos += 1
+    .Some(v)
+}
+
+pub fn Reader.read_bool(mut r: Reader) -> Option<bool> {
+    .Some((r.read_u8()? != 0u8))
+}
+
+pub fn Reader.read_i8(mut r: Reader) -> Option<i8> {
+    .Some(r.read_u8()?.to_i8())
+}
+
+pub fn Reader.read_u16_le(mut r: Reader) -> Option<u16> {
+    let b0 = r.read_u8()?.to_u16()
+    let b1 = r.read_u8()?.to_u16()
+    .Some(b0 | (b1 << 8u16))
+}
+
+pub fn Reader.read_i16_le(mut r: Reader) -> Option<i16> {
+    .Some(r.read_u16_le()?.to_i16())
+}
+
+pub fn Reader.read_u32_le(mut r: Reader) -> Option<u32> {
+    let b0 = r.read_u8()?.to_u32()
+    let b1 = r.read_u8()?.to_u32()
+    let b2 = r.read_u8()?.to_u32()
+    let b3 = r.read_u8()?.to_u32()
+    .Some(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+pub fn Reader.read_i32_le(mut r: Reader) -> Option<i32> {
+    .Some(r.read_u32_le()?.to_i32())
+}
+
+pub fn Reader.read_u32_be(mut r: Reader) -> Option<u32> {
+    let b0 = r.read_u8()?.to_u32()
+    let b1 = r.read_u8()?.to_u32()
+    let b2 = r.read_u8()?.to_u32()
+    let b3 = r.read_u8()?.to_u32()
+    .Some((b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3)
+}
+
+pub fn Reader.read_i32_be(mut r: Reader) -> Option<i32> {
+    .Some(r.read_u32_be()?.to_i32())
+}
+
+pub fn Reader.read_u64_le(mut r: Reader) -> Option<u64> {
+    let b0 = r.read_u8()?.to_u64()
+    let b1 = r.read_u8()?.to_u64()
+    let b2 = r.read_u8()?.to_u64()
+    let b3 = r.read_u8()?.to_u64()
+    let b4 = r.read_u8()?.to_u64()
+    let b5 = r.read_u8()?.to_u64()
+    let b6 = r.read_u8()?.to_u64()
+    let b7 = r.read_u8()?.to_u64()
+    .Some(b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)
+        | (b4 << 32u64) | (b5 << 40u64) | (b6 << 48u64) | (b7 << 56u64))
+}
+
+pub fn Reader.read_i64_le(mut r: Reader) -> Option<i64> {
+    .Some(r.read_u64_le()?.to_i64())
+}
+
+pub fn Reader.read_f32_le(mut r: Reader) -> Option<f32> {
+    .Some(std.f32.from_bits(r.read_u32_le()?))
+}
+
+pub fn Reader.read_f64_le(mut r: Reader) -> Option<f64> {
+    .Some(std.f64.from_bits(r.read_u64_le()?))
+}
+
+pub fn Reader.read_var_u32(mut r: Reader) -> Option<u32> {
+    loop (i: u64 = 0, shift: u32 = 0, acc: u32 = 0) {
+        if i >= 5 {
+            return .None
+        }
+        let b = r.read_u8()?
+        if i == 4 && (b & 0xF0u8) != 0u8 {
+            return .None
+        }
+        let next = acc | ((b & 0x7Fu8).to_u32() << shift)
+        if (b & 0x80u8) == 0u8 {
+            break .Some(next)
+        }
+        continue(i + 1, shift + 7u32, next)
+    }
+}
+
+pub fn Reader.read_var_i32(mut r: Reader) -> Option<i32> {
+    let raw = r.read_var_u32()?
+    let sign = if (raw & 1u32) != 0u32 { 0xFFFF_FFFFu32 } else { 0u32 }
+    .Some(((raw >> 1u32) ^ sign).to_i32())
+}
+
+pub fn Reader.read_var_u64(mut r: Reader) -> Option<u64> {
+    loop (i: u64 = 0, shift: u64 = 0, acc: u64 = 0) {
+        if i >= 10 {
+            return .None
+        }
+        let b = r.read_u8()?
+        if i == 9 && (b & 0xFEu8) != 0u8 {
+            return .None
+        }
+        let next = acc | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            break .Some(next)
+        }
+        continue(i + 1, shift + 7u64, next)
+    }
+}
+
+pub fn Reader.read_var_i64(mut r: Reader) -> Option<i64> {
+    let raw = r.read_var_u64()?
+    let sign = if (raw & 1u64) != 0u64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0u64 }
+    .Some(((raw >> 1u64) ^ sign).to_i64())
+}
+
+pub fn Reader.read_bytes(mut r: Reader, max_len: u64) -> Option<[u8]> {
+    let len = r.read_var_u32()?.to_u64()
+    if len > max_len || len > r.remaining() {
+        return .None
+    }
+    let start = r.pos
+    r.pos += len
+    .Some(r.data[start..(start + len)])
+}
+
+pub fn Reader.read_fixed_bytes(mut r: Reader, n: u64) -> Option<[u8]> {
+    if n > r.remaining() {
+        return .None
+    }
+    let start = r.pos
+    r.pos += n
+    .Some(r.data[start..(start + n)])
+}
+
+pub fn Reader.read_string(mut r: Reader, max_len: u64) -> Option<str> {
+    let raw = r.read_bytes(max_len)?
+    let s = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => { return .None },
+    }
+    .Some(s)
+}
+
+pub fn Reader.read_uuid_bytes(mut r: Reader) -> Option<Vec<u8>> {
+    let raw = r.read_bytes(16)?
+    if raw.len() != 16u64 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(16)
+    out.push_bytes(raw)
+    .Some(out)
+}
+
+pub fn Reader.read_u_block_pos(mut r: Reader) -> Option<(i32, i32, i32)> {
+    let x = r.read_var_i32()?
+    let y = r.read_var_u32()?.to_i32()
+    let z = r.read_var_i32()?
+    .Some((x, y, z))
+}
+
+pub fn Reader.read_s_block_pos(mut r: Reader) -> Option<(i32, i32, i32)> {
+    let x = r.read_var_i32()?
+    let y = r.read_var_i32()?
+    let z = r.read_var_i32()?
+    .Some((x, y, z))
+}
+
+// ---- Writer helpers ----
+
+pub fn push_var_u32(mut out: std.bytes.Bytes, v: u32) {
+    loop (cur: u32 = v) {
+        let low = (cur & 0x7Fu32).to_u8()
+        let rest = cur >> 7u32
+        if rest == 0u32 {
+            out.push_byte(low)
+            break
+        }
+        out.push_byte(low | 0x80u8)
+        continue(rest)
+    }
+}
+
+@overflow(wrap)
+pub fn push_var_i32(mut out: std.bytes.Bytes, v: i32) {
+    let zz = ((v << 1) ^ (v >> 31)).cast_unsigned()
+    push_var_u32(mut out, zz)
+}
+
+pub fn push_var_u64(mut out: std.bytes.Bytes, v: u64) {
+    loop (cur: u64 = v) {
+        let low = (cur & 0x7Fu64).to_u8()
+        let rest = cur >> 7u64
+        if rest == 0u64 {
+            out.push_byte(low)
+            break
+        }
+        out.push_byte(low | 0x80u8)
+        continue(rest)
+    }
+}
+
+@overflow(wrap)
+pub fn push_var_i64(mut out: std.bytes.Bytes, v: i64) {
+    let zz = ((v << 1) ^ (v >> 63)).cast_unsigned()
+    push_var_u64(mut out, zz)
+}
+
+pub fn push_u16_le(mut out: std.bytes.Bytes, v: u16) {
+    out.push_u16_le(v)
+}
+
+pub fn push_i16_le(mut out: std.bytes.Bytes, v: i16) {
+    out.push_u16_le(v.to_u16())
+}
+
+pub fn push_u32_le(mut out: std.bytes.Bytes, v: u32) {
+    out.push_u32_le(v)
+}
+
+pub fn push_i32_le(mut out: std.bytes.Bytes, v: i32) {
+    out.push_u32_le(v.cast_unsigned())
+}
+
+pub fn push_i32_be(mut out: std.bytes.Bytes, v: i32) {
+    out.push_u32_be(v.cast_unsigned())
+}
+
+pub fn push_u64_le(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u64_le(v)
+}
+
+pub fn push_i64_le(mut out: std.bytes.Bytes, v: i64) {
+    out.push_u64_le(v.cast_unsigned())
+}
+
+pub fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_le(std.f32.to_bits(v))
+}
+
+pub fn push_f64_le(mut out: std.bytes.Bytes, v: f64) {
+    out.push_u64_le(std.f64.to_bits(v))
+}
+
+pub fn push_string(mut out: std.bytes.Bytes, s: str) {
+    push_var_u32(mut out, s.len().to_u32())
+    out.push_str(s)
+}
+
+pub fn push_bytes(mut out: std.bytes.Bytes, xs: [u8]) {
+    push_var_u32(mut out, xs.len().to_u32())
+    out.push_bytes(xs)
+}
+
+pub fn push_u_block_pos(mut out: std.bytes.Bytes, x: i32, y: i32, z: i32) {
+    push_var_i32(mut out, x)
+    push_var_u32(mut out, y.cast_unsigned())
+    push_var_i32(mut out, z)
+}
+
+pub fn push_s_block_pos(mut out: std.bytes.Bytes, x: i32, y: i32, z: i32) {
+    push_var_i32(mut out, x)
+    push_var_i32(mut out, y)
+    push_var_i32(mut out, z)
+}
+
+pub fn push_uuid_nil(mut out: std.bytes.Bytes) {
+    for _ in 0..16 {
+        out.push_byte(0u8)
+    }
+}
+
+pub fn push_uuid_le(mut out: std.bytes.Bytes, msb: u64, lsb: u64) {
+    out.push_u64_le(msb)
+    out.push_u64_le(lsb)
+}
+
+/// Bedrock network little-endian NBT empty root compound (`TAG_Compound`, name "",
+/// no entries, `TAG_End`).
+pub fn push_empty_network_nbt(mut out: std.bytes.Bytes) {
+    out.push_byte(10u8)
+    push_string(mut out, "")
+    out.push_byte(0u8)
+}
+
+/// Writes a network NBT string tag (`TAG_String`, name, value).
+pub fn push_nbt_string(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_byte(8u8)
+    push_string(mut out, name)
+    push_string(mut out, value)
+}
+
+/// Starts a network NBT root compound; caller writes tags then `push_nbt_end`.
+pub fn push_nbt_compound_root(mut out: std.bytes.Bytes, name: str) {
+    out.push_byte(10u8)
+    push_string(mut out, name)
+}
+
+pub fn push_nbt_end(mut out: std.bytes.Bytes) {
+    out.push_byte(0u8)
+}
+
+pub fn packet_with_id(id: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(64)
+    push_var_u32(mut out, id)
+    out
+}
+
+pub fn finish_packet(move out: std.bytes.Bytes) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Reads a packet ID VarUInt and returns `(id, body_start)`.
+pub fn read_packet_id(data: [u8]) -> Option<(u32, u64)> {
+    let r = Reader.new(data)
+    let id = r.read_var_u32()?
+    .Some((id, Reader.offset(r)))
+}
+
+/// Maximum supported protocol family bucket: 944, 2225, or 2259.
+pub fn protocol_family(protocol: u32) -> u32 {
+    if protocol >= 2259u32 {
+        2259
+    } else if protocol >= 2000u32 {
+        2225
+    } else {
+        944
+    }
+}
+
+pub fn is_modern_2225(protocol: u32) -> bool {
+    protocol >= 2000u32
+}
+
+pub fn is_2259(protocol: u32) -> bool {
+    protocol >= 2259u32
+}
+
+pub fn default_game_version(protocol: u32) -> str {
+    if protocol >= 2259u32 {
+        "1.26.70"
+    } else if protocol >= 2000u32 {
+        "1.26.66"
+    } else {
+        "26.10"
+    }
+}
+
+pub fn encode_byte_float(angle_deg: f32) -> u8 {
+    let wrapped = std.f32.rem_euclid(angle_deg, 360.0)
+    let scaled = std.f32.round(wrapped * (256.0f32 / 360.0f32))
+    (scaled.to_i32() & 0xFF).to_u8()
+}

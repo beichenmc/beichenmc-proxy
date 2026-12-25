@@ -1,0 +1,298 @@
+/// Bedrock `0xFE` game-packet batch framing with raw deflate (RFC 1951),
+/// Snappy block compression, and uncompressed payloads. Bounded lengths throughout.
+namespace xb_geyser
+
+pub const GAME_PACKET_ID: u8 = 0xFEu8
+pub const MAX_DECOMPRESSED_BATCH: u64 = 16_777_216u64
+pub const MAX_SUBPACKETS_PER_BATCH: u64 = 4096u64
+pub const COMPRESSION_ZLIB: u8 = 0x00u8
+pub const COMPRESSION_SNAPPY: u8 = 0x01u8
+pub const COMPRESSION_NONE: u8 = 0xFFu8
+
+pub struct RawPacket {
+    pub id: u32
+    pub body: Vec<u8>
+}
+
+pub fn RawPacket.new(id: u32, body: Vec<u8>) -> RawPacket {
+    RawPacket { id: id, body: body.clone() }
+}
+
+pub fn RawPacket.copy_slice(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    out.push_bytes(data)
+    out
+}
+
+fn var_u32_len(v: u32) -> u64 {
+    if v < 128u32 {
+        1u64
+    } else if v < 16384u32 {
+        2u64
+    } else if v < 2_097_152u32 {
+        3u64
+    } else if v < 268_435_456u32 {
+        4u64
+    } else {
+        5u64
+    }
+}
+
+fn push_var_u32(mut out: std.bytes.Bytes, v: u32) {
+    xb_bedrock_proto.push_var_u32(mut out, v)
+}
+
+/// Build the bytes after the `0xFE` prefix for a list of packets.
+pub fn encode_batch_payload(
+    packets: Vec<RawPacket>,
+    compression_enabled: bool,
+    algo: u8,
+) -> Option<Vec<u8>> {
+    if packets.len() > MAX_SUBPACKETS_PER_BATCH {
+        return .None
+    }
+    let inner = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0..packets.len() {
+        let p = packets[i]
+        let header = p.id & 0x3FFu32
+        let hlen = var_u32_len(header)
+        let blen = p.body.len()
+        if hlen + blen > MAX_DECOMPRESSED_BATCH {
+            return .None
+        }
+        let sub_len = hlen + blen
+        push_var_u32(mut inner, sub_len.to_u32())
+        push_var_u32(mut inner, header)
+        inner.push_bytes(p.body.view_of())
+        if inner.len() > MAX_DECOMPRESSED_BATCH {
+            return .None
+        }
+    }
+    if !compression_enabled {
+        return .Some(std.bytes.Bytes.into_vec(move inner))
+    }
+    let out = std.bytes.Bytes.with_capacity(inner.len() + 64u64)
+    if algo == COMPRESSION_ZLIB {
+        let compressed = std.compress.deflate.deflate(inner.view_of())
+        if compressed.len() > MAX_DECOMPRESSED_BATCH {
+            return .None
+        }
+        out.push_byte(COMPRESSION_ZLIB)
+        out.push_bytes(compressed.view_of())
+        return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+    if algo == COMPRESSION_SNAPPY {
+        let compressed_opt = snappy_compress(inner.view_of())
+        let .Some(compressed) = compressed_opt else { return .None }
+        if compressed.len() > MAX_DECOMPRESSED_BATCH {
+            return .None
+        }
+        out.push_byte(COMPRESSION_SNAPPY)
+        out.push_bytes(compressed.view_of())
+        return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+    out.push_byte(COMPRESSION_NONE)
+    out.push_bytes(inner.view_of())
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+fn parse_subpackets(data: [u8]) -> Option<Vec<RawPacket>> {
+    if data.len() > MAX_DECOMPRESSED_BATCH {
+        return .None
+    }
+    let r = xb_bedrock_proto.Reader.new(data)
+    let out: Vec<RawPacket> = Vec.new()
+    while !r.is_empty() {
+        if out.len() >= MAX_SUBPACKETS_PER_BATCH {
+            return .None
+        }
+        let sub_opt = r.read_bytes(MAX_DECOMPRESSED_BATCH)
+        let .Some(sub) = sub_opt else { return .None }
+        let sr = xb_bedrock_proto.Reader.new(sub)
+        let header_opt = sr.read_var_u32()
+        let .Some(header) = header_opt else { return .None }
+        let id = header & 0x3FFu32
+        let rest = sub[sr.offset()..sub.len()]
+        let body: Vec<u8> = Vec.with_capacity(rest.len())
+        body.push_bytes(rest)
+        out.push(RawPacket { id: id, body: body })
+    }
+    .Some(out)
+}
+
+/// Decode the bytes after the `0xFE` prefix into sub-packets.
+pub fn decode_batch_payload(payload: [u8], compression_enabled: bool) -> Option<Vec<RawPacket>> {
+    if !compression_enabled {
+        return parse_subpackets(payload)
+    }
+    if payload.is_empty() {
+        return .None
+    }
+    let algo = payload[0]
+    let body = payload[1u64..payload.len()]
+    if algo == COMPRESSION_ZLIB {
+        let decomp_opt: Option<Vec<u8>> = try {
+            .Some(std.compress.deflate.inflate_raw(body, MAX_DECOMPRESSED_BATCH)?)
+        } catch {
+            std.compress.deflate.Error.Malformed {} => .None,
+            std.compress.deflate.Error.Truncated {} => .None,
+            std.compress.deflate.Error.OutputTooLarge {} => .None,
+            std.compress.deflate.Error.ChecksumMismatch {} => .None,
+            std.compress.deflate.Error.BlockLimit {} => .None,
+            std.compress.deflate.Error.UnsupportedDictionary {} => .None,
+        }
+        let .Some(decomp) = decomp_opt else { return .None }
+        return parse_subpackets(decomp.view_of())
+    }
+    if algo == COMPRESSION_SNAPPY {
+        let decomp_opt = snappy_decompress(body, MAX_DECOMPRESSED_BATCH)
+        let .Some(decomp) = decomp_opt else { return .None }
+        return parse_subpackets(decomp.view_of())
+    }
+    if algo == COMPRESSION_NONE {
+        return parse_subpackets(body)
+    }
+    .None
+}
+
+/// Raw Snappy block encoder (valid literal-only stream).
+pub fn snappy_compress(data: [u8]) -> Option<Vec<u8>> {
+    if data.len() > MAX_DECOMPRESSED_BATCH {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(data.len() + 16u64)
+    push_var_u32(mut out, data.len().to_u32())
+    let pos: u64 = 0u64
+    while pos < data.len() {
+        let remaining = data.len() - pos
+        let chunk = if remaining > 65_536u64 { 65_536u64 } else { remaining }
+        if chunk < 60u64 {
+            out.push_byte(((chunk - 1u64).to_u8()) << 2u8)
+        } else {
+            let n: u64 = if chunk <= 256u64 {
+                1u64
+            } else if chunk <= 65_536u64 {
+                2u64
+            } else {
+                3u64
+            }
+            let tag = ((59u64 + n) << 2u64).to_u8()
+            out.push_byte(tag)
+            let v = chunk - 1u64
+            for i in 0..n {
+                out.push_byte(((v >> (8u64 * i)) & 0xFFu64).to_u8())
+            }
+        }
+        out.push_bytes(data[pos..(pos + chunk)])
+        pos += chunk
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+fn snappy_read_var_u32(data: [u8], pos: u64) -> Option<(u32, u64)> {
+    let acc: u32 = 0u32
+    let p: u64 = pos
+    for i in 0..5u64 {
+        if p >= data.len() {
+            return .None
+        }
+        let b = data[p]
+        if i == 4u64 && (b & 0xF0u8) != 0u8 {
+            return .None
+        }
+        acc = acc | ((b & 0x7Fu8).to_u32() << (7u32 * i.to_u32()))
+        p += 1u64
+        if (b & 0x80u8) == 0u8 {
+            return .Some((acc, p))
+        }
+    }
+    .None
+}
+
+/// Raw Snappy block decoder with bounded output and offset validation.
+pub fn snappy_decompress(data: [u8], max_out: u64) -> Option<Vec<u8>> {
+    let head_opt = snappy_read_var_u32(data, 0u64)
+    let .Some((uncomp_len_u32, start_pos)) = head_opt else { return .None }
+    let uncomp_len = uncomp_len_u32.to_u64()
+    if uncomp_len > max_out {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(uncomp_len)
+    let pos: u64 = start_pos
+    while pos < data.len() {
+        let tag = data[pos]
+        pos += 1u64
+        let ty = tag & 0x03u8
+        if ty == 0u8 {
+            let len_code = (tag >> 2u8).to_u64()
+            let lit_len: u64 = 0u64
+            if len_code < 60u64 {
+                lit_len = len_code + 1u64
+            } else {
+                let n = len_code - 59u64
+                if n > 4u64 || pos + n > data.len() {
+                    return .None
+                }
+                let v: u64 = 0u64
+                for i in 0..n {
+                    v = v | (data[pos + i].to_u64() << (8u64 * i))
+                }
+                pos += n
+                lit_len = v + 1u64
+            }
+            if pos + lit_len > data.len() {
+                return .None
+            }
+            if out.len() + lit_len > uncomp_len {
+                return .None
+            }
+            for i in 0..lit_len {
+                out.push(data[pos + i])
+            }
+            pos += lit_len
+        } else {
+            let copy_len: u64 = 0u64
+            let offset: u64 = 0u64
+            if ty == 1u8 {
+                copy_len = 4u64 + ((tag >> 2u8) & 0x07u8).to_u64()
+                if pos >= data.len() {
+                    return .None
+                }
+                offset = (((tag >> 5u8).to_u64()) << 8u64) | data[pos].to_u64()
+                pos += 1u64
+            } else if ty == 2u8 {
+                copy_len = 1u64 + (tag >> 2u8).to_u64()
+                if pos + 2u64 > data.len() {
+                    return .None
+                }
+                offset = data[pos].to_u64() | (data[pos + 1u64].to_u64() << 8u64)
+                pos += 2u64
+            } else {
+                copy_len = 1u64 + (tag >> 2u8).to_u64()
+                if pos + 4u64 > data.len() {
+                    return .None
+                }
+                offset = data[pos].to_u64()
+                    | (data[pos + 1u64].to_u64() << 8u64)
+                    | (data[pos + 2u64].to_u64() << 16u64)
+                    | (data[pos + 3u64].to_u64() << 24u64)
+                pos += 4u64
+            }
+            if offset == 0u64 || offset > out.len() {
+                return .None
+            }
+            if out.len() + copy_len > uncomp_len {
+                return .None
+            }
+            for _ in 0..copy_len {
+                let src = out.len() - offset
+                let b = out[src]
+                out.push(b)
+            }
+        }
+    }
+    if out.len() != uncomp_len {
+        return .None
+    }
+    .Some(out)
+}

@@ -1,0 +1,532 @@
+/// RakNet v11 UDP discovery and session dispatcher for Bedrock transport.
+namespace xb_bedrock_raknet
+
+pub const MAX_RAKNET_PEERS: u64 = 4096u64
+pub const MAX_PENDING_HANDSHAKES: u64 = 4096u64
+pub const HANDSHAKE_TTL_MS: u64 = 5000u64
+pub const COOKIE_ROTATION_SECS: u64 = 30u64
+pub const MAX_OUTBOX_PACKETS: u64 = 8192u64
+pub const MAX_DATAGRAMS_PER_FLUSH: u64 = 64u64
+
+pub struct OutPacket {
+    pub dst: std.sys.SocketAddr
+    pub data: Vec<u8>
+}
+
+pub struct Server {
+    raw_fd: i32
+    pub port: u16
+    pub guid: u64
+    pub motd: str
+    cookie_secret: Vec<u8>
+    cookie_enabled: bool
+    peers: Map<u64, Peer>
+    addr_to_id: Map<std.sys.SocketAddr, u64>
+    pending: Map<std.sys.SocketAddr, u64>
+    next_id: u64
+    outbox: Vec<OutPacket>
+    rx_buf: std.bytes.Bytes
+}
+
+fn close_raw_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+fn send_to_raw(
+    raw: i32,
+    dst: std.sys.SocketAddr,
+    data: [u8],
+) -> u64 needs { std.sys.Net } {
+    let f = std.os.from_raw(raw)
+    let res: u64 = try {
+        std.sys.Net.send_to(f, dst, data)?
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+fn recv_from_raw(
+    raw: i32,
+    mut into: std.bytes.Bytes,
+    max: u64,
+) -> Option<std.sys.DatagramInfo> needs { std.sys.Net } {
+    let f = std.os.from_raw(raw)
+    let res: Option<std.sys.DatagramInfo> = try {
+        .Some(std.sys.Net.recv_from(f, mut into, max)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+fn is_loopback(addr: std.sys.SocketAddr) -> bool {
+    match addr.ip() {
+        .V4(ip) => (ip.bits() >> 24u32) == 127u32,
+        .V6(ip) => {
+            let o = ip.octets()
+            o[0] == 0u8 && o[1] == 0u8 && o[2] == 0u8 && o[3] == 0u8
+                && o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8
+                && o[8] == 0u8 && o[9] == 0u8 && o[10] == 0u8 && o[11] == 0u8
+                && o[12] == 0u8 && o[13] == 0u8 && o[14] == 0u8 && o[15] == 1u8
+        },
+    }
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+fn cookie_bucket(now_ms_val: u64) -> u64 {
+    (now_ms_val / 1000u64) / COOKIE_ROTATION_SECS
+}
+
+fn cookie_input(bucket: u64, src: std.sys.SocketAddr) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(28u64)
+    out.push_u64_be(bucket)
+    if src.is_v4() {
+        out.push(4u8)
+        match src.ip() {
+            .V4(ip) => {
+                let o = ip.octets()
+                for i in 0..4u64 {
+                    out.push(o[i])
+                }
+            },
+            _ => {},
+        }
+    } else {
+        out.push(6u8)
+        match src.ip() {
+            .V6(ip) => {
+                let o = ip.octets()
+                for i in 0..16u64 {
+                    out.push(o[i])
+                }
+            },
+            _ => {},
+        }
+    }
+    out.push_u16_be(src.port())
+    out
+}
+
+fn compute_cookie(s: Server, src: std.sys.SocketAddr, bucket: u64) -> Option<u32> needs { xb_ossl.Ossl } {
+    let input = cookie_input(bucket, src)
+    let mac_opt = xb_ossl.hmac_sha256(s.cookie_secret.view_of(), input.view_of())
+    let .Some(mac) = mac_opt else { return .None }
+    if mac.len() < 4u64 {
+        return .None
+    }
+    .Some((mac[0].to_u32() << 24u32)
+        | (mac[1].to_u32() << 16u32)
+        | (mac[2].to_u32() << 8u32)
+        | mac[3].to_u32())
+}
+
+fn verify_cookie(s: Server, src: std.sys.SocketAddr, cookie: u32, bucket: u64) -> bool needs { xb_ossl.Ossl } {
+    let cur_opt = compute_cookie(s, src, bucket)
+    match cur_opt {
+        .Some(c) => if c == cookie { return true },
+        .None => {},
+    }
+    if bucket > 0u64 {
+        let prev_opt = compute_cookie(s, src, bucket - 1u64)
+        match prev_opt {
+            .Some(c) => if c == cookie { return true },
+            .None => {},
+        }
+    }
+    false
+}
+
+fn read_u64_be_at(data: [u8], at: u64) -> u64 {
+    let v: u64 = 0u64
+    for i in 0..8u64 {
+        v = (v << 8u64) | data[at + i].to_u64()
+    }
+    v
+}
+
+pub fn Server.bind(bind: str, motd: str, guid: u64) -> Option<Server> needs { std.sys.Net, xb_ossl.Ossl } {
+    let addr_opt: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse(bind)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(addr) = addr_opt else { return .None }
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.bind_udp(addr)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(fd) = fd_opt else { return .None }
+    let nb_err: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if nb_err is .Some(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let port_opt: Option<u16> = try {
+        .Some(std.sys.Net.local_port(fd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(port) = port_opt else {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let secret_opt = xb_ossl.random(32u64)
+    match secret_opt {
+        .Some(secret) => {
+            let raw = std.os.into_raw(move fd)
+            let cookie_enabled = !is_loopback(addr) && secret.len() == 32u64
+            .Some(Server {
+                raw_fd: raw,
+                port: port,
+                guid: guid,
+                motd: motd.clone(),
+                cookie_secret: secret,
+                cookie_enabled: cookie_enabled,
+                peers: Map.new(),
+                addr_to_id: Map.new(),
+                pending: Map.new(),
+                next_id: 1u64,
+                outbox: Vec.new(),
+                rx_buf: std.bytes.Bytes.with_capacity(2048u64),
+            })
+        },
+        .None => {
+            std.sys.Net.close_quiet(move fd)
+            .None
+        },
+    }
+}
+
+pub fn Server.fd(s: Server) -> i32 {
+    s.raw_fd
+}
+
+pub fn Server.local_port(s: Server) -> u16 {
+    s.port
+}
+
+pub fn Server.set_motd(mut s: Server, motd: str) {
+    s.motd = motd.clone()
+}
+
+pub fn Server.close(mut s: Server) needs { std.sys.Net } {
+    close_raw_fd(s.raw_fd)
+    s.peers.clear()
+    s.addr_to_id.clear()
+    s.pending.clear()
+    s.outbox.clear()
+}
+
+pub fn Server.flush(mut s: Server) needs { std.sys.Net } {
+    let total = s.outbox.len()
+    if total == 0u64 {
+        return
+    }
+    let limit = if total > MAX_DATAGRAMS_PER_FLUSH { MAX_DATAGRAMS_PER_FLUSH } else { total }
+    let sent: u64 = 0u64
+    while sent < limit {
+        let dst = s.outbox[sent].dst
+        let data = s.outbox[sent].data.view_of()
+        let n = send_to_raw(s.raw_fd, dst, data)
+        if n == 0u64 {
+            break
+        }
+        sent += 1u64
+    }
+    if sent == 0u64 {
+        return
+    }
+    if sent >= total {
+        s.outbox.clear()
+        return
+    }
+    let remaining: Vec<OutPacket> = Vec.with_capacity(total - sent)
+    for i in sent..total {
+        let dst_i = s.outbox[i].dst
+        remaining.push(std.mem.replace(
+            mut s.outbox[i],
+            OutPacket { dst: dst_i, data: Vec.new() },
+        ))
+    }
+    s.outbox = remaining
+}
+
+pub fn Server.has_pending(s: Server) -> bool {
+    !s.outbox.is_empty()
+}
+
+fn queue_out_owned(mut s: Server, dst: std.sys.SocketAddr, move data: Vec<u8>) {
+    if s.outbox.len() >= MAX_OUTBOX_PACKETS {
+        return
+    }
+    s.outbox.push(OutPacket { dst: dst, data: data })
+}
+
+fn handle_datagram(
+    mut s: Server,
+    data: [u8],
+    src: std.sys.SocketAddr,
+    mut events: Vec<RakEvent>,
+) needs { std.sys.Clock, xb_ossl.Ossl } {
+    if data.is_empty() {
+        return
+    }
+    let t_ms = now_ms()
+    let header = data[0]
+    if header == ID_UNCONNECTED_PING || header == ID_UNCONNECTED_PING_OPEN {
+        if data.len() < 25u64 {
+            return
+        }
+        for i in 0..16u64 {
+            if data[9u64 + i] != RAKNET_MAGIC[i] {
+                return
+            }
+        }
+        let ping_time = read_u64_be_at(data, 1u64).cast_signed()
+        let pong = encode_unconnected_pong(ping_time, s.guid, s.motd)
+        queue_out_owned(mut s, src, move pong)
+        return
+    }
+    if header == ID_OPEN_CONNECTION_REQUEST_1 {
+        if data.len() < 18u64 {
+            return
+        }
+        for i in 0..16u64 {
+            if data[1u64 + i] != RAKNET_MAGIC[i] {
+                return
+            }
+        }
+        if data[17] != RAKNET_PROTOCOL_VERSION {
+            let rej = encode_incompatible_protocol(s.guid)
+            queue_out_owned(mut s, src, move rej)
+            return
+        }
+        let mtu_u64 = data.len() + 28u64
+        if mtu_u64 < 400u64 { mtu_u64 = 400u64 }
+        if mtu_u64 > 1492u64 { mtu_u64 = 1492u64 }
+        let mtu = mtu_u64.to_u16()
+        if s.cookie_enabled {
+            let bucket = cookie_bucket(t_ms)
+            let cookie_opt = compute_cookie(s, src, bucket)
+            let .Some(cookie) = cookie_opt else { return }
+            let reply = encode_open_connection_reply_1_with_cookie(s.guid, cookie, mtu)
+            queue_out_owned(mut s, src, move reply)
+            return
+        }
+        if s.pending.len() >= MAX_PENDING_HANDSHAKES {
+            let keys = s.pending.keys_view()
+            let stale: Vec<std.sys.SocketAddr> = Vec.new()
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let v = s.pending.get_view(k)
+                match v {
+                    .Some(t) => if t_ms >= t && t_ms - t >= HANDSHAKE_TTL_MS { stale.push(k) },
+                    .None => {},
+                }
+            }
+            for i in 0..stale.len() {
+                let _ = s.pending.remove(stale[i])
+            }
+        }
+        if s.pending.len() < MAX_PENDING_HANDSHAKES {
+            s.pending.insert(src, t_ms)
+        }
+        let reply = encode_open_connection_reply_1(s.guid, mtu)
+        queue_out_owned(mut s, src, move reply)
+        return
+    }
+    if header == ID_OPEN_CONNECTION_REQUEST_2 {
+        if data.len() < 27u64 {
+            return
+        }
+        for i in 0..16u64 {
+            if data[1u64 + i] != RAKNET_MAGIC[i] {
+                return
+            }
+        }
+        let req_opt = decode_open_connection_request_2(data, s.cookie_enabled)
+        let .Some(req2) = req_opt else { return }
+        if s.cookie_enabled {
+            let cookie_opt = req2.cookie
+            let .Some(cookie) = cookie_opt else { return }
+            if !verify_cookie(s, src, cookie, cookie_bucket(t_ms)) {
+                return
+            }
+        } else {
+            let seen = s.pending.remove(src)
+            match seen {
+                .Some(t) => if t_ms < t || t_ms - t >= HANDSHAKE_TTL_MS { return },
+                .None => return,
+            }
+        }
+        if !s.addr_to_id.contains(src) {
+            if s.peers.len() >= MAX_RAKNET_PEERS {
+                return
+            }
+            let id = s.next_id
+            s.next_id += 1u64
+            let mtu = if req2.mtu < 400u16 { 400u16 } else if req2.mtu > 1492u16 { 1492u16 } else { req2.mtu }
+            let peer = Peer.new(src, mtu, t_ms)
+            s.peers.insert(id, peer)
+            s.addr_to_id.insert(src, id)
+            let reply = encode_open_connection_reply_2(s.guid, src, mtu)
+            queue_out_owned(mut s, src, move reply)
+            return
+        }
+        let existing_opt = s.addr_to_id.lookup(src)
+        let .Some(existing_id) = existing_opt else { return }
+        let _ = s.peers.remove(existing_id)
+        let mtu = if req2.mtu < 400u16 { 400u16 } else if req2.mtu > 1492u16 { 1492u16 } else { req2.mtu }
+        s.peers.insert(existing_id, Peer.new(src, mtu, t_ms))
+        let reply = encode_open_connection_reply_2(s.guid, src, mtu)
+        queue_out_owned(mut s, src, move reply)
+        return
+    }
+    let id_opt = s.addr_to_id.lookup(src)
+    let .Some(id) = id_opt else { return }
+    let held = s.peers.remove(id)
+    let .Some(peer_val) = held else { return }
+    let peer = peer_val
+    let packets: Vec<Vec<u8>> = Vec.new()
+    peer.on_datagram(id, data, t_ms, mut packets, mut events)
+    for pkt in move packets {
+        queue_out_owned(mut s, src, move pkt)
+    }
+    if peer.closed {
+        let _ = s.addr_to_id.remove(src)
+        events.push(RakEvent.Closed { id: id })
+    } else {
+        s.peers.insert(id, move peer)
+    }
+}
+
+pub fn Server.drain_datagrams(
+    mut s: Server,
+    mut events: Vec<RakEvent>,
+) needs { std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    let buf = std.mem.replace(mut s.rx_buf, std.bytes.Bytes.new())
+    let raw = s.raw_fd
+    for _ in 0..64u64 {
+        buf.clear()
+        let info_opt = recv_from_raw(raw, mut buf, 2048u64)
+        let .Some(info) = info_opt else { break }
+        if info.len == 0u64 {
+            continue
+        }
+        handle_datagram(mut s, buf.view_of(), info.addr, mut events)
+    }
+    s.rx_buf = buf
+}
+
+pub fn Server.send(mut s: Server, id: u64, move payload: Vec<u8>) needs { std.sys.Clock } {
+    let t_ms = now_ms()
+    let held = s.peers.remove(id)
+    let .Some(peer_val) = held else { return }
+    let peer = peer_val
+    let addr = peer.addr
+    let packets: Vec<Vec<u8>> = Vec.new()
+    peer.queue_reliable(move payload, t_ms, mut packets)
+    for pkt in move packets {
+        queue_out_owned(mut s, addr, move pkt)
+    }
+    if peer.closed {
+        let _ = s.addr_to_id.remove(addr)
+    } else {
+        s.peers.insert(id, move peer)
+    }
+}
+
+pub fn Server.close_peer(mut s: Server, id: u64) {
+    let held = s.peers.remove(id)
+    let .Some(peer_val) = held else { return }
+    let addr = peer_val.addr
+    let _ = s.addr_to_id.remove(addr)
+}
+
+pub fn Server.tick(mut s: Server, mut events: Vec<RakEvent>) needs { std.sys.Clock } {
+    let t_ms = now_ms()
+    let keys = s.peers.keys_view()
+    let ids: Vec<u64> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        ids.push(keys[i])
+    }
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let held = s.peers.remove(id)
+        let .Some(peer_val) = held else { continue }
+        let peer = peer_val
+        let addr = peer.addr
+        let packets: Vec<Vec<u8>> = Vec.new()
+        peer.poll_tick(t_ms, mut packets)
+        for pkt in move packets {
+            queue_out_owned(mut s, addr, move pkt)
+        }
+        if peer.closed {
+            let _ = s.addr_to_id.remove(addr)
+            events.push(RakEvent.Closed { id: id })
+        } else {
+            s.peers.insert(id, move peer)
+        }
+    }
+    let pkeys = s.pending.keys_view()
+    let stale: Vec<std.sys.SocketAddr> = Vec.new()
+    for i in 0..pkeys.len() {
+        let k = pkeys[i]
+        let v = s.pending.get_view(k)
+        match v {
+            .Some(t) => if t_ms >= t && t_ms - t >= HANDSHAKE_TTL_MS { stale.push(k) },
+            .None => {},
+        }
+    }
+    for i in 0..stale.len() {
+        let _ = s.pending.remove(stale[i])
+    }
+}
+
+pub fn Server.online_count(s: Server) -> u64 {
+    let n: u64 = 0u64
+    let keys = s.peers.keys_view()
+    for i in 0..keys.len() {
+        let v = s.peers.get_view(keys[i])
+        match v {
+            .Some(p) => if p.connected { n += 1u64 },
+            .None => {},
+        }
+    }
+    n
+}
+
+pub fn Server.peer_addr(s: Server, id: u64) -> Option<std.sys.SocketAddr> {
+    let v = s.peers.get_view(id)
+    match v {
+        .Some(p) => .Some(p.addr),
+        .None => .None,
+    }
+}
+
+pub fn Server.connected_peers(s: Server) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let keys = s.peers.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let v = s.peers.get_view(k)
+        match v {
+            .Some(p) => if p.connected { out.push(k) },
+            .None => {},
+        }
+    }
+    out
+}

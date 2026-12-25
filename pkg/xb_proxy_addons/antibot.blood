@@ -1,0 +1,250 @@
+/// Edge anti-bot / handshake firewall: connection caps, per-IP login rate limits,
+/// ping-before-join, blocked IP/CIDR lists, and a verified-IP cache.
+namespace xb_proxy_addons
+
+@derive(Copy, Eq, Show)
+pub enum RejectReason {
+    BlockedIp
+    GlobalCap
+    PerIpConcurrentCap
+    RateLimited
+    PingRequired
+    LoginCooldown
+}
+
+pub fn RejectReason.message(r: RejectReason) -> str {
+    match r {
+        .BlockedIp => "Connection blocked by proxy firewall.",
+        .GlobalCap => "The proxy is full. Please try again later.",
+        .PerIpConcurrentCap => "Too many connections from your IP address.",
+        .RateLimited => "You are connecting too quickly. Please wait a moment.",
+        .PingRequired => "Please refresh the server list and try again.",
+        .LoginCooldown => "You are logging in too fast. Please wait a few seconds.",
+    }
+}
+
+pub struct AntiBotConfig {
+    pub enabled: bool
+    pub max_per_ip: u64
+    pub max_global: u64
+    pub connections_per_ip_per_minute: u64
+    pub ping_before_join: bool
+    pub ping_ttl_secs: u64
+    pub blocked_ips: Vec<str>
+}
+
+pub fn AntiBotConfig.disabled() -> AntiBotConfig {
+    AntiBotConfig {
+        enabled: false,
+        max_per_ip: 16,
+        max_global: 2000,
+        connections_per_ip_per_minute: 30,
+        ping_before_join: false,
+        ping_ttl_secs: 120,
+        blocked_ips: [],
+    }
+}
+
+pub fn AntiBotConfig.new() -> AntiBotConfig {
+    AntiBotConfig {
+        enabled: true,
+        max_per_ip: 16,
+        max_global: 2000,
+        connections_per_ip_per_minute: 30,
+        ping_before_join: false,
+        ping_ttl_secs: 120,
+        blocked_ips: [],
+    }
+}
+
+pub struct AntiBotFirewall {
+    pub cfg: AntiBotConfig
+    priv per_ip: Map<str, u64>
+    priv pings: Map<str, u64>
+    priv last_login: Map<str, u64>
+    priv history: Map<str, Vec<u64>>
+    priv active: u64
+    priv rejected: u64
+}
+
+pub fn AntiBotFirewall.new(cfg: AntiBotConfig) -> AntiBotFirewall {
+    AntiBotFirewall {
+        cfg: cfg.clone(),
+        per_ip: Map.new(),
+        pings: Map.new(),
+        last_login: Map.new(),
+        history: Map.new(),
+        active: 0,
+        rejected: 0,
+    }
+}
+
+priv fn parse_ipv4(ip: str) -> Option<u32> {
+    let parts = ip.split(".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let acc = 0u32
+    for i in 0..4 {
+        let v = try {
+            std.num.parse_u64(parts[i])?
+        } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        if v > 255 {
+            return .None
+        }
+        acc = (acc << 8u32) | v.to_u32()
+    }
+    .Some(acc)
+}
+
+priv fn ip_matches(ip: str, pattern: str) -> bool {
+    let pat = pattern.trim()
+    if pat == ip {
+        return true
+    }
+    let slash = pat.find("/") catch {
+        std.NotFound {} => return false
+    }
+    let base = pat[0..slash]
+    let bits_str = pat[slash + 1..pat.len()]
+    let bits = try {
+        std.num.parse_u64(bits_str)?
+    } catch {
+        std.Malformed { .. } => return false,
+        std.Overflow { .. } => return false,
+    }
+    if bits > 32 {
+        return false
+    }
+    let .Some(a) = parse_ipv4(ip) else { return false }
+    let .Some(b) = parse_ipv4(base) else { return false }
+    if bits == 0 {
+        return true
+    }
+    let shift = (32 - bits).to_u32()
+    (a >> shift) == (b >> shift)
+}
+
+/// Returns `true` when `ip` matches any entry in an IP/CIDR allowlist.
+pub fn ip_in_list(ip: str, patterns: Vec<str>) -> bool {
+    for i in 0..patterns.len() {
+        if ip_matches(ip, patterns[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn AntiBotFirewall.ip_blocked(f: AntiBotFirewall, ip: str) -> bool {
+    for i in 0..f.cfg.blocked_ips.len() {
+        if ip_matches(ip, f.cfg.blocked_ips[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Attempts to admit a new TCP connection. Returns `None` when admitted (and records
+/// the permit), or `Some(reason)` when rejected.
+pub fn AntiBotFirewall.try_accept(mut f: AntiBotFirewall, ip: str, now_ms: u64) -> Option<RejectReason> {
+    if !f.cfg.enabled {
+        f.active += 1
+        return .None
+    }
+    if f.ip_blocked(ip) {
+        f.rejected += 1
+        return .Some(.BlockedIp)
+    }
+    if f.cfg.max_global > 0 && f.active >= f.cfg.max_global {
+        f.rejected += 1
+        return .Some(.GlobalCap)
+    }
+    let cur = f.per_ip.lookup(ip) ?? 0
+    if f.cfg.max_per_ip > 0 && cur >= f.cfg.max_per_ip {
+        f.rejected += 1
+        return .Some(.PerIpConcurrentCap)
+    }
+    if f.cfg.connections_per_ip_per_minute > 0 {
+        let hist: Vec<u64> = f.history.lookup(ip) ?? []
+        hist.push(now_ms)
+        // Keep only the trailing 60 seconds, bounded to the configured rate + 1.
+        let kept: Vec<u64> = Vec.with_capacity(hist.len())
+        let cutoff = if now_ms > 60000 { now_ms - 60000 } else { 0 }
+        for i in 0..hist.len() {
+            if hist[i] >= cutoff {
+                kept.push(hist[i])
+            }
+        }
+        let recent = kept.len()
+        if recent > f.cfg.connections_per_ip_per_minute {
+            f.rejected += 1
+            return .Some(.RateLimited)
+        }
+        f.history.insert(ip.clone(), move kept)
+    }
+    f.per_ip.insert(ip.clone(), cur + 1)
+    f.active += 1
+    .None
+}
+
+pub fn AntiBotFirewall.release(mut f: AntiBotFirewall, ip: str) {
+    if f.active > 0 {
+        f.active -= 1
+    }
+    let cur = f.per_ip.lookup(ip) ?? 0
+    if cur > 1 {
+        f.per_ip.insert(ip.clone(), cur - 1)
+    } else {
+        let _ = f.per_ip.remove(ip.clone())
+    }
+}
+
+pub fn AntiBotFirewall.record_status_ping(mut f: AntiBotFirewall, ip: str, now_ms: u64) {
+    if f.pings.len() > 65536 {
+        f.pings.clear()
+    }
+    f.pings.insert(ip.clone(), now_ms)
+}
+
+pub fn AntiBotFirewall.has_recent_ping(f: AntiBotFirewall, ip: str, now_ms: u64) -> bool {
+    let seen = f.pings.lookup(ip) ?? 0
+    if seen == 0 {
+        return false
+    }
+    let ttl_ms = f.cfg.ping_ttl_secs * 1000
+    now_ms >= seen && now_ms - seen <= ttl_ms
+}
+
+pub fn AntiBotFirewall.check_login_allowed(f: AntiBotFirewall, ip: str, now_ms: u64) -> Option<RejectReason> {
+    if !f.cfg.enabled || !f.cfg.ping_before_join {
+        return .None
+    }
+    if f.has_recent_ping(ip, now_ms) {
+        return .None
+    }
+    .Some(.PingRequired)
+}
+
+pub fn AntiBotFirewall.check_login_ratelimit(mut f: AntiBotFirewall, ip: str, now_ms: u64, limit_ms: u64) -> Option<RejectReason> {
+    if !f.cfg.enabled || limit_ms == 0 {
+        return .None
+    }
+    if f.last_login.lookup(ip) is .Some(prev) {
+        if now_ms >= prev && now_ms - prev < limit_ms {
+            return .Some(.LoginCooldown)
+        }
+    }
+    f.last_login.insert(ip.clone(), now_ms)
+    .None
+}
+
+pub fn AntiBotFirewall.active_connections(f: AntiBotFirewall) -> u64 {
+    f.active
+}
+
+pub fn AntiBotFirewall.rejected_total(f: AntiBotFirewall) -> u64 {
+    f.rejected
+}

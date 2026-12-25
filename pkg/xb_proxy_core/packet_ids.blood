@@ -1,0 +1,290 @@
+/// Canonical packet-ID lookup helpers (763..779) with 778/779 fallbacks when
+/// no Via mappings archive is loaded.
+namespace xb_proxy_core
+
+pub const CANON_PLAY_S2C_COMMANDS: u16 = 21
+pub const CANON_PLAY_S2C_CUSTOM_PAYLOAD: u16 = 29
+pub const CANON_PLAY_S2C_DELETE_CHAT: u16 = 37
+pub const CANON_PLAY_S2C_DISCONNECT: u16 = 38
+pub const CANON_PLAY_S2C_DISGUISED_CHAT: u16 = 39
+pub const CANON_PLAY_S2C_LOGIN: u16 = 55
+pub const CANON_PLAY_S2C_PLAYER_CHAT: u16 = 71
+pub const CANON_PLAY_S2C_START_CONFIGURATION: u16 = 131
+pub const CANON_PLAY_S2C_SYSTEM_CHAT: u16 = 135
+pub const CANON_PLAY_C2S_CHAT: u16 = 6
+pub const CANON_PLAY_C2S_CHAT_ACK: u16 = 7
+pub const CANON_PLAY_C2S_CHAT_COMMAND: u16 = 8
+pub const CANON_PLAY_C2S_CHAT_COMMAND_SIGNED: u16 = 9
+pub const CANON_PLAY_C2S_CHAT_SESSION_UPDATE: u16 = 10
+pub const CANON_PLAY_C2S_COMMAND_SUGGESTION: u16 = 15
+pub const CANON_PLAY_C2S_CONFIGURATION_ACK: u16 = 16
+pub const CANON_PLAY_C2S_CUSTOM_PAYLOAD: u16 = 23
+pub const CANON_CONFIG_S2C_CUSTOM_PAYLOAD: u16 = 4
+pub const CANON_CONFIG_C2S_CUSTOM_PAYLOAD: u16 = 4
+pub const CANON_LOGIN_S2C_APPLY_OPTIONS: u16 = 0
+pub const CANON_LOGIN_S2C_COOKIE_REQUEST: u16 = 1
+pub const CANON_LOGIN_S2C_CUSTOM_QUERY: u16 = 2
+pub const CANON_LOGIN_S2C_HELLO: u16 = 3
+pub const CANON_LOGIN_S2C_KEY: u16 = 4
+pub const CANON_LOGIN_S2C_LOGIN_COMPRESSION: u16 = 5
+pub const CANON_LOGIN_S2C_DISCONNECT: u16 = 6
+pub const CANON_LOGIN_S2C_FINISHED: u16 = 7
+pub const CANON_LOGIN_S2C_SETUP_COMPRESSION: u16 = 8
+pub const CANON_LOGIN_C2S_COOKIE_RESPONSE: u16 = 0
+pub const CANON_LOGIN_C2S_CUSTOM_QUERY_ANSWER: u16 = 1
+pub const CANON_LOGIN_C2S_HELLO: u16 = 2
+pub const CANON_LOGIN_C2S_KEY: u16 = 3
+pub const CANON_LOGIN_C2S_ACK: u16 = 4
+pub const CANON_LOGIN_C2S_OPTIONS_APPLIED: u16 = 5
+
+priv fn fallback_778_raw(phase: u8, clientbound: bool, canon: u16) -> Option<i32> {
+    if phase == 1u8 {
+        if canon == CANON_CONFIG_S2C_CUSTOM_PAYLOAD && clientbound {
+            return .Some(1)
+        }
+        if canon == CANON_CONFIG_C2S_CUSTOM_PAYLOAD && !clientbound {
+            return .Some(2)
+        }
+        return .None
+    }
+    if phase != 2u8 {
+        return .None
+    }
+    if clientbound {
+        if canon == CANON_PLAY_S2C_COMMANDS {
+            .Some(17)
+        } else if canon == CANON_PLAY_S2C_CUSTOM_PAYLOAD {
+            .Some(25)
+        } else if canon == CANON_PLAY_S2C_DELETE_CHAT {
+            .Some(32)
+        } else if canon == CANON_PLAY_S2C_DISCONNECT {
+            .Some(33)
+        } else if canon == CANON_PLAY_S2C_DISGUISED_CHAT {
+            .Some(34)
+        } else if canon == CANON_PLAY_S2C_LOGIN {
+            .Some(51)
+        } else if canon == CANON_PLAY_S2C_PLAYER_CHAT {
+            .Some(67)
+        } else if canon == CANON_PLAY_S2C_START_CONFIGURATION {
+            .Some(121)
+        } else if canon == CANON_PLAY_S2C_SYSTEM_CHAT {
+            .Some(125)
+        } else {
+            .None
+        }
+    } else {
+        if canon == CANON_PLAY_C2S_CHAT {
+            .Some(9)
+        } else if canon == CANON_PLAY_C2S_CHAT_ACK {
+            .Some(6)
+        } else if canon == CANON_PLAY_C2S_CHAT_COMMAND {
+            .Some(7)
+        } else if canon == CANON_PLAY_C2S_CHAT_COMMAND_SIGNED {
+            .Some(8)
+        } else if canon == CANON_PLAY_C2S_CHAT_SESSION_UPDATE {
+            .Some(10)
+        } else if canon == CANON_PLAY_C2S_COMMAND_SUGGESTION {
+            .Some(15)
+        } else if canon == CANON_PLAY_C2S_CONFIGURATION_ACK {
+            .Some(16)
+        } else if canon == CANON_PLAY_C2S_CUSTOM_PAYLOAD {
+            .Some(22)
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn fallback_778_canon(phase: u8, clientbound: bool, raw: i32) -> Option<u16> {
+    if phase == 1u8 {
+        if clientbound && raw == 1 {
+            return .Some(CANON_CONFIG_S2C_CUSTOM_PAYLOAD)
+        }
+        if !clientbound && raw == 2 {
+            return .Some(CANON_CONFIG_C2S_CUSTOM_PAYLOAD)
+        }
+        return .None
+    }
+    if phase != 2u8 {
+        return .None
+    }
+    if clientbound {
+        if raw == 17 {
+            .Some(CANON_PLAY_S2C_COMMANDS)
+        } else if raw == 25 {
+            .Some(CANON_PLAY_S2C_CUSTOM_PAYLOAD)
+        } else if raw == 32 {
+            .Some(CANON_PLAY_S2C_DELETE_CHAT)
+        } else if raw == 33 {
+            .Some(CANON_PLAY_S2C_DISCONNECT)
+        } else if raw == 34 {
+            .Some(CANON_PLAY_S2C_DISGUISED_CHAT)
+        } else if raw == 51 {
+            .Some(CANON_PLAY_S2C_LOGIN)
+        } else if raw == 67 {
+            .Some(CANON_PLAY_S2C_PLAYER_CHAT)
+        } else if raw == 121 {
+            .Some(CANON_PLAY_S2C_START_CONFIGURATION)
+        } else if raw == 125 {
+            .Some(CANON_PLAY_S2C_SYSTEM_CHAT)
+        } else {
+            .None
+        }
+    } else {
+        if raw == 6 {
+            .Some(CANON_PLAY_C2S_CHAT_ACK)
+        } else if raw == 7 {
+            .Some(CANON_PLAY_C2S_CHAT_COMMAND)
+        } else if raw == 8 {
+            .Some(CANON_PLAY_C2S_CHAT_COMMAND_SIGNED)
+        } else if raw == 9 {
+            .Some(CANON_PLAY_C2S_CHAT)
+        } else if raw == 10 {
+            .Some(CANON_PLAY_C2S_CHAT_SESSION_UPDATE)
+        } else if raw == 15 {
+            .Some(CANON_PLAY_C2S_COMMAND_SUGGESTION)
+        } else if raw == 16 {
+            .Some(CANON_PLAY_C2S_CONFIGURATION_ACK)
+        } else if raw == 22 {
+            .Some(CANON_PLAY_C2S_CUSTOM_PAYLOAD)
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn fallback_login_raw(clientbound: bool, ver: i32, canon: u16) -> Option<i32> {
+    if clientbound {
+        if canon == CANON_LOGIN_S2C_APPLY_OPTIONS {
+            .Some(6)
+        } else if canon == CANON_LOGIN_S2C_COOKIE_REQUEST {
+            .Some(5)
+        } else if canon == CANON_LOGIN_S2C_CUSTOM_QUERY {
+            .Some(4)
+        } else if canon == CANON_LOGIN_S2C_HELLO || canon == CANON_LOGIN_S2C_KEY {
+            .Some(1)
+        } else if canon == CANON_LOGIN_S2C_LOGIN_COMPRESSION || canon == CANON_LOGIN_S2C_SETUP_COMPRESSION {
+            .Some(3)
+        } else if canon == CANON_LOGIN_S2C_DISCONNECT {
+            .Some(0)
+        } else if canon == CANON_LOGIN_S2C_FINISHED {
+            .Some(2)
+        } else {
+            .None
+        }
+    } else {
+        if canon == CANON_LOGIN_C2S_COOKIE_RESPONSE {
+            .Some(4)
+        } else if canon == CANON_LOGIN_C2S_CUSTOM_QUERY_ANSWER {
+            .Some(2)
+        } else if canon == CANON_LOGIN_C2S_HELLO {
+            .Some(0)
+        } else if canon == CANON_LOGIN_C2S_KEY {
+            .Some(1)
+        } else if canon == CANON_LOGIN_C2S_ACK {
+            .Some(3)
+        } else if canon == CANON_LOGIN_C2S_OPTIONS_APPLIED {
+            .Some(5)
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn fallback_login_canon(clientbound: bool, ver: i32, raw: i32) -> Option<u16> {
+    if clientbound {
+        if raw == 6 {
+            .Some(CANON_LOGIN_S2C_APPLY_OPTIONS)
+        } else if raw == 5 {
+            .Some(CANON_LOGIN_S2C_COOKIE_REQUEST)
+        } else if raw == 4 {
+            .Some(CANON_LOGIN_S2C_CUSTOM_QUERY)
+        } else if raw == 1 {
+            if ver >= 778 {
+                .Some(CANON_LOGIN_S2C_KEY)
+            } else {
+                .Some(CANON_LOGIN_S2C_HELLO)
+            }
+        } else if raw == 3 {
+            if ver >= 778 {
+                .Some(CANON_LOGIN_S2C_SETUP_COMPRESSION)
+            } else {
+                .Some(CANON_LOGIN_S2C_LOGIN_COMPRESSION)
+            }
+        } else if raw == 0 {
+            .Some(CANON_LOGIN_S2C_DISCONNECT)
+        } else if raw == 2 {
+            .Some(CANON_LOGIN_S2C_FINISHED)
+        } else {
+            .None
+        }
+    } else {
+        if raw == 4 {
+            .Some(CANON_LOGIN_C2S_COOKIE_RESPONSE)
+        } else if raw == 2 {
+            .Some(CANON_LOGIN_C2S_CUSTOM_QUERY_ANSWER)
+        } else if raw == 0 {
+            .Some(CANON_LOGIN_C2S_HELLO)
+        } else if raw == 1 {
+            .Some(CANON_LOGIN_C2S_KEY)
+        } else if raw == 3 {
+            .Some(CANON_LOGIN_C2S_ACK)
+        } else if raw == 5 {
+            .Some(CANON_LOGIN_C2S_OPTIONS_APPLIED)
+        } else {
+            .None
+        }
+    }
+}
+
+pub fn raw_to_canon_id(state: ServerState, phase: u8, clientbound: bool, ver: i32, raw_id: i32) -> Option<u16> {
+    if raw_id < 0 {
+        return .None
+    }
+    match state.maps {
+        .Some(m) => m.raw_to_canon(phase, clientbound, ver.to_u32(), raw_id),
+        .None => {
+            if phase == 0u8 {
+                if ver >= 779 {
+                    .Some(raw_id.to_u16())
+                } else {
+                    fallback_login_canon(clientbound, ver, raw_id)
+                }
+            } else if ver >= 779 {
+                .Some(raw_id.to_u16())
+            } else if ver == 778 {
+                fallback_778_canon(phase, clientbound, raw_id)
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+pub fn canon_to_raw_id(state: ServerState, phase: u8, clientbound: bool, ver: i32, canon: u16) -> Option<i32> {
+    match state.maps {
+        .Some(m) => m.canon_to_raw(phase, clientbound, ver.to_u32(), canon),
+        .None => {
+            if phase == 0u8 {
+                if ver >= 779 {
+                    .Some(canon.to_i32())
+                } else {
+                    fallback_login_raw(clientbound, ver, canon)
+                }
+            } else if ver >= 779 {
+                .Some(canon.to_i32())
+            } else if ver == 778 {
+                fallback_778_raw(phase, clientbound, canon)
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+pub fn packet_is(state: ServerState, phase: u8, clientbound: bool, ver: i32, raw_id: i32, canon: u16) -> bool {
+    match raw_to_canon_id(state, phase, clientbound, ver, raw_id) {
+        .Some(c) => c == canon,
+        .None => false,
+    }
+}

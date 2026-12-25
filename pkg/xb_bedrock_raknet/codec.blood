@@ -1,0 +1,570 @@
+/// RakNet v11 offline/online wire codec used by the Bedrock transport.
+namespace xb_bedrock_raknet
+
+pub const RAKNET_PROTOCOL_VERSION: u8 = 11
+pub const RAKNET_MAGIC: [u8; 16] = [
+    0x00u8, 0xFFu8, 0xFFu8, 0x00u8, 0xFEu8, 0xFEu8, 0xFEu8, 0xFEu8,
+    0xFDu8, 0xFDu8, 0xFDu8, 0xFDu8, 0x12u8, 0x34u8, 0x56u8, 0x78u8,
+]
+
+pub const ID_CONNECTED_PING: u8 = 0x00
+pub const ID_UNCONNECTED_PING: u8 = 0x01
+pub const ID_UNCONNECTED_PING_OPEN: u8 = 0x02
+pub const ID_CONNECTED_PONG: u8 = 0x03
+pub const ID_OPEN_CONNECTION_REQUEST_1: u8 = 0x05
+pub const ID_OPEN_CONNECTION_REPLY_1: u8 = 0x06
+pub const ID_OPEN_CONNECTION_REQUEST_2: u8 = 0x07
+pub const ID_OPEN_CONNECTION_REPLY_2: u8 = 0x08
+pub const ID_CONNECTION_REQUEST: u8 = 0x09
+pub const ID_CONNECTION_REQUEST_ACCEPTED: u8 = 0x10
+pub const ID_NEW_INCOMING_CONNECTION: u8 = 0x13
+pub const ID_DISCONNECTION_NOTIFICATION: u8 = 0x15
+pub const ID_INCOMPATIBLE_PROTOCOL_VERSION: u8 = 0x19
+pub const ID_UNCONNECTED_PONG: u8 = 0x1C
+pub const ID_NACK: u8 = 0xA0
+pub const ID_ACK: u8 = 0xC0
+
+pub const MAX_FRAME_PAYLOAD_BYTES: u64 = 8191
+pub const MAX_FRAMES_PER_SET: u64 = 128
+pub const MAX_ACK_RANGES: u64 = 4096
+pub const MAX_SEQ_RANGE_SPAN: u32 = 4096
+
+@derive(Copy, Eq, Show)
+pub enum Reliability {
+    Unreliable
+    UnreliableSequenced
+    Reliable
+    ReliableOrdered
+    ReliableSequenced
+    UnreliableWithAck
+    ReliableWithAck
+    ReliableOrderedWithAck
+}
+
+pub fn reliability_from_u8(v: u8) -> Reliability {
+    match v & 0x07u8 {
+        0u8 => .Unreliable,
+        1u8 => .UnreliableSequenced,
+        2u8 => .Reliable,
+        3u8 => .ReliableOrdered,
+        4u8 => .ReliableSequenced,
+        5u8 => .UnreliableWithAck,
+        6u8 => .ReliableWithAck,
+        _ => .ReliableOrderedWithAck,
+    }
+}
+
+pub fn reliability_to_u8(r: Reliability) -> u8 {
+    match r {
+        .Unreliable => 0u8,
+        .UnreliableSequenced => 1u8,
+        .Reliable => 2u8,
+        .ReliableOrdered => 3u8,
+        .ReliableSequenced => 4u8,
+        .UnreliableWithAck => 5u8,
+        .ReliableWithAck => 6u8,
+        .ReliableOrderedWithAck => 7u8,
+    }
+}
+
+pub fn reliability_is_reliable(r: Reliability) -> bool {
+    match r {
+        .Reliable | .ReliableOrdered | .ReliableSequenced
+        | .ReliableWithAck | .ReliableOrderedWithAck => true,
+        _ => false,
+    }
+}
+
+pub fn reliability_is_sequenced(r: Reliability) -> bool {
+    match r {
+        .UnreliableSequenced | .ReliableSequenced => true,
+        _ => false,
+    }
+}
+
+pub fn reliability_is_ordered(r: Reliability) -> bool {
+    match r {
+        .UnreliableSequenced | .ReliableOrdered | .ReliableSequenced
+        | .ReliableOrderedWithAck => true,
+        _ => false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SplitInfo {
+    pub count: u32,
+    pub id: u16,
+    pub index: u32,
+}
+
+pub struct Frame {
+    pub reliability: Reliability
+    pub reliable_index: u32
+    pub has_reliable: bool
+    pub sequenced_index: u32
+    pub has_sequenced: bool
+    pub ordered_index: u32
+    pub has_ordered: bool
+    pub order_channel: u8
+    pub split: Option<SplitInfo>
+    pub payload: Vec<u8>
+}
+
+pub struct FrameSet {
+    pub sequence_number: u32
+    pub frames: Vec<Frame>
+}
+
+@derive(Copy, Eq, Show)
+pub struct SeqRange {
+    pub start: u32
+    pub end: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct OpenRequest2 {
+    pub cookie: Option<u32>
+    pub client_supports_security: bool
+    pub server_addr: std.sys.SocketAddr
+    pub mtu: u16
+    pub client_guid: u64
+}
+
+pub fn read_u24_le(data: [u8], at: u64) -> Option<u32> {
+    if at + 3u64 > data.len() {
+        return .None
+    }
+    .Some(data[at].to_u32()
+        | (data[at + 1u64].to_u32() << 8u32)
+        | (data[at + 2u64].to_u32() << 16u32))
+}
+
+pub fn write_u24_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+}
+
+pub fn write_raknet_addr(mut out: Vec<u8>, addr: std.sys.SocketAddr) {
+    if addr.is_v4() {
+        out.push(4u8)
+        match addr.ip() {
+            .V4(ip) => {
+                let o = ip.octets()
+                for i in 0..4u64 {
+                    out.push(255u8 ^ o[i])
+                }
+            },
+            _ => {},
+        }
+        out.push_u16_be(addr.port())
+    } else {
+        out.push(6u8)
+        out.push_u16_le(23u16)
+        out.push_u16_be(addr.port())
+        out.push_u32_be(0u32)
+        match addr.ip() {
+            .V6(ip) => {
+                let o = ip.octets()
+                for i in 0..16u64 {
+                    out.push(o[i])
+                }
+            },
+            _ => {},
+        }
+        out.push_u32_be(0u32)
+    }
+}
+
+pub fn read_raknet_addr(data: [u8], at: u64) -> Option<(std.sys.SocketAddr, u64)> {
+    if at >= data.len() {
+        return .None
+    }
+    let ver = data[at]
+    let pos = at + 1u64
+    if ver == 4u8 {
+        if pos + 6u64 > data.len() {
+            return .None
+        }
+        let o0 = 255u8 ^ data[pos]
+        let o1 = 255u8 ^ data[pos + 1u64]
+        let o2 = 255u8 ^ data[pos + 2u64]
+        let o3 = 255u8 ^ data[pos + 3u64]
+        let ip = std.sys.Ipv4Addr.from_octets([o0, o1, o2, o3])
+        let port = (data[pos + 4u64].to_u16() << 8u16) | data[pos + 5u64].to_u16()
+        .Some((std.sys.SocketAddr.v4(ip, port), pos + 6u64))
+    } else if ver == 6u8 {
+        if pos + 28u64 > data.len() {
+            return .None
+        }
+        let port = (data[pos + 2u64].to_u16() << 8u16) | data[pos + 3u64].to_u16()
+        let octets: [u8; 16] = [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ]
+        for i in 0..16u64 {
+            octets[i] = data[pos + 8u64 + i]
+        }
+        let ip = std.sys.Ipv6Addr.from_octets(octets)
+        .Some((std.sys.SocketAddr.v6(ip, port), pos + 28u64))
+    } else {
+        .None
+    }
+}
+
+pub fn encode_unconnected_pong(ping_time: i64, server_guid: u64, motd: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(35u64 + motd.len())
+    out.push(ID_UNCONNECTED_PONG)
+    out.push_u64_be(ping_time.cast_unsigned())
+    out.push_u64_be(server_guid)
+    out.push_bytes(RAKNET_MAGIC)
+    out.push_u16_be(motd.len().to_u16())
+    out.push_str(motd)
+    out
+}
+
+pub fn encode_open_connection_reply_1(server_guid: u64, mtu: u16) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(28u64)
+    out.push(ID_OPEN_CONNECTION_REPLY_1)
+    out.push_bytes(RAKNET_MAGIC)
+    out.push_u64_be(server_guid)
+    out.push(0u8)
+    out.push_u16_be(mtu)
+    out
+}
+
+pub fn encode_open_connection_reply_1_with_cookie(
+    server_guid: u64,
+    cookie: u32,
+    mtu: u16,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    out.push(ID_OPEN_CONNECTION_REPLY_1)
+    out.push_bytes(RAKNET_MAGIC)
+    out.push_u64_be(server_guid)
+    out.push(1u8)
+    out.push_u32_be(cookie)
+    out.push_u16_be(mtu)
+    out
+}
+
+pub fn decode_open_connection_request_2(
+    data: [u8],
+    has_security: bool,
+) -> Option<OpenRequest2> {
+    if data.len() < 27u64 || data[0] != ID_OPEN_CONNECTION_REQUEST_2 {
+        return .None
+    }
+    if data[1] != RAKNET_MAGIC[0] {
+        return .None
+    }
+    for i in 0..16u64 {
+        if data[1u64 + i] != RAKNET_MAGIC[i] {
+            return .None
+        }
+    }
+    let pos: u64 = 17u64
+    let cookie: Option<u32> = .None
+    let sec = false
+    if has_security {
+        if data.len() < pos + 5u64 {
+            return .None
+        }
+        cookie = .Some((data[pos].to_u32() << 24u32)
+            | (data[pos + 1u64].to_u32() << 16u32)
+            | (data[pos + 2u64].to_u32() << 8u32)
+            | data[pos + 3u64].to_u32())
+        sec = data[pos + 4u64] != 0u8
+        pos += 5u64
+    }
+    let addr_opt = read_raknet_addr(data, pos)
+    let .Some((addr, next)) = addr_opt else { return .None }
+    pos = next
+    if data.len() < pos + 10u64 {
+        return .None
+    }
+    let mtu = (data[pos].to_u16() << 8u16) | data[pos + 1u64].to_u16()
+    let guid: u64 = 0u64
+    for i in 0..8u64 {
+        guid = (guid << 8u64) | data[pos + 2u64 + i].to_u64()
+    }
+    .Some(OpenRequest2 {
+        cookie: cookie,
+        client_supports_security: sec,
+        server_addr: addr,
+        mtu: mtu,
+        client_guid: guid,
+    })
+}
+
+pub fn encode_open_connection_reply_2(
+    server_guid: u64,
+    client_addr: std.sys.SocketAddr,
+    mtu: u16,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(48u64)
+    out.push(ID_OPEN_CONNECTION_REPLY_2)
+    out.push_bytes(RAKNET_MAGIC)
+    out.push_u64_be(server_guid)
+    write_raknet_addr(mut out, client_addr)
+    out.push_u16_be(mtu)
+    out.push(0u8)
+    out
+}
+
+pub fn encode_incompatible_protocol(server_guid: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(26u64)
+    out.push(ID_INCOMPATIBLE_PROTOCOL_VERSION)
+    out.push(RAKNET_PROTOCOL_VERSION)
+    out.push_bytes(RAKNET_MAGIC)
+    out.push_u64_be(server_guid)
+    out
+}
+
+pub fn encode_connection_request_accepted(
+    client_addr: std.sys.SocketAddr,
+    request_time: i64,
+    reply_time: i64,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(170u64)
+    out.push(ID_CONNECTION_REQUEST_ACCEPTED)
+    write_raknet_addr(mut out, client_addr)
+    out.push_u16_be(0u16)
+    let zero = std.sys.SocketAddr.unspecified(0u16)
+    for _ in 0..20u64 {
+        write_raknet_addr(mut out, zero)
+    }
+    out.push_u64_be(request_time.cast_unsigned())
+    out.push_u64_be(reply_time.cast_unsigned())
+    out
+}
+
+pub fn encode_connected_pong(ping_time: i64, pong_time: i64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(17u64)
+    out.push(ID_CONNECTED_PONG)
+    out.push_u64_be(ping_time.cast_unsigned())
+    out.push_u64_be(pong_time.cast_unsigned())
+    out
+}
+
+pub fn encode_frame_set(fs: FrameSet) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    out.push(0x84u8)
+    write_u24_le(mut out, fs.sequence_number)
+    for i in 0..fs.frames.len() {
+        let f = fs.frames[i]
+        if f.payload.len() > MAX_FRAME_PAYLOAD_BYTES {
+            return .None
+        }
+        let flags: u8 = reliability_to_u8(f.reliability) << 5u8
+        if f.split is .Some(_) {
+            flags |= 0x10u8
+        }
+        out.push(flags)
+        let bits = f.payload.len() * 8u64
+        out.push_u16_be(bits.to_u16())
+        if reliability_is_reliable(f.reliability) {
+            write_u24_le(mut out, f.reliable_index)
+        }
+        if reliability_is_sequenced(f.reliability) {
+            write_u24_le(mut out, f.sequenced_index)
+        }
+        if reliability_is_ordered(f.reliability) {
+            write_u24_le(mut out, f.ordered_index)
+            out.push(f.order_channel)
+        }
+        if f.split is .Some(sp) {
+            out.push_u32_be(sp.count)
+            out.push_u16_be(sp.id)
+            out.push_u32_be(sp.index)
+        }
+        out.push_bytes(f.payload.view_of())
+    }
+    .Some(out)
+}
+
+/// Rewrite the 24-bit datagram sequence number in an encoded frame set.
+/// Retransmissions reuse the same reliable/ordered frames under a fresh
+/// datagram sequence, matching the reference RakNet implementation.
+pub fn set_datagram_sequence(mut wire: Vec<u8>, seq: u32) {
+    if wire.len() < 4u64 {
+        return
+    }
+    wire[1] = (seq & 0xFFu32).to_u8()
+    wire[2] = ((seq >> 8u32) & 0xFFu32).to_u8()
+    wire[3] = ((seq >> 16u32) & 0xFFu32).to_u8()
+}
+
+pub fn decode_frame_set(data: [u8]) -> Option<FrameSet> {
+    if data.len() < 4u64 || (data[0] & 0x80u8) == 0u8 {
+        return .None
+    }
+    let seq_opt = read_u24_le(data, 1u64)
+    let .Some(seq) = seq_opt else { return .None }
+    let pos: u64 = 4u64
+    let frames: Vec<Frame> = Vec.new()
+    while pos < data.len() {
+        if data.len() - pos < 3u64 {
+            return .None
+        }
+        let flags = data[pos]
+        let rel = reliability_from_u8(flags >> 5u8)
+        let is_split = (flags & 0x10u8) != 0u8
+        let bit_len = (data[pos + 1u64].to_u64() << 8u64) | data[pos + 2u64].to_u64()
+        let byte_len = (bit_len + 7u64) / 8u64
+        pos += 3u64
+
+        let reliable_index: u32 = 0u32
+        let has_reliable = false
+        if reliability_is_reliable(rel) {
+            let ri_opt = read_u24_le(data, pos)
+            let .Some(ri) = ri_opt else { return .None }
+            reliable_index = ri
+            has_reliable = true
+            pos += 3u64
+        }
+        let sequenced_index: u32 = 0u32
+        let has_sequenced = false
+        if reliability_is_sequenced(rel) {
+            let si_opt = read_u24_le(data, pos)
+            let .Some(si) = si_opt else { return .None }
+            sequenced_index = si
+            has_sequenced = true
+            pos += 3u64
+        }
+        let ordered_index: u32 = 0u32
+        let has_ordered = false
+        let order_channel: u8 = 0u8
+        if reliability_is_ordered(rel) {
+            let oi_opt = read_u24_le(data, pos)
+            let .Some(oi) = oi_opt else { return .None }
+            if data.len() < pos + 4u64 {
+                return .None
+            }
+            ordered_index = oi
+            order_channel = data[pos + 3u64]
+            has_ordered = true
+            pos += 4u64
+        }
+        let split: Option<SplitInfo> = .None
+        if is_split {
+            if data.len() < pos + 10u64 {
+                return .None
+            }
+            let count = (data[pos].to_u32() << 24u32)
+                | (data[pos + 1u64].to_u32() << 16u32)
+                | (data[pos + 2u64].to_u32() << 8u32)
+                | data[pos + 3u64].to_u32()
+            let id = (data[pos + 4u64].to_u16() << 8u16) | data[pos + 5u64].to_u16()
+            let index = (data[pos + 6u64].to_u32() << 24u32)
+                | (data[pos + 7u64].to_u32() << 16u32)
+                | (data[pos + 8u64].to_u32() << 8u32)
+                | data[pos + 9u64].to_u32()
+            split = .Some(SplitInfo { count: count, id: id, index: index })
+            pos += 10u64
+        }
+        if data.len() - pos < byte_len {
+            return .None
+        }
+        let payload: Vec<u8> = Vec.with_capacity(byte_len)
+        for i in 0..byte_len {
+            payload.push(data[pos + i])
+        }
+        pos += byte_len
+        frames.push(Frame {
+            reliability: rel,
+            reliable_index: reliable_index,
+            has_reliable: has_reliable,
+            sequenced_index: sequenced_index,
+            has_sequenced: has_sequenced,
+            ordered_index: ordered_index,
+            has_ordered: has_ordered,
+            order_channel: order_channel,
+            split: split,
+            payload: payload,
+        })
+        if frames.len() > MAX_FRAMES_PER_SET {
+            return .None
+        }
+    }
+    .Some(FrameSet { sequence_number: seq, frames: frames })
+}
+
+pub fn encode_ack_or_nack(packet_id: u8, mut seqs: Vec<u32>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(3u64)
+    out.push(packet_id)
+    if seqs.is_empty() {
+        out.push_u16_be(0u16)
+        return out
+    }
+    seqs.sort()
+    let ranges: Vec<SeqRange> = Vec.new()
+    for i in 0..seqs.len() {
+        let s = seqs[i]
+        if i > 0u64 && s == seqs[i - 1u64] {
+            continue
+        }
+        let merged = false
+        if ranges.len() > 0u64 {
+            let li = ranges.len() - 1u64
+            let last = ranges[li]
+            if s == last.end + 1u32 {
+                ranges[li] = SeqRange { start: last.start, end: s }
+                merged = true
+            }
+        }
+        if !merged {
+            ranges.push(SeqRange { start: s, end: s })
+            if ranges.len() > MAX_ACK_RANGES {
+                break
+            }
+        }
+    }
+    out.push_u16_be(ranges.len().to_u16())
+    for i in 0..ranges.len() {
+        let r = ranges[i]
+        if r.start == r.end {
+            out.push(1u8)
+            write_u24_le(mut out, r.start)
+        } else {
+            out.push(0u8)
+            write_u24_le(mut out, r.start)
+            write_u24_le(mut out, r.end)
+        }
+    }
+    out
+}
+
+pub fn decode_ack_or_nack(data: [u8]) -> Option<Vec<SeqRange>> {
+    if data.len() < 3u64 {
+        return .None
+    }
+    let count = ((data[1].to_u64() << 8u64) | data[2].to_u64())
+    if count > MAX_ACK_RANGES {
+        return .None
+    }
+    let out: Vec<SeqRange> = Vec.new()
+    let pos: u64 = 3u64
+    for _ in 0..count {
+        if pos >= data.len() {
+            return .None
+        }
+        let single = data[pos] != 0u8
+        pos += 1u64
+        let s_opt = read_u24_le(data, pos)
+        let .Some(start) = s_opt else { return .None }
+        pos += 3u64
+        if single {
+            out.push(SeqRange { start: start, end: start })
+        } else {
+            let e_opt = read_u24_le(data, pos)
+            let .Some(end) = e_opt else { return .None }
+            pos += 3u64
+            if end < start {
+                return .None
+            }
+            out.push(SeqRange { start: start, end: end })
+        }
+    }
+    .Some(out)
+}

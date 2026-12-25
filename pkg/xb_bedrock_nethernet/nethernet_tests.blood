@@ -1,0 +1,462 @@
+/// Edge-case and integration tests for xb_bedrock_nethernet.
+namespace xb_bedrock_nethernet
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn fill_pattern(n: u64, seed: u8) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        v.push((((i % 251u64) + seed.to_u64()) & 255u64).to_u8())
+    }
+    v
+}
+
+test "nethernet framing segmentation and reassembly" {
+    let empty: Vec<u8> = Vec.new()
+    let empty_segs = segment_message(empty.view_of()) ?? Vec.new()
+    assert empty_segs.len() == 1u64
+    assert empty_segs[0].len() == 1u64 && empty_segs[0][0] == 0u8
+
+    let payload = fill_pattern(25000u64, 7u8)
+    let segs = segment_message(payload.view_of()) ?? Vec.new()
+    assert segs.len() == 3u64
+    assert segs[0][0] == 2u8
+    assert segs[1][0] == 1u8
+    assert segs[2][0] == 0u8
+    assert segs[0].len() == 10001u64
+
+    let r = Reassembler.new()
+    assert r.push(segs[0].view_of()) is .Incomplete
+    assert r.push(segs[1].view_of()) is .Incomplete
+    let done = r.push(segs[2].view_of())
+    match done {
+        .Complete { data } => assert bytes_eq(data.view_of(), payload.view_of()),
+        _ => assert false,
+    }
+
+    // A first segment may start at any remaining count (e.g. rem=1).
+    let r2 = Reassembler.new()
+    match r2.push(segs[1].view_of()) {
+        .Incomplete => {},
+        _ => assert false,
+    }
+
+    // Skipping the rem=1 segment after a valid rem=2 prefix is out of order.
+    let r3 = Reassembler.new()
+    match r3.push(segs[0].view_of()) {
+        .Incomplete => {},
+        _ => assert false,
+    }
+    let bad = r3.push(segs[2].view_of())
+    match bad {
+        .Invalid => {},
+        _ => assert false,
+    }
+    // Invalid ordering resets the reassembler for a fresh message.
+    match r3.push(segs[1].view_of()) {
+        .Incomplete => {},
+        _ => assert false,
+    }
+
+    // A fragment body over the 10,000-byte segment cap is rejected.
+    let over_body = fill_pattern(MAX_SEGMENT_BYTES + 1u64, 9u8)
+    let overlong: Vec<u8> = Vec.with_capacity(MAX_SEGMENT_BYTES + 2u64)
+    overlong.push(0u8)
+    overlong.push_bytes(over_body.view_of())
+    let r4 = Reassembler.new()
+    match r4.push(overlong.view_of()) {
+        .Invalid => {},
+        _ => assert false,
+    }
+
+    let too_big = fill_pattern(MAX_MESSAGE_BYTES + 1u64, 1u8)
+    assert segment_message(too_big.view_of()).is_none()
+}
+
+test "crc32 and crc32c known answers" {
+    let v = bytes_of("123456789")
+    assert crc32_ieee(v.view_of()) == 0xCBF43926u32
+    assert crc32c(v.view_of()) == 0xE3069283u32
+}
+
+priv fn build_stun_request(tx: [u8], username: str, pwd: str) -> Vec<u8> needs { xb_ossl.Ossl } {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    let uname = bytes_of(username)
+    let pad = (4u64 - (uname.len() % 4u64)) % 4u64
+    let attr_len = 4u64 + uname.len() + pad
+    let with_mi = attr_len + 24u64
+    b.push_u16_be(0x0001u16)
+    b.push_u16_be(with_mi.to_u16())
+    b.push_u32_be(0x2112A442u32)
+    b.push_bytes(tx)
+    b.push_u16_be(0x0006u16)
+    b.push_u16_be(uname.len().to_u16())
+    b.push_bytes(uname.view_of())
+    for _ in 0..pad {
+        b.push_byte(0u8)
+    }
+    let adjusted = (b.len() - 20u64 + 24u64).to_u16()
+    b.put_u16_be(2u64, adjusted)
+    let pw = bytes_of(pwd)
+    let mac = hmac_sha1(pw.view_of(), b.view_of())
+    b.push_u16_be(0x0008u16)
+    b.push_u16_be(20u16)
+    b.push_bytes(mac.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "stun binding request and response integrity" {
+    provide { xb_ossl.Ossl } {
+    let tx: Vec<u8> = Vec.with_capacity(12u64)
+    for i in 0..12u64 {
+        tx.push((i + 1u64).to_u8())
+    }
+    let pwd = "testpassword12345678901234"
+    let req = build_stun_request(tx.view_of(), "serverufrag:clientufrag", pwd)
+    assert is_stun_binding_request(req.view_of())
+    assert verify_stun_message_integrity(req.view_of(), pwd)
+    assert !verify_stun_message_integrity(req.view_of(), "wrong-password-0000000000")
+    let parsed_opt = parse_stun_binding_request(req.view_of())
+    let .Some(parsed) = parsed_opt else { assert false; return }
+    assert bytes_eq(parsed.tx_id.view_of(), tx.view_of())
+    let .Some(uname) = parsed.username else { assert false; return }
+    assert uname == "serverufrag:clientufrag"
+
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7F000001u32), 19132u16)
+    let resp = encode_stun_binding_response(tx.view_of(), addr, pwd)
+    let mapped_opt = parse_stun_xor_mapped_address(resp.view_of())
+    let .Some(mapped) = mapped_opt else { assert false; return }
+    assert mapped == addr
+    assert verify_stun_message_integrity(resp.view_of(), pwd)
+    assert !verify_stun_message_integrity(resp.view_of(), "wrong-password-0000000000")
+
+    let v6 = std.sys.Ipv6Addr.from_octets([0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8])
+    let addr6 = std.sys.SocketAddr.v6(v6, 19133u16)
+    let resp6 = encode_stun_binding_response(tx.view_of(), addr6, pwd)
+    let mapped6_opt = parse_stun_xor_mapped_address(resp6.view_of())
+    let .Some(mapped6) = mapped6_opt else { assert false; return }
+    assert mapped6 == addr6
+    }
+}
+
+priv fn sctp_chunk(ctype: u8, flags: u8, value: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64 + value.len())
+    out.push_byte(ctype)
+    out.push_byte(flags)
+    out.push_u16_be((4u64 + value.len()).to_u16())
+    out.push_bytes(value)
+    let pad = (4u64 - ((4u64 + value.len()) % 4u64)) % 4u64
+    for _ in 0..pad {
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn data_chunk(tsn: u32, stream: u16, ssn: u16, ppid: u32, flags: u8, payload: [u8]) -> Vec<u8> {
+    let v = std.bytes.Bytes.with_capacity(16u64 + payload.len())
+    v.push_u32_be(tsn)
+    v.push_u16_be(stream)
+    v.push_u16_be(ssn)
+    v.push_u32_be(ppid)
+    v.push_bytes(payload)
+    sctp_chunk(CT_DATA, flags, v.view_of())
+}
+
+test "sctp handshake dcep data fragmentation sack and integrity" {
+    provide { xb_ossl.Ossl } {
+    let assoc = SctpAssoc.new()
+    let init_v = std.bytes.Bytes.with_capacity(16u64)
+    init_v.push_u32_be(0x11111111u32)
+    init_v.push_u32_be(1048576u32)
+    init_v.push_u16_be(1024u16)
+    init_v.push_u16_be(1024u16)
+    init_v.push_u32_be(100u32)
+    let init_chunk = sctp_chunk(CT_INIT, 0u8, init_v.view_of())
+    let init_pkt = build_packet(5000u16, 5000u16, 0u32, init_chunk.view_of())
+    let ev1 = assoc.on_packet(init_pkt.view_of(), 1000u64)
+    assert ev1.len() == 1u64
+    let server_tag: u32 = 0u32
+    let cookie: Vec<u8> = Vec.with_capacity(16u64)
+    for i in 0..ev1.len() {
+        if ev1[i] is .Packet { data } {
+            let dv = data.view_of()
+            if dv.len() >= 52u64 && dv[12u64] == CT_INIT_ACK {
+                server_tag = std.bytes.load_u32_be(dv, 16u64)
+                assert std.bytes.load_u32_le(dv, 8u64) == crc32c_packet(dv)
+                assert std.bytes.load_u16_be(dv, 34u64) == 20u16
+                cookie.push_bytes(dv[36u64..52u64])
+            }
+        }
+    }
+    assert server_tag != 0u32
+    assert cookie.len() == 16u64
+
+    let echo_chunk = sctp_chunk(CT_COOKIE_ECHO, 0u8, cookie.view_of())
+    let echo_pkt = build_packet(5000u16, 5000u16, server_tag, echo_chunk.view_of())
+    let ev2 = assoc.on_packet(echo_pkt.view_of(), 2000u64)
+    let established = false
+    for i in 0..ev2.len() {
+        if ev2[i] is .Established {
+            established = true
+        }
+    }
+    assert established
+    assert assoc.established
+
+    let label = "ReliableDataChannel"
+    let open_b = std.bytes.Bytes.with_capacity(64u64)
+    open_b.push_byte(0x03u8)
+    open_b.push_byte(0x00u8)
+    open_b.push_u16_be(0u16)
+    open_b.push_u32_be(0u32)
+    open_b.push_u16_be(label.len().to_u16())
+    open_b.push_u16_be(0u16)
+    open_b.push_str(label)
+    let dcep_chunk = data_chunk(100u32, 0u16, 0u16, PPID_DCEP, 0x03u8, open_b.view_of())
+    let dcep_pkt = build_packet(5000u16, 5000u16, server_tag, dcep_chunk.view_of())
+    let ev3 = assoc.on_packet(dcep_pkt.view_of(), 3000u64)
+    let got_dcep = false
+    for i in 0..ev3.len() {
+        if ev3[i] is .Message { stream: s, ppid: p, data: d } {
+            if s == 0u16 && p == PPID_DCEP {
+                got_dcep = true
+                assert d.len() >= 1u64
+            }
+        }
+    }
+    assert got_dcep
+    match assoc.reliable_stream {
+        .Some(rs) => assert rs == 0u16,
+        .None => assert false,
+    }
+
+    let big = fill_pattern(2500u64, 3u8)
+    let first_tsn = assoc.local_tsn
+    let sent_opt = assoc.send_message(0u16, PPID_BINARY, big.view_of(), false, 4000u64)
+    let .Some(packets) = sent_opt else { assert false; return }
+    assert packets.len() == 3u64
+    let rebuilt: Vec<u8> = Vec.with_capacity(2500u64)
+    for i in 0..packets.len() {
+        let pkt = packets[i].clone()
+        assert std.bytes.load_u32_le(pkt.view_of(), 8u64) == crc32c_packet(pkt.view_of())
+        assert pkt[12] == CT_DATA
+        let flags = pkt[13]
+        if i == 0u64 {
+            assert (flags & 0x02u8) != 0u8 && (flags & 0x01u8) == 0u8
+        } else if i == 1u64 {
+            assert (flags & 0x03u8) == 0u8
+        } else {
+            assert (flags & 0x01u8) != 0u8 && (flags & 0x02u8) == 0u8
+        }
+        let tsn = std.bytes.load_u32_be(pkt.view_of(), 16u64)
+        assert tsn == u32_add(first_tsn, i.to_u32())
+        assert std.bytes.load_u32_be(pkt.view_of(), 24u64) == PPID_BINARY
+        let clen = std.bytes.load_u16_be(pkt.view_of(), 14u64).to_u64()
+        let data_end = 12u64 + clen
+        rebuilt.push_bytes(pkt.view_range(28u64, data_end))
+    }
+    assert bytes_eq(rebuilt.view_of(), big.view_of())
+
+    let last_tsn = u32_add(first_tsn, 2u32)
+    let sack_v = std.bytes.Bytes.with_capacity(16u64)
+    sack_v.push_u32_be(last_tsn)
+    sack_v.push_u32_be(1048576u32)
+    sack_v.push_u16_be(0u16)
+    sack_v.push_u16_be(0u16)
+    let sack_chunk = sctp_chunk(CT_SACK, 0u8, sack_v.view_of())
+    let sack_pkt = build_packet(5000u16, 5000u16, server_tag, sack_chunk.view_of())
+    let _ = assoc.on_packet(sack_pkt.view_of(), 5000u64)
+    assert assoc.outstanding.len() == 0u64
+
+    // Corrupting the checksum must drop the packet.
+    let bad = packets[0].clone()
+    bad.items[8] = bad.items[8] ^ 1u8
+    let bad_events = assoc.on_packet(bad.view_of(), 6000u64)
+    assert bad_events.len() == 0u64
+    }
+}
+
+priv fn make_offer(fingerprint: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("v=0\r\no=- 42 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n")
+    b.push_str("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n")
+    b.push_str("c=IN IP4 0.0.0.0\r\n")
+    b.push_str("a=ice-ufrag:test\r\n")
+    b.push_str("a=ice-pwd:testpassword12345678901234\r\n")
+    b.push_str("a=fingerprint:sha-256 ")
+    b.push_str(fingerprint)
+    b.push_str("\r\n")
+    b.push_str("a=setup:actpass\r\n")
+    b.push_str("a=mid:0\r\n")
+    b.push_str("a=sctp-port:5000\r\n")
+    b.push_str("a=candidate:1 1 udp 2122260223 127.0.0.1 50000 typ host\r\n")
+    b.push_str("a=candidate:2 1 udp 2122260223 224.0.0.1 50001 typ host\r\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+test "sdp parse filters candidates and identity rejects forged offers" {
+    provide { xb_ossl.Ossl } {
+    let fp_bytes = fill_pattern(32u64, 0u8)
+    let fp = hex_colon_upper(fp_bytes.view_of())
+    let offer = make_offer(fp)
+    let parsed_opt = parse_sdp_offer(offer, true)
+    let .Some(parsed) = parsed_opt else { assert false; return }
+    assert parsed.remote_ufrag == "test"
+    assert parsed.remote_pwd == "testpassword12345678901234"
+    assert parsed.remote_fingerprint == fp
+    assert parsed.sctp_port == 5000u16
+    assert parsed.candidates.len() == 1u64
+    let parsed2_opt = parse_sdp_offer(offer, false)
+    let .Some(parsed2) = parsed2_opt else { assert false; return }
+    assert parsed2.candidates.len() == 0u64
+
+    // T12 forged identity from run_gameplay_harness.mjs.
+    let forged_assertion = "{\"fingerprints\":\"eyJhbGciOiJFUzM4NCJ9..Zm9yZ2VkX3NpZ25hdHVyZQ\",\"token\":\"eyJhbGciOiJFUzM4NCJ9.eyJjcGsiOiJpbnZhbGlkIn0.Zm9yZ2VkX3Rva2Vu\"}"
+    let ri = std.bytes.Bytes.with_capacity(256u64)
+    ri.push_str("{\"assertion\":\"")
+    ri.push_str(json_escape(forged_assertion))
+    ri.push_str("\",\"idp\":{\"domain\":\"self\",\"protocol\":\"default\"}}")
+    let identity_b64 = b64std(ri.view_of())
+    let forged = std.bytes.Bytes.with_capacity(1024u64)
+    forged.push_str("v=0\r\no=- 42 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n")
+    forged.push_str("a=identity:")
+    forged.push_str(identity_b64)
+    forged.push_str("\r\n")
+    forged.push_str("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n")
+    forged.push_str("c=IN IP4 0.0.0.0\r\n")
+    forged.push_str("a=ice-ufrag:test\r\n")
+    forged.push_str("a=ice-pwd:testpassword12345678901234\r\n")
+    forged.push_str("a=fingerprint:sha-256 ")
+    forged.push_str(fp)
+    forged.push_str("\r\na=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\n")
+    let forged_str = std.bytes.Bytes.into_str_lossy(move forged)
+    let res = verify_sdp_client_identity(forged_str, false, 1000i64, .None)
+    match res {
+        .Err(_) => {},
+        .Ok(_) => assert false,
+    }
+
+    let no_id_res = verify_sdp_client_identity(offer, false, 1000i64, .None)
+    match no_id_res {
+        .Ok(.None) => {},
+        _ => assert false,
+    }
+    let req_res = verify_sdp_client_identity(offer, true, 1000i64, .None)
+    match req_res {
+        .Err(_) => {},
+        .Ok(_) => assert false,
+    }
+    }
+}
+
+test "server sdp answer identity signs and verifies" {
+    provide { xb_ossl.Ossl } {
+    let key = xb_ossl.p384_new()
+    assert key != 0u64
+    let fp_bytes = fill_pattern(32u64, 1u8)
+    let fp = hex_colon_upper(fp_bytes.view_of())
+    let _offer = make_offer(fp)
+    let ips: Vec<str> = Vec.new()
+    ips.push("127.0.0.1")
+    let answer = build_sdp_answer(
+        42u64,
+        "srvufrag",
+        "srvpassword12345678901234",
+        fp,
+        true,
+        ips,
+        19132u16,
+        5000u16,
+    )
+    let signed_opt = sign_sdp_answer_with_identity(key, answer, 1000i64)
+    let .Some(signed) = signed_opt else { assert false; return }
+    assert signed.contains("a=identity:")
+    assert signed.contains("a=setup:passive")
+    let res = verify_sdp_client_identity(signed, false, 1000i64, .None)
+    match res {
+        .Ok(.Some(ident)) => assert ident.cpk_spki_b64.len() > 0u64,
+        _ => assert false,
+    }
+    let tampered = signed.replace("a=fingerprint:sha-256 01:", "a=fingerprint:sha-256 00:")
+    assert tampered != signed
+    let res2 = verify_sdp_client_identity(tampered, false, 1000i64, .None)
+    match res2 {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+    xb_ossl.key_free(key)
+    }
+}
+
+test "http signaling routes reject forged identity and accept valid offer" {
+    provide { xb_ossl.Ossl } {
+    let key = xb_ossl.p384_new()
+    assert key != 0u64
+    let adv: Vec<str> = Vec.new()
+    adv.push("127.0.0.1")
+    let hub = Hub.new(0i32, 19132u16, key, false, true, move adv, 1000u64)
+
+    let empty_body: Vec<u8> = Vec.new()
+    let get_status = HttpHead { method: "GET", path: "/status", content_length: 0u64, chunked: false, expect_continue: false }
+    let r1 = handle_http_request(mut hub, get_status, empty_body.view_of(), 0u32, 1000u64, 1000i64)
+    assert r1.status == "200 OK"
+    assert std.text.from_utf8_lossy(r1.body.view_of()).contains("nethernet")
+
+    let get_join = HttpHead { method: "GET", path: "/v1/join", content_length: 0u64, chunked: false, expect_continue: false }
+    let r2 = handle_http_request(mut hub, get_join, empty_body.view_of(), 0u32, 1000u64, 1000i64)
+    assert r2.status == "200 OK"
+    assert std.text.from_utf8_lossy(r2.body.view_of()).contains("protocol")
+
+    let bad_id = HttpHead { method: "POST", path: "/v1/join/notanumber", content_length: 4u64, chunked: false, expect_continue: false }
+    let body_bad = bytes_of("v=0\n")
+    let r3 = handle_http_request(mut hub, bad_id, body_bad.view_of(), 0u32, 1000u64, 1000i64)
+    assert r3.status == "400 Bad Request"
+
+    let forged_assertion = "{\"fingerprints\":\"eyJhbGciOiJFUzM4NCJ9..Zm9yZ2VkX3NpZ25hdHVyZQ\",\"token\":\"eyJhbGciOiJFUzM4NCJ9.eyJjcGsiOiJpbnZhbGlkIn0.Zm9yZ2VkX3Rva2Vu\"}"
+    let ri = std.bytes.Bytes.with_capacity(256u64)
+    ri.push_str("{\"assertion\":\"")
+    ri.push_str(json_escape(forged_assertion))
+    ri.push_str("\",\"idp\":{\"domain\":\"self\",\"protocol\":\"default\"}}")
+    let identity_b64 = b64std(ri.view_of())
+    let fp_bytes = fill_pattern(32u64, 0u8)
+    let fp = hex_colon_upper(fp_bytes.view_of())
+    let forged = std.bytes.Bytes.with_capacity(1024u64)
+    forged.push_str("v=0\r\no=- 42 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n")
+    forged.push_str("a=identity:")
+    forged.push_str(identity_b64)
+    forged.push_str("\r\n")
+    forged.push_str("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n")
+    forged.push_str("c=IN IP4 0.0.0.0\r\n")
+    forged.push_str("a=ice-ufrag:test\r\n")
+    forged.push_str("a=ice-pwd:testpassword12345678901234\r\n")
+    forged.push_str("a=fingerprint:sha-256 ")
+    forged.push_str(fp)
+    forged.push_str("\r\na=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\n")
+    let forged_body = std.bytes.Bytes.into_vec(move forged)
+    let forged_head = HttpHead { method: "POST", path: "/v1/join/42", content_length: forged_body.len(), chunked: false, expect_continue: false }
+    let r4 = handle_http_request(mut hub, forged_head, forged_body.view_of(), 0u32, 1000u64, 1000i64)
+    assert r4.status == "401 Unauthorized"
+    assert hub.peer_count() == 0u64
+
+    // A valid self-signed ES384 client offer succeeds and produces a signed answer.
+    let client_key = xb_ossl.p384_new()
+    let base_offer = make_offer(fp)
+    let offer_opt = sign_sdp_answer_with_identity(client_key, base_offer, 1000i64)
+    let .Some(valid_offer) = offer_opt else { assert false; return }
+    let valid_body = bytes_of(valid_offer)
+    let valid_head = HttpHead { method: "POST", path: "/v1/join/42", content_length: valid_body.len(), chunked: false, expect_continue: false }
+    let r5 = handle_http_request(mut hub, valid_head, valid_body.view_of(), 0u32, 1000u64, 1000i64)
+    assert r5.status == "200 OK"
+    assert hub.peer_count() == 1u64
+    let answer_str = std.text.from_utf8_lossy(r5.body.view_of())
+    let answer_res = verify_sdp_client_identity(answer_str, false, 1000i64, .None)
+    match answer_res {
+        .Ok(.Some(_)) => {},
+        _ => assert false,
+    }
+    xb_ossl.key_free(client_key)
+    hub.close_all()
+    }
+}

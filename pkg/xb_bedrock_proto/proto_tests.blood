@@ -1,0 +1,697 @@
+/// Edge-case tests for Bedrock wire codecs, VarInt bounds, short/malformed
+/// wire rejection, 2225/2259 compatibility, forms, and skins.
+namespace xb_bedrock_proto
+
+test "varint_bounds_and_short_wire" {
+    let ok32: [u8; 5] = [0xFF, 0xFF, 0xFF, 0xFF, 0x0F]
+    let r32 = Reader.new(ok32)
+    assert (r32.read_var_u32() ?? 0u32) == 4294967295u32
+    assert r32.is_empty()
+
+    let bad32: [u8; 5] = [0xFF, 0xFF, 0xFF, 0xFF, 0x10]
+    let rb32 = Reader.new(bad32)
+    assert rb32.read_var_u32() is .None
+
+    let trunc: [u8; 2] = [0x80, 0x80]
+    let rt = Reader.new(trunc)
+    assert rt.read_var_u32() is .None
+
+    // ZigZag edges.
+    let enc = std.bytes.Bytes.with_capacity(16)
+    push_var_i32(mut enc, 0)
+    push_var_i32(mut enc, -1)
+    push_var_i32(mut enc, 2147483647)
+    push_var_i32(mut enc, -2147483648)
+    let rr = Reader.new(enc.view_of())
+    assert (rr.read_var_i32() ?? 0i32) == 0
+    assert (rr.read_var_i32() ?? 0i32) == -1
+    assert (rr.read_var_i32() ?? 0i32) == 2147483647
+    assert (rr.read_var_i32() ?? 0i32) == -2147483648
+    assert rr.is_empty()
+
+    // VarUInt64 overflow (10th byte must be <= 0x01).
+    let bad64: [u8; 10] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02]
+    let rb64 = Reader.new(bad64)
+    assert rb64.read_var_u64() is .None
+
+    // ByteSlice cap and short input.
+    let short: [u8; 3] = [0x05, 1, 2]
+    let rs = Reader.new(short)
+    assert rs.read_bytes(100u64) is .None
+    let capped: [u8; 4] = [0x05, 1, 2, 3]
+    let rc = Reader.new(capped)
+    assert rc.read_bytes(2u64) is .None
+}
+
+test "network_settings_2225_vs_2259" {
+    let a = network_settings(2225u32)
+    let b = network_settings(2259u32)
+    assert a.len() == 12u64
+    assert b.len() == 13u64
+    // VarUInt packet id 0x8F = [0x8F, 0x01].
+    assert a[0] == 0x8Fu8 && a[1] == 0x01u8
+    assert b[0] == 0x8Fu8 && b[1] == 0x01u8
+    assert b[12] == 1u8 // SCTPRecoveryProfileFast
+}
+
+test "play_status_and_resource_pack_layouts" {
+    let ps = play_status(0)
+    assert ps.len() == 5u64
+    assert ps[0] == 2u8
+    assert ps[1] == 0u8 && ps[4] == 0u8
+    let bad = play_status(-1)
+    assert bad[1] == 0xFFu8 && bad[4] == 0xFFu8
+
+    let info944 = resource_packs_info(944u32)
+    let info2225 = resource_packs_info(2225u32)
+    // 944 writes u16_le count, 2225 writes VarUInt count: one byte shorter.
+    assert info944.len() == info2225.len() + 1u64
+
+    let stack = resource_pack_stack(2259u32)
+    assert stack[0] == 7u8
+    let rr = Reader.new(stack)
+    assert (rr.read_var_u32() ?? 0u32) == 7u32
+    assert (rr.read_u8() ?? 0xFEu8) == 0u8
+    assert (rr.read_var_u32() ?? 1u32) == 0u32
+    let gv = rr.read_string(32u64) ?? ""
+    assert gv == "1.26.70"
+    let gv2225 = default_game_version(2225u32)
+    assert gv2225 == "1.26.66"
+}
+
+test "start_game_2259_wire_contains_empty_nbt_and_coords" {
+    let sg = start_game(2259u32, 42u64, 1.5f32, 65.0f32, -2.5f32)
+    assert sg[0] == 0x0Bu8
+    // Empty network NBT root (TAG_Compound=10, name="", TAG_End=0) must appear.
+    let found_nbt = false
+    for i in 0..(sg.len() - 2u64) {
+        if sg[i] == 10u8 && sg[i + 1] == 0u8 && sg[i + 2] == 0u8 {
+            found_nbt = true
+        }
+    }
+    assert found_nbt
+    let rr = Reader.new(sg)
+    assert (rr.read_var_u32() ?? 0u32) == 11u32
+    assert (rr.read_var_i64() ?? 0i64) == 42i64
+    assert (rr.read_var_u64() ?? 0u64) == 42u64
+    assert (rr.read_var_i32() ?? -1i32) == 0 // gamemode
+    assert (rr.read_f32_le() ?? 0.0f32) == 1.5f32
+    assert (rr.read_f32_le() ?? 0.0f32) == 65.0f32
+    assert (rr.read_f32_le() ?? 0.0f32) == -2.5f32
+
+    // 944 start_game also encodes cleanly and differs in the spawn BlockPos form.
+    let sg944 = start_game(944u32, 7u64, 0.0f32, 64.0f32, 0.0f32)
+    assert sg944[0] == 0x0Bu8
+    assert sg944.len() > 64u64
+}
+
+test "text_packet_roundtrip_and_protocol_variants" {
+    let a = text_packet(2259u32, "hello bedrock")
+    let b = text_packet(2225u32, "hello bedrock")
+    assert a[0] == 9u8
+    assert a.len() == b.len()
+    let av = a.view_of()
+    let (ty, _src, msg) = decode_text(2225u32, av[1..]) ?? (0u8, "", "")
+    assert ty == 6u8
+    assert msg == "hello bedrock"
+    let (ty2, _src2, msg2) = decode_text(2259u32, av[1..]) ?? (0u8, "", "")
+    assert ty2 == 6u8
+    assert msg2 == "hello bedrock"
+    // Empty message must not emit a zero-length string (Bedrock rejects it).
+    let e = text_packet(2259u32, "")
+    let ev = e.view_of()
+    let (_ty3, _s3, m3) = decode_text(2259u32, ev[1..]) ?? (0u8, "", "")
+    assert m3 == " "
+
+    // Translation text type with queue flag differs between 2225 and 2259.
+    let out = std.bytes.Bytes.with_capacity(64)
+    push_var_u32(mut out, PKT_TEXT)
+    out.push_byte(0u8)
+    out.push_byte(2u8)
+    out.push_byte(2u8)
+    push_string(mut out, "greeting")
+    push_var_u32(mut out, 0u32)
+    let body2225 = out.view_of()
+    let (t1, _s1, m1) = decode_text(2225u32, body2225[1..]) ?? (0u8, "", "")
+    assert t1 == 2u8 && m1 == "greeting"
+    assert decode_text(2259u32, body2225[1..]) is .None
+}
+
+test "level_chunk_move_player_and_decoders" {
+    let payload: [u8; 4] = [1, 2, 3, 4]
+    let lc = level_chunk(3, -4, 24u32, payload)
+    let rr = Reader.new(lc)
+    assert (rr.read_var_u32() ?? 0u32) == PKT_LEVEL_CHUNK
+    assert (rr.read_var_i32() ?? 0i32) == 3
+    assert (rr.read_var_i32() ?? 0i32) == -4
+    assert (rr.read_var_i32() ?? -1i32) == 0
+    assert (rr.read_var_u32() ?? 0u32) == 24u32
+    assert (rr.read_bool() ?? true) == false // sub_chunk_limit
+    assert (rr.read_bool() ?? true) == false // cache_enabled
+    assert (rr.read_var_u32() ?? 1u32) == 0u32 // blob_hashes
+    let .Some(data) = rr.read_bytes(64u64) else { assert false; return }
+    assert data.len() == 4u64 && data[0] == 1u8 && data[3] == 4u8
+    assert (rr.read_bool() ?? true) == false // client_biome_update
+    assert rr.is_empty()
+
+    let mp = move_player(99u64, 1.0f32, 2.0f32, 3.0f32, 90.0f32, 45.0f32, true)
+    let mr = Reader.new(mp)
+    assert (mr.read_var_u32() ?? 0u32) == PKT_MOVE_PLAYER
+    assert (mr.read_var_u64() ?? 0u64) == 99u64
+    assert (mr.read_f32_le() ?? 0.0f32) == 1.0f32
+    assert (mr.read_f32_le() ?? 0.0f32) == 2.0f32
+    assert (mr.read_f32_le() ?? 0.0f32) == 3.0f32
+    assert (mr.read_f32_le() ?? 0.0f32) == 45.0f32 // pitch
+    assert (mr.read_f32_le() ?? 0.0f32) == 90.0f32 // yaw
+    assert (mr.read_f32_le() ?? 0.0f32) == 90.0f32 // head yaw
+    assert (mr.read_u8() ?? 0xFFu8) == 0u8 // normal
+    assert (mr.read_bool() ?? false) == true
+    assert (mr.read_var_u64() ?? 1u64) == 0u64 // riding
+    assert (mr.read_bool() ?? true) == false // teleport data
+    assert (mr.read_var_u64() ?? 1u64) == 0u64 // tick
+
+    let req = [0x00u8, 0x00u8, 0x08u8, 0xD1u8] // 2257
+    assert (decode_request_network_settings(req) ?? 0u32) == 2257u32
+    let neg = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    assert decode_request_network_settings(neg) is .None
+    assert decode_request_network_settings([0u8, 1u8]) is .None
+    assert decode_request_network_settings([0u8, 0u8, 8u8, 0xD1u8, 0u8]) is .None
+
+    let short_login: [u8; 3] = [0, 0, 8]
+    assert decode_login(short_login) is .None
+    let short_chat: [u8; 2] = [0x01, 0x02]
+    assert decode_chat_v2259(short_chat) is .None
+    assert decode_network_stack_latency([0u8; 4]) is .None
+}
+
+fn login_fixture(protocol: u32, chain: str, cd: str) -> Vec<u8> {
+    let inner = std.bytes.Bytes.with_capacity(chain.len() + cd.len() + 16u64)
+    inner.push_u32_le(chain.len().to_u32())
+    inner.push_str(chain)
+    inner.push_u32_le(cd.len().to_u32())
+    inner.push_str(cd)
+    let out = std.bytes.Bytes.with_capacity(inner.len() + 16u64)
+    out.push_u32_be(protocol)
+    push_bytes(mut out, inner.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "login_fixed_le_lengths_and_rejection" {
+    let chain_text = "{\"chain\":[]}"
+    let body = login_fixture(2259u32, chain_text, "a.b.c")
+    let (pv, chain, cd) = decode_login(body.view_of()) ?? (0u32, "", "")
+    assert pv == 2259u32
+    assert chain == chain_text
+    assert cd == "a.b.c"
+
+    // Outer protocol only / truncated payload rejected.
+    let short: [u8; 4] = [0u8, 0u8, 8u8, 0xD1u8]
+    assert decode_login(short) is .None
+
+    // Zero chain length rejected.
+    let inner0 = std.bytes.Bytes.with_capacity(32u64)
+    inner0.push_u32_le(0u32)
+    inner0.push_u32_le(3u32)
+    inner0.push_str("a.b")
+    let body0 = std.bytes.Bytes.with_capacity(64u64)
+    body0.push_u32_be(2259u32)
+    push_bytes(mut body0, inner0.view_of())
+    assert decode_login(body0.view_of()) is .None
+
+    // Trailing inner byte rejected.
+    let inner_trail = std.bytes.Bytes.with_capacity(32u64)
+    inner_trail.push_u32_le(1u32)
+    inner_trail.push_str("x")
+    inner_trail.push_u32_le(1u32)
+    inner_trail.push_str("y")
+    inner_trail.push_byte(0u8)
+    let body_trail = std.bytes.Bytes.with_capacity(64u64)
+    body_trail.push_u32_be(2259u32)
+    push_bytes(mut body_trail, inner_trail.view_of())
+    assert decode_login(body_trail.view_of()) is .None
+
+    // Old varint-length inner layout is rejected (fixed LE i32 required).
+    let inner_varint = std.bytes.Bytes.with_capacity(32u64)
+    push_var_u32(mut inner_varint, 1u32)
+    inner_varint.push_str("x")
+    push_var_u32(mut inner_varint, 1u32)
+    inner_varint.push_str("y")
+    let body_varint = std.bytes.Bytes.with_capacity(64u64)
+    body_varint.push_u32_be(2259u32)
+    push_bytes(mut body_varint, inner_varint.view_of())
+    assert decode_login(body_varint.view_of()) is .None
+
+    // Outer trailing byte rejected.
+    let body_extra = login_fixture(2259u32, chain_text, "a.b.c")
+    body_extra.push(0u8)
+    assert decode_login(body_extra.view_of()) is .None
+}
+
+test "resource_pack_response_modern_and_legacy" {
+    let m2 = std.bytes.Bytes.with_capacity(32u64)
+    push_var_u32(mut m2, 2u32)
+    push_string(mut m2, "downloadingfinished")
+    assert (decode_resource_pack_client_response(2225u32, m2.view_of()) ?? 99u32) == 2u32
+    assert (decode_resource_pack_client_response(2259u32, m2.view_of()) ?? 99u32) == 2u32
+
+    let m3 = std.bytes.Bytes.with_capacity(32u64)
+    push_var_u32(mut m3, 3u32)
+    push_string(mut m3, "resourcepackstackfinished")
+    assert (decode_resource_pack_client_response(2259u32, m3.view_of()) ?? 99u32) == 3u32
+
+    let m0 = std.bytes.Bytes.with_capacity(16u64)
+    push_var_u32(mut m0, 0u32)
+    push_string(mut m0, "cancel")
+    assert (decode_resource_pack_client_response(2225u32, m0.view_of()) ?? 99u32) == 0u32
+
+    let m1 = std.bytes.Bytes.with_capacity(32u64)
+    push_var_u32(mut m1, 1u32)
+    push_string(mut m1, "downloading")
+    push_var_u32(mut m1, 0u32)
+    assert (decode_resource_pack_client_response(2225u32, m1.view_of()) ?? 99u32) == 1u32
+    let m1p = std.bytes.Bytes.with_capacity(64u64)
+    push_var_u32(mut m1p, 1u32)
+    push_string(mut m1p, "downloading")
+    push_var_u32(mut m1p, 1u32)
+    push_string(mut m1p, "uuid_1.0.0")
+    assert (decode_resource_pack_client_response(2225u32, m1p.view_of()) ?? 99u32) == 1u32
+
+    // Enum name must match status; body must be complete.
+    let bad_name = std.bytes.Bytes.with_capacity(32u64)
+    push_var_u32(mut bad_name, 2u32)
+    push_string(mut bad_name, "cancel")
+    assert decode_resource_pack_client_response(2225u32, bad_name.view_of()) is .None
+    let missing_name = std.bytes.Bytes.with_capacity(8u64)
+    push_var_u32(mut missing_name, 2u32)
+    assert decode_resource_pack_client_response(2225u32, missing_name.view_of()) is .None
+    let bad_status = std.bytes.Bytes.with_capacity(16u64)
+    push_var_u32(mut bad_status, 4u32)
+    push_string(mut bad_status, "cancel")
+    assert decode_resource_pack_client_response(2225u32, bad_status.view_of()) is .None
+    let trailing = std.bytes.Bytes.with_capacity(32u64)
+    push_var_u32(mut trailing, 2u32)
+    push_string(mut trailing, "downloadingfinished")
+    trailing.push_byte(0u8)
+    assert decode_resource_pack_client_response(2225u32, trailing.view_of()) is .None
+    let too_many = std.bytes.Bytes.with_capacity(32u64)
+    push_var_u32(mut too_many, 1u32)
+    push_string(mut too_many, "downloading")
+    push_var_u32(mut too_many, 65u32)
+    assert decode_resource_pack_client_response(2225u32, too_many.view_of()) is .None
+
+    // Legacy 944: 1/2/3/4 normalize to 0/1/2/3.
+    let l1: [u8; 3] = [1u8, 0u8, 0u8]
+    assert (decode_resource_pack_client_response(944u32, l1) ?? 99u32) == 0u32
+    let l2: [u8; 3] = [2u8, 0u8, 0u8]
+    assert (decode_resource_pack_client_response(944u32, l2) ?? 99u32) == 1u32
+    let l3: [u8; 3] = [3u8, 0u8, 0u8]
+    assert (decode_resource_pack_client_response(944u32, l3) ?? 99u32) == 2u32
+    let l4: [u8; 3] = [4u8, 0u8, 0u8]
+    assert (decode_resource_pack_client_response(944u32, l4) ?? 99u32) == 3u32
+    let l1_short: [u8; 1] = [1u8]
+    assert (decode_resource_pack_client_response(944u32, l1_short) ?? 99u32) == 0u32
+    let l0: [u8; 3] = [0u8, 0u8, 0u8]
+    assert decode_resource_pack_client_response(944u32, l0) is .None
+    let l5: [u8; 3] = [5u8, 0u8, 0u8]
+    assert decode_resource_pack_client_response(944u32, l5) is .None
+    let l_trunc: [u8; 2] = [1u8, 0u8]
+    assert decode_resource_pack_client_response(944u32, l_trunc) is .None
+}
+
+test "client_cache_status_decode" {
+    let .Some(enabled) = decode_client_cache_status([1u8]) else { assert false; return }
+    assert enabled
+    let .Some(disabled) = decode_client_cache_status([0u8]) else { assert false; return }
+    assert !disabled
+    assert decode_client_cache_status([1u8, 0u8]) is .None
+    assert decode_client_cache_status([]) is .None
+}
+
+fn start_game_permission_byte(sg: [u8]) -> Option<u8> {
+    let r = Reader.new(sg)
+    let _ = r.read_var_u32()?
+    let _ = r.read_var_i64()?
+    let _ = r.read_var_u64()?
+    let _ = r.read_var_i32()?
+    let _ = r.read_f32_le()?
+    let _ = r.read_f32_le()?
+    let _ = r.read_f32_le()?
+    let _ = r.read_f32_le()?
+    let _ = r.read_f32_le()?
+    let _ = r.read_u64_le()?
+    let _ = r.read_i16_le()?
+    let _ = r.read_string(64u64)?
+    let _ = r.read_var_i32()?
+    let _ = r.read_var_i32()?
+    let _ = r.read_var_i32()?
+    let _ = r.read_bool()?
+    let _ = r.read_var_i32()?
+    let _ = r.read_var_i32()?
+    let _ = r.read_var_i32()?
+    let _ = r.read_var_i32()?
+    let _ = r.read_bool()?
+    let _ = r.read_var_i32()?
+    let _ = r.read_bool()?
+    let _ = r.read_bool()?
+    let _ = r.read_u8()?
+    let _ = r.read_var_i32()?
+    let _ = r.read_var_u32()?
+    let _ = r.read_bool()?
+    let _ = r.read_string(64u64)?
+    let _ = r.read_f32_le()?
+    let _ = r.read_f32_le()?
+    let _ = r.read_bool()?
+    let _ = r.read_bool()?
+    let _ = r.read_bool()?
+    let _ = r.read_var_i32()?
+    let _ = r.read_var_i32()?
+    let _ = r.read_bool()?
+    let _ = r.read_bool()?
+    let rule_count = r.read_var_u32()?
+    for _ in 0..rule_count.to_u64() {
+        let _ = r.read_string(64u64)?
+        let _ = r.read_bool()?
+        let ty = r.read_var_u32()?
+        if ty == 1u32 {
+            let _ = r.read_bool()?
+        } else if ty == 2u32 {
+            let _ = r.read_u32_le()?
+        } else if ty == 3u32 {
+            let _ = r.read_f32_le()?
+        }
+    }
+    let _ = r.read_u32_le()?
+    let _ = r.read_bool()?
+    let _ = r.read_bool()?
+    let _ = r.read_bool()?
+    r.read_u8()
+}
+
+test "start_game_full_params_and_permission" {
+    let sg = start_game_full(2259u32, 42u64, 1.5f32, 65.0f32, -2.5f32, 30.0f32, 90.0f32, 1, 2, 2)
+    let r = Reader.new(sg.view_of())
+    assert (r.read_var_u32() ?? 0u32) == PKT_START_GAME
+    assert (r.read_var_i64() ?? 0i64) == 42i64
+    assert (r.read_var_u64() ?? 0u64) == 42u64
+    assert (r.read_var_i32() ?? -1i32) == 1 // gamemode
+    assert (r.read_f32_le() ?? 0.0f32) == 1.5f32
+    assert (r.read_f32_le() ?? 0.0f32) == 65.0f32
+    assert (r.read_f32_le() ?? 0.0f32) == -2.5f32
+    assert (r.read_f32_le() ?? 0.0f32) == 30.0f32 // pitch
+    assert (r.read_f32_le() ?? 0.0f32) == 90.0f32 // yaw
+    assert (start_game_permission_byte(sg.view_of()) ?? 0u8) == 1u8
+    let sg_dim = start_game_full(2259u32, 42u64, 0.0f32, 64.0f32, 0.0f32, 0.0f32, 0.0f32, 0, 1, 2)
+    let rd = Reader.new(sg_dim.view_of())
+    let _ = rd.read_var_u32() ?? 0u32
+    let _ = rd.read_var_i64() ?? 0i64
+    let _ = rd.read_var_u64() ?? 0u64
+    let _ = rd.read_var_i32() ?? -1i32
+    let _ = rd.read_f32_le() ?? 0.0f32
+    let _ = rd.read_f32_le() ?? 0.0f32
+    let _ = rd.read_f32_le() ?? 0.0f32
+    let _ = rd.read_f32_le() ?? 0.0f32
+    let _ = rd.read_f32_le() ?? 0.0f32
+    let _ = rd.read_u64_le() ?? 0u64
+    let _ = rd.read_i16_le() ?? 0i16
+    let _ = rd.read_string(64u64) ?? ""
+    assert (rd.read_var_i32() ?? -1i32) == 1
+}
+
+test "forms_json_and_response_decode" {
+    let sf = simple_form_json("Menu", "Pick one", ["Play", "Quit"])
+    assert sf == "{\"type\":\"form\",\"title\":\"Menu\",\"content\":\"Pick one\",\"buttons\":[{\"text\":\"Play\"},{\"text\":\"Quit\"}]}"
+    let mf = modal_form_json("Confirm", "Sure?", "Yes", "No")
+    assert mf == "{\"type\":\"modal\",\"title\":\"Confirm\",\"content\":\"Sure?\",\"button1\":\"Yes\",\"button2\":\"No\"}"
+    let cf = custom_form_json("Prefs", [custom_toggle_json("Sound", true)])
+    assert cf == "{\"type\":\"custom_form\",\"title\":\"Prefs\",\"content\":[{\"type\":\"toggle\",\"text\":\"Sound\",\"default\":true}]}"
+
+    let out = std.bytes.Bytes.with_capacity(64)
+    push_var_u32(mut out, PKT_MODAL_FORM_RESPONSE)
+    push_var_u32(mut out, 7u32)
+    out.push_byte(1u8)
+    push_string(mut out, "1")
+    out.push_byte(0u8)
+    let ov = out.view_of()
+    let (fid, resp, cancel) = decode_modal_form_response(ov[1..]) ?? (0u32, Option<str>.None, Option<u8>.None)
+    assert fid == 7u32
+    let .Some(json) = resp else { assert false; return }
+    assert json == "1"
+    assert cancel is .None
+
+    let out2 = std.bytes.Bytes.with_capacity(32)
+    push_var_u32(mut out2, 9u32)
+    out2.push_byte(0u8)
+    out2.push_byte(1u8)
+    out2.push_byte(0u8)
+    let (fid2, resp2, cancel2) = decode_modal_form_response(out2.view_of()) ?? (0u32, Option<str>.None, Option<u8>.None)
+    assert fid2 == 9u32
+    assert resp2 is .None
+    assert cancel2 is .Some(0u8)
+}
+
+test "skins_and_handshake_disconnect" {
+    let skin = Skin.default_wide()
+    let ps = player_skin(2225u32, [0u8; 16], skin)
+    assert ps[0] == 0x5Du8
+    let rr = Reader.new(ps)
+    assert (rr.read_var_u32() ?? 0u32) == PKT_PLAYER_SKIN
+    let .Some(uuid) = rr.read_fixed_bytes(16u64) else { assert false; return }
+    assert uuid.len() == 16u64
+    let sid = rr.read_string(64u64) ?? ""
+    assert sid == "Standard_Steve"
+
+    let token = "eyJhbGciOiJFUzM4NCJ9.eyJzYWx0IjoiYWJjIn0.c2ln"
+    let hs = server_to_client_handshake(token)
+    let hsv = hs.view_of()
+    assert (decode_server_to_client_handshake(hsv[1..]) ?? "") == token
+    // Malformed: one control-char string is not a Compact JWS.
+    assert decode_server_to_client_handshake([1u8, 2u8]) is .None
+    // Truncated length prefix.
+    assert decode_server_to_client_handshake([5u8, 97u8, 98u8]) is .None
+    let two = std.bytes.Bytes.with_capacity(16u64)
+    push_string(mut two, "a.b")
+    assert decode_server_to_client_handshake(two.view_of()) is .None
+    let empty_payload = std.bytes.Bytes.with_capacity(16u64)
+    push_string(mut empty_payload, "a..c")
+    assert decode_server_to_client_handshake(empty_payload.view_of()) is .None
+    let trailing = std.bytes.Bytes.with_capacity(64u64)
+    push_string(mut trailing, token)
+    trailing.push_byte(0u8)
+    assert decode_server_to_client_handshake(trailing.view_of()) is .None
+
+    let d = disconnect("bye")
+    assert d[0] == 5u8
+    let r2 = Reader.new(d)
+    assert (r2.read_var_u32() ?? 0u32) == PKT_DISCONNECT
+    assert (r2.read_var_i32() ?? -1i32) == 0
+    assert (r2.read_var_u32() ?? 1u32) == 0u32
+    assert (r2.read_string(64u64) ?? "") == "bye"
+    assert (r2.read_string(64u64) ?? "") == "bye"
+}
+
+test "item_instance_v2225_roundtrip_and_truncation" {
+    let item = ItemStack {
+        network_id: 358,
+        count: 5u16,
+        metadata: 3u32,
+        block_runtime_id: 42,
+        stack_network_id: 77,
+        extra_data: [],
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    push_item_instance_v2225(mut out, item)
+    let wire = out.view_of()
+    let rr = Reader.new(wire)
+    assert (rr.read_i16_le() ?? 0i16) == 358i16
+    assert (rr.read_u16_le() ?? 0u16) == 5u16
+    assert (rr.read_var_u32() ?? 0u32) == 3u32
+    assert (rr.read_bool() ?? false)
+    assert (rr.read_var_i32() ?? 0i32) == 77i32
+    assert (rr.read_var_u32() ?? 0u32) == 42u32
+    assert (rr.read_var_u32() ?? 0u32) == 10u32
+    let payload_opt = rr.read_fixed_bytes(10u64)
+    let .Some(payload) = payload_opt else { assert false; return }
+    assert payload.len() == 10u64
+    for i in 0..payload.len() {
+        assert payload[i] == 0u8
+    }
+    assert rr.is_empty()
+
+    let (decoded, next) = decode_item_instance_v2225(wire, 0u64) ?? (ItemStack.air(), 0u64)
+    assert next == wire.len()
+    assert decoded.network_id == 358
+    assert decoded.count == 5u16
+    assert decoded.metadata == 3u32
+    assert decoded.block_runtime_id == 42
+    assert decoded.stack_network_id == 77i32
+    assert decoded.extra_data.len() == 10u64
+    for i in 0..decoded.extra_data.len() {
+        assert decoded.extra_data[i] == 0u8
+    }
+
+    // Shield payload: 18-byte canonical empty ItemUserData with an 18-byte VarUInt prefix.
+    let shield_payload: Vec<u8> = Vec.with_capacity(18u64)
+    for _ in 0..18u64 {
+        shield_payload.push(0u8)
+    }
+    let shield = ItemStack {
+        network_id: 358,
+        count: 1u16,
+        metadata: 0u32,
+        block_runtime_id: 0,
+        stack_network_id: 0,
+        extra_data: move shield_payload,
+    }
+    let sout = std.bytes.Bytes.with_capacity(64u64)
+    push_item_instance_v2225(mut sout, shield)
+    let swire = sout.view_of()
+    let (sdec, snext) = decode_item_instance_v2225(swire, 0u64) ?? (ItemStack.air(), 0u64)
+    assert snext == swire.len()
+    assert sdec.network_id == 358
+    assert sdec.count == 1u16
+    assert sdec.stack_network_id == 0
+    assert sdec.extra_data.len() == 18u64
+
+    // Air ItemInstance still carries the full fixed fields and a zero-length ByteSlice.
+    let air = ItemStack.air()
+    let aout = std.bytes.Bytes.with_capacity(16u64)
+    push_item_instance_v2225(mut aout, air)
+    let awire = aout.view_of()
+    assert awire.len() == 8u64
+    let (adec, anext) = decode_item_instance_v2225(awire, 0u64) ?? (ItemStack.air(), 0u64)
+    assert anext == awire.len()
+    assert adec.network_id == 0
+    assert adec.count == 0u16
+    assert adec.stack_network_id == 0
+    assert adec.extra_data.len() == 0u64
+
+    // Every strict prefix must be rejected (truncated fixed fields or user-data payload).
+    for cut in 0..wire.len() {
+        let part = wire[0..cut]
+        assert decode_item_instance_v2225(part, 0u64) is .None
+    }
+    // Oversized ByteSlice length and out-of-range offset reject.
+    let huge: [u8; 10] = [0x66, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x80, 0x80, 0x08]
+    assert decode_item_instance_v2225(huge, 0u64) is .None
+    assert decode_item_instance_v2225(wire, wire.len()) is .None
+    assert decode_item_instance_v2225(wire, wire.len() + 1u64) is .None
+}
+
+test "inventory_item_packets_v2225_2259" {
+    let item = ItemStack {
+        network_id: 358,
+        count: 4u16,
+        metadata: 7u32,
+        block_runtime_id: -1132117234,
+        stack_network_id: 1234,
+        extra_data: [],
+    }
+    let items: [ItemStack; 1] = [item]
+    for pi in 0..2u64 {
+        let protocol = if pi == 0u64 { 2225u32 } else { 2259u32 }
+        let content = inventory_content(protocol, 0u32, items)
+        let rc = Reader.new(content)
+        assert (rc.read_var_u32() ?? 0u32) == PKT_INVENTORY_CONTENT
+        assert (rc.read_var_u32() ?? 0u32) == 0u32
+        assert (rc.read_var_u32() ?? 0u32) == 1u32
+        let item_off = Reader.offset(rc)
+        let (citem, cnext) = decode_item_instance_v2225(content, item_off) ?? (ItemStack.air(), 0u64)
+        assert citem.network_id == 358
+        assert citem.count == 4u16
+        assert citem.metadata == 7u32
+        assert citem.block_runtime_id == -1132117234
+        assert citem.stack_network_id == 1234
+        assert citem.extra_data.len() == 10u64
+        let .Some(()) = rc.advance(cnext - item_off) else { assert false; return }
+        assert (rc.read_u8() ?? 0u8) == 12u8
+        assert (rc.read_bool() ?? true) == false
+        let storage_off = Reader.offset(rc)
+        let (storage, snext) = decode_item_instance_v2225(content, storage_off) ?? (ItemStack.air(), 0u64)
+        assert storage.network_id == 0
+        let .Some(()) = rc.advance(snext - storage_off) else { assert false; return }
+        assert rc.is_empty()
+
+        let slot_pkt = inventory_slot(protocol, 0u32, 5u32, items[0])
+        let rs = Reader.new(slot_pkt)
+        assert (rs.read_var_u32() ?? 0u32) == PKT_INVENTORY_SLOT
+        assert (rs.read_var_u32() ?? 0u32) == 0u32
+        assert (rs.read_var_u32() ?? 0u32) == 5u32
+        assert (rs.read_bool() ?? false)
+        assert (rs.read_u8() ?? 0u8) == 12u8
+        assert (rs.read_bool() ?? true) == false
+        assert (rs.read_bool() ?? true) == false
+        let slot_off = Reader.offset(rs)
+        let (sitem, slnext) = decode_item_instance_v2225(slot_pkt, slot_off) ?? (ItemStack.air(), 0u64)
+        assert sitem.network_id == 358
+        assert sitem.count == 4u16
+        assert sitem.stack_network_id == 1234
+        assert sitem.extra_data.len() == 10u64
+        assert slnext == slot_pkt.len()
+
+        // Client MobEquipment body: runtime_id + ItemInstance + inventory/hotbar/window slots.
+        let mob = std.bytes.Bytes.with_capacity(64u64)
+        push_var_u64(mut mob, 99u64)
+        push_item_instance_v2225(mut mob, items[0])
+        mob.push_byte(5u8)
+        mob.push_byte(3u8)
+        mob.push_byte(0u8)
+        assert (decode_mob_equipment_hotbar(mob.view_of(), protocol) ?? 255u8) == 3u8
+
+        let mob_air = std.bytes.Bytes.with_capacity(32u64)
+        push_var_u64(mut mob_air, 99u64)
+        push_item_instance_v2225(mut mob_air, ItemStack.air())
+        mob_air.push_byte(0u8)
+        mob_air.push_byte(7u8)
+        mob_air.push_byte(0u8)
+        assert (decode_mob_equipment_hotbar(mob_air.view_of(), protocol) ?? 255u8) == 7u8
+
+        let mob_view = mob.view_of()
+        let cut_hotbar = mob_view[0..(mob_view.len() - 2u64)]
+        assert decode_mob_equipment_hotbar(cut_hotbar, protocol) is .None
+        let cut_item = mob_view[0..(mob_view.len() - 5u64)]
+        assert decode_mob_equipment_hotbar(cut_item, protocol) is .None
+    }
+
+    // Legacy 944 MobEquipment keeps the pre-2225 item layout.
+    let old_body = std.bytes.Bytes.with_capacity(32u64)
+    push_var_u64(mut old_body, 1u64)
+    push_var_i32(mut old_body, 0)
+    old_body.push_byte(0u8)
+    old_body.push_byte(6u8)
+    assert (decode_mob_equipment_hotbar(old_body.view_of(), 944u32) ?? 255u8) == 6u8
+}
+
+test "mob_effect_and_take_item_actor_encoding" {
+    let add_pkt = mob_effect(7u64, 1u8, 3, 1, true, 600, 42u64, false)
+    let ra = Reader.new(add_pkt.view_of())
+    assert (ra.read_var_u32() ?? 0u32) == PKT_MOB_EFFECT
+    assert (ra.read_var_u64() ?? 0u64) == 7u64
+    assert (ra.read_u8() ?? 0u8) == 1u8
+    assert (ra.read_var_i32() ?? 0) == 3
+    assert (ra.read_var_i32() ?? 0) == 1
+    assert (ra.read_u8() ?? 0u8) == 1u8
+    assert (ra.read_var_i32() ?? 0) == 600
+    assert (ra.read_var_u64() ?? 0u64) == 42u64
+    assert (ra.read_u8() ?? 1u8) == 0u8
+    assert Reader.remaining(ra) == 0u64
+
+    let rm_pkt = mob_effect(7u64, 3u8, 4, 0, false, 0, 99u64, true)
+    let rr = Reader.new(rm_pkt.view_of())
+    assert (rr.read_var_u32() ?? 0u32) == PKT_MOB_EFFECT
+    assert (rr.read_var_u64() ?? 0u64) == 7u64
+    assert (rr.read_u8() ?? 0u8) == 3u8
+    assert (rr.read_var_i32() ?? 0) == 4
+    assert (rr.read_var_i32() ?? 1) == 0
+    assert (rr.read_u8() ?? 1u8) == 0u8
+    assert (rr.read_var_i32() ?? 1) == 0
+    assert (rr.read_var_u64() ?? 0u64) == 99u64
+    assert (rr.read_u8() ?? 0u8) == 1u8
+    assert Reader.remaining(rr) == 0u64
+
+    let take_pkt = take_item_actor(12u64, 3u64)
+    let rt = Reader.new(take_pkt.view_of())
+    assert (rt.read_var_u32() ?? 0u32) == PKT_TAKE_ITEM_ACTOR
+    assert (rt.read_var_u64() ?? 0u64) == 12u64
+    assert (rt.read_var_u64() ?? 0u64) == 3u64
+    assert Reader.remaining(rt) == 0u64
+}

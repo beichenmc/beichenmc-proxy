@@ -1,0 +1,29 @@
+/// Bedrock network NBT block-entity compound encoder.
+/// Java network NBT reading lives in `java.blood` (`java_read_text_component`,
+/// `java_skip_network_nbt`).
+namespace xb_geyser
+
+/// Encode a minimal Bedrock network NBT block-entity compound
+/// (`{id, x, y, z, isMovable}`) for `BlockEntityData` / initial-chunk payloads.
+pub fn bedrock_block_entity_nbt(id: str, x: i32, y: i32, z: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64 + id.len())
+    out.push_byte(10u8) // root compound
+    xb_bedrock_proto.push_string(mut out, "") // root name
+    out.push_byte(8u8) // TAG_String id
+    xb_bedrock_proto.push_string(mut out, "id")
+    xb_bedrock_proto.push_string(mut out, id)
+    out.push_byte(3u8) // TAG_Int x
+    xb_bedrock_proto.push_string(mut out, "x")
+    xb_bedrock_proto.push_var_i32(mut out, x)
+    out.push_byte(3u8) // TAG_Int y
+    xb_bedrock_proto.push_string(mut out, "y")
+    xb_bedrock_proto.push_var_i32(mut out, y)
+    out.push_byte(3u8) // TAG_Int z
+    xb_bedrock_proto.push_string(mut out, "z")
+    xb_bedrock_proto.push_var_i32(mut out, z)
+    out.push_byte(1u8) // TAG_Byte isMovable
+    xb_bedrock_proto.push_string(mut out, "isMovable")
+    out.push_byte(1u8)
+    out.push_byte(0u8) // end root
+    std.bytes.Bytes.into_vec(move out)
+}

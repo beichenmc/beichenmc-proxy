@@ -1,0 +1,56 @@
+/// CRC32 (IEEE, STUN FINGERPRINT) and CRC32c (Castagnoli, SCTP checksum).
+namespace xb_bedrock_nethernet
+
+priv fn crc32_byte(crc: u32, b: u8) -> u32 {
+    let c = crc ^ b.to_u32()
+    for _ in 0..8 {
+        if (c & 1u32) != 0u32 {
+            c = (c >> 1u32) ^ 0xEDB88320u32
+        } else {
+            c = c >> 1u32
+        }
+    }
+    c
+}
+
+priv fn crc32c_byte(crc: u32, b: u8) -> u32 {
+    let c = crc ^ b.to_u32()
+    for _ in 0..8 {
+        if (c & 1u32) != 0u32 {
+            c = (c >> 1u32) ^ 0x82F63B78u32
+        } else {
+            c = c >> 1u32
+        }
+    }
+    c
+}
+
+pub fn crc32_ieee(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFFu32
+    for i in 0..data.len() {
+        crc = crc32_byte(crc, data[i])
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+pub fn crc32c(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFFu32
+    for i in 0..data.len() {
+        crc = crc32c_byte(crc, data[i])
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+/// CRC32c over an SCTP packet whose 4-byte checksum field (bytes 8..12) is
+/// treated as zero regardless of its stored value.
+pub fn crc32c_packet(pkt: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFFu32
+    for i in 0..pkt.len() {
+        if i >= 8u64 && i < 12u64 {
+            crc = crc32c_byte(crc, 0u8)
+        } else {
+            crc = crc32c_byte(crc, pkt[i])
+        }
+    }
+    crc ^ 0xFFFFFFFFu32
+}

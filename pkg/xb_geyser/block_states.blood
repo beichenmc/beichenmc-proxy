@@ -1,0 +1,525 @@
+/// Runtime Java block-state metadata for default Bedrock block actors.
+///
+/// Reads only the per-block metadata in `data/blocks.json` (property names,
+/// property values and the Java state range) with a streaming pull parser; the
+/// top-level state table is never materialized. A missing or malformed optional
+/// file simply leaves the table empty, so no state is classified as an actor.
+namespace xb_geyser
+
+pub const BLOCK_ACTOR_SIGN: u8 = 1u8
+pub const BLOCK_ACTOR_HANGING_SIGN: u8 = 2u8
+pub const BLOCK_ACTOR_CHEST: u8 = 3u8
+pub const BLOCK_ACTOR_TRAPPED_CHEST: u8 = 4u8
+pub const MAX_BLOCK_ACTOR_JSON_BYTES: u64 = 16_777_216u64
+
+priv const MAX_ACTOR_BLOCKS: u64 = 512u64
+priv const MAX_ACTOR_PROPERTIES: u64 = 64u64
+priv const MAX_ACTOR_VALUES: u64 = 1024u64
+priv const ACTOR_ROLE_NONE: u8 = 0u8
+priv const ACTOR_ROLE_FACING: u8 = 1u8
+priv const ACTOR_ROLE_TYPE: u8 = 2u8
+priv const ACTOR_NO_INDEX: u16 = 65_535u16
+
+@derive(Copy)
+pub struct BlockActorState {
+    pub kind: u8
+    pub pair_dx: i32
+    pub pair_dz: i32
+    pub pair_lead: bool
+}
+
+@derive(Copy)
+pub struct BlockActorRange {
+    pub state_min: u64
+    pub state_max: u64
+    pub kind: u8
+    pub facing_div: u64
+    pub facing_rad: u64
+    pub facing_north: u16
+    pub facing_south: u16
+    pub facing_west: u16
+    pub facing_east: u16
+    pub type_div: u64
+    pub type_rad: u64
+    pub type_left: u16
+    pub type_right: u16
+}
+
+@derive(Copy)
+priv struct ActorPropScan {
+    radix: u64
+    north: u16
+    south: u16
+    west: u16
+    east: u16
+    left: u16
+    right: u16
+}
+
+priv fn actor_key_eq(key: [u8], want: str) -> bool {
+    let n = want.len()
+    if key.len() != n {
+        return false
+    }
+    for i in 0..n {
+        if key[i] != want.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn actor_entity_kind(name: str) -> u8 {
+    if name == "minecraft:sign" {
+        return BLOCK_ACTOR_SIGN
+    }
+    if name == "minecraft:hanging_sign" {
+        return BLOCK_ACTOR_HANGING_SIGN
+    }
+    if name == "minecraft:chest" {
+        return BLOCK_ACTOR_CHEST
+    }
+    if name == "minecraft:trapped_chest" {
+        return BLOCK_ACTOR_TRAPPED_CHEST
+    }
+    0u8
+}
+
+priv fn parse_actor_value_list(mut p: std.json.Pull) -> Option<ActorPropScan> fails { std.json.Bad } {
+    if !(p.peek_kind()? is .Array) {
+        p.skip_value()?
+        return .None
+    }
+    p.enter_array()?
+    let scan = ActorPropScan {
+        radix: 0u64,
+        north: ACTOR_NO_INDEX,
+        south: ACTOR_NO_INDEX,
+        west: ACTOR_NO_INDEX,
+        east: ACTOR_NO_INDEX,
+        left: ACTOR_NO_INDEX,
+        right: ACTOR_NO_INDEX,
+    }
+    let ok: bool = true
+    loop {
+        let ek = p.next_elem_kind()?
+        if ek.is_none() {
+            break
+        }
+        if ek is .Some(std.json.Kind.Str) && ok {
+            if scan.radix >= MAX_ACTOR_VALUES {
+                ok = false
+                p.skip_value()?
+            } else {
+                let idx = scan.radix.to_u16()
+                let v = p.read_str()?
+                if v == "north" {
+                    scan.north = idx
+                } else if v == "south" {
+                    scan.south = idx
+                } else if v == "west" {
+                    scan.west = idx
+                } else if v == "east" {
+                    scan.east = idx
+                } else if v == "left" {
+                    scan.left = idx
+                } else if v == "right" {
+                    scan.right = idx
+                }
+                scan.radix += 1u64
+            }
+        } else {
+            ok = false
+            p.skip_value()?
+        }
+    }
+    if !ok {
+        return .None
+    }
+    .Some(scan)
+}
+
+priv fn build_actor_range(
+    kind: u8,
+    state_min: u64,
+    state_max: u64,
+    roles: Vec<u8>,
+    scans: Vec<ActorPropScan>,
+) -> Option<BlockActorRange> {
+    if state_min > state_max || state_max >= MAX_BLOCK_STATES || roles.len() != scans.len() {
+        return .None
+    }
+    let count = state_max - state_min + 1u64
+    let product: u64 = 1u64
+    for i in 0..scans.len() {
+        let r = scans[i].radix
+        if r == 0u64 || product > count / r {
+            return .None
+        }
+        product *= r
+    }
+    if product != count {
+        return .None
+    }
+    let facing_div: u64 = 0u64
+    let facing_rad: u64 = 0u64
+    let facing_north: u16 = ACTOR_NO_INDEX
+    let facing_south: u16 = ACTOR_NO_INDEX
+    let facing_west: u16 = ACTOR_NO_INDEX
+    let facing_east: u16 = ACTOR_NO_INDEX
+    let type_div: u64 = 0u64
+    let type_rad: u64 = 0u64
+    let type_left: u16 = ACTOR_NO_INDEX
+    let type_right: u16 = ACTOR_NO_INDEX
+    let suffix: u64 = 1u64
+    let i: u64 = scans.len()
+    while i > 0u64 {
+        i -= 1u64
+        let scan = scans[i]
+        let role = roles[i]
+        if role == ACTOR_ROLE_FACING {
+            facing_div = suffix
+            facing_rad = scan.radix
+            facing_north = scan.north
+            facing_south = scan.south
+            facing_west = scan.west
+            facing_east = scan.east
+        } else if role == ACTOR_ROLE_TYPE {
+            type_div = suffix
+            type_rad = scan.radix
+            type_left = scan.left
+            type_right = scan.right
+        }
+        suffix *= scan.radix
+    }
+    .Some(BlockActorRange {
+        state_min: state_min,
+        state_max: state_max,
+        kind: kind,
+        facing_div: facing_div,
+        facing_rad: facing_rad,
+        facing_north: facing_north,
+        facing_south: facing_south,
+        facing_west: facing_west,
+        facing_east: facing_east,
+        type_div: type_div,
+        type_rad: type_rad,
+        type_left: type_left,
+        type_right: type_right,
+    })
+}
+
+priv fn parse_actor_block_object(mut p: std.json.Pull) -> Option<BlockActorRange> fails { std.json.Bad } {
+    p.enter_object()?
+    let roles: Vec<u8> = Vec.new()
+    let scans: Vec<ActorPropScan> = Vec.new()
+    let state_min: u64 = 0u64
+    let state_max: u64 = 0u64
+    let has_min: bool = false
+    let has_max: bool = false
+    let kind: u8 = 0u8
+    let valid: bool = true
+    loop {
+        let ko = p.next_field_key()?
+        let .Some(fkey) = ko else { break }
+        if actor_key_eq(fkey, "property_keys") {
+            roles.clear()
+            if p.peek_kind()? is .Array {
+                p.enter_array()?
+                loop {
+                    let ek = p.next_elem_kind()?
+                    if ek.is_none() {
+                        break
+                    }
+                    if ek is .Some(std.json.Kind.Str) && valid {
+                        if roles.len() >= MAX_ACTOR_PROPERTIES {
+                            valid = false
+                            p.skip_value()?
+                        } else {
+                            let key = p.read_str()?
+                            if key == "facing" {
+                                roles.push(ACTOR_ROLE_FACING)
+                            } else if key == "type" {
+                                roles.push(ACTOR_ROLE_TYPE)
+                            } else {
+                                roles.push(ACTOR_ROLE_NONE)
+                            }
+                        }
+                    } else {
+                        valid = false
+                        p.skip_value()?
+                    }
+                }
+            } else {
+                valid = false
+                p.skip_value()?
+            }
+        } else if actor_key_eq(fkey, "property_values") {
+            scans.clear()
+            if p.peek_kind()? is .Array {
+                p.enter_array()?
+                loop {
+                    let ek = p.next_elem_kind()?
+                    if ek.is_none() {
+                        break
+                    }
+                    if ek is .Some(std.json.Kind.Array) && valid {
+                        if scans.len() >= MAX_ACTOR_PROPERTIES {
+                            valid = false
+                            p.skip_value()?
+                        } else {
+                            let scan_opt = parse_actor_value_list(mut p)?
+                            if scan_opt is .Some(scan) {
+                                scans.push(scan)
+                            } else {
+                                valid = false
+                            }
+                        }
+                    } else {
+                        valid = false
+                        p.skip_value()?
+                    }
+                }
+            } else {
+                valid = false
+                p.skip_value()?
+            }
+        } else if actor_key_eq(fkey, "state_min") {
+            state_min = p.read_u64()?
+            has_min = true
+        } else if actor_key_eq(fkey, "state_max") {
+            state_max = p.read_u64()?
+            has_max = true
+        } else if actor_key_eq(fkey, "block_entity_type") {
+            let name = p.read_str()?
+            kind = actor_entity_kind(name)
+        } else {
+            p.skip_value()?
+        }
+    }
+    if !valid || kind == 0u8 || !has_min || !has_max {
+        return .None
+    }
+    build_actor_range(kind, state_min, state_max, roles, scans)
+}
+
+/// Parse the actor metadata out of a `blocks.json` payload.
+pub fn parse_block_actor_ranges(bytes: [u8]) -> Option<Vec<BlockActorRange>> fails { std.json.Bad } {
+    let p = std.json.Pull.new(bytes)
+    p.enter_object()?
+    let ranges: Vec<BlockActorRange> = Vec.new()
+    loop {
+        let ko = p.next_field_key()?
+        let .Some(key) = ko else { break }
+        if actor_key_eq(key, "blocks") {
+            if !(p.peek_kind()? is .Array) {
+                p.skip_value()?
+                return .None
+            }
+            p.enter_array()?
+            loop {
+                let ek = p.next_elem_kind()?
+                if ek.is_none() {
+                    break
+                }
+                if ek is .Some(std.json.Kind.Object) {
+                    if ranges.len() < MAX_ACTOR_BLOCKS {
+                        let entry_opt = parse_actor_block_object(mut p)?
+                        if entry_opt is .Some(entry) {
+                            ranges.push(entry)
+                        }
+                    } else {
+                        p.skip_value()?
+                    }
+                } else {
+                    p.skip_value()?
+                }
+            }
+            break
+        } else {
+            p.skip_value()?
+        }
+    }
+    ranges.sort_by { a, b =>
+        if a.state_min < b.state_min {
+            Ordering.Less
+        } else if a.state_min > b.state_min {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    .Some(ranges)
+}
+
+/// Load optional Java block-state actor metadata from `data_dir/data/blocks.json`.
+pub fn load_block_actor_ranges(data_dir: str) -> Vec<BlockActorRange> needs { std.sys.Fs } {
+    let base = if data_dir.is_empty() { "." } else { data_dir.clone() }
+    let path = "${base}/data/blocks.json"
+    let bytes_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(bytes) = bytes_opt else { return Vec.new() }
+    if bytes.is_empty() || bytes.len() > MAX_BLOCK_ACTOR_JSON_BYTES {
+        return Vec.new()
+    }
+    let parsed_opt: Option<Vec<BlockActorRange>> = try {
+        parse_block_actor_ranges(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    parsed_opt ?? Vec.new()
+}
+
+priv fn actor_state_for_offset(range: BlockActorRange, offset: u64) -> BlockActorState {
+    if range.kind == BLOCK_ACTOR_SIGN || range.kind == BLOCK_ACTOR_HANGING_SIGN {
+        return BlockActorState {
+            kind: range.kind,
+            pair_dx: 0i32,
+            pair_dz: 0i32,
+            pair_lead: false,
+        }
+    }
+    let pair_dx: i32 = 0i32
+    let pair_dz: i32 = 0i32
+    let pair_lead: bool = false
+    if range.type_rad > 0u64 {
+        let type_idx = (offset / range.type_div) % range.type_rad
+        let is_left = type_idx == range.type_left.to_u64()
+        let is_right = type_idx == range.type_right.to_u64()
+        if is_left || is_right {
+            pair_lead = is_left
+            if range.facing_rad > 0u64 {
+                let facing_idx = (offset / range.facing_div) % range.facing_rad
+                if facing_idx == range.facing_north.to_u64() {
+                    pair_dx = if is_left { 1i32 } else { -1i32 }
+                } else if facing_idx == range.facing_south.to_u64() {
+                    pair_dx = if is_left { -1i32 } else { 1i32 }
+                } else if facing_idx == range.facing_east.to_u64() {
+                    pair_dz = if is_left { 1i32 } else { -1i32 }
+                } else if facing_idx == range.facing_west.to_u64() {
+                    pair_dz = if is_left { -1i32 } else { 1i32 }
+                }
+            }
+        }
+    }
+    BlockActorState {
+        kind: range.kind,
+        pair_dx: pair_dx,
+        pair_dz: pair_dz,
+        pair_lead: pair_lead,
+    }
+}
+
+/// Classify one Java block state as a default Bedrock block actor, if any.
+pub fn Mapping.block_actor(m: Mapping, java_state: u64) -> Option<BlockActorState> {
+    let n = m.block_actor_ranges.len()
+    if n == 0u64 {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if m.block_actor_ranges[mid].state_min <= java_state {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 {
+        return .None
+    }
+    let range = m.block_actor_ranges[lo - 1u64]
+    if java_state > range.state_max {
+        return .None
+    }
+    .Some(actor_state_for_offset(range, java_state - range.state_min))
+}
+
+priv fn actor_is(a_opt: Option<BlockActorState>, kind: u8, dx: i32, dz: i32, lead: bool) -> bool {
+    let .Some(a) = a_opt else { return false }
+    a.kind == kind && a.pair_dx == dx && a.pair_dz == dz && a.pair_lead == lead
+}
+
+priv fn actor_test_mapping(move ranges: Vec<BlockActorRange>) -> Option<Mapping> {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_bytes(MAPPINGS_MAGIC)
+    b.push_u32_le(MAPPINGS_FORMAT_VERSION)
+    b.push_u32_le(2225u32)
+    b.push_u16_le(1u16)
+    b.push_str("t")
+    b.push_u32_le(0u32)
+    for _ in 0..9u64 {
+        b.push_u32_le(0u32)
+    }
+    for _ in 0..3u64 {
+        b.push_u32_le(0u32)
+    }
+    let m_opt = decode_archive(b.view_of())
+    let .Some(m) = m_opt else { return .None }
+    m.block_actor_ranges = ranges
+    .Some(m)
+}
+
+priv fn actor_fixture_json() -> str {
+    """
+    {"blocks":[
+    {"name":"test:chest","property_keys":["facing","waterlogged","type"],"property_values":[["east","north","west","south"],["false","true"],["right","single","left"]],"state_min":100,"state_max":123,"block_entity_type":"minecraft:chest"},
+    {"name":"test:trapped","property_keys":["type","facing"],"property_values":[["left","single","right"],["north","east","south","west"]],"state_min":200,"state_max":211,"block_entity_type":"minecraft:trapped_chest"},
+    {"name":"test:sign","property_keys":["rotation","waterlogged"],"property_values":[["0","1"],["true","false"]],"state_min":300,"state_max":303,"block_entity_type":"minecraft:sign"},
+    {"name":"test:hang","property_keys":[],"property_values":[],"state_min":304,"state_max":304,"block_entity_type":"minecraft:hanging_sign"},
+    {"name":"test:banner","property_keys":[],"property_values":[],"state_min":400,"state_max":400,"block_entity_type":"minecraft:banner"},
+    {"name":"test:plain","property_keys":[],"property_values":[],"state_min":401,"state_max":401}
+    ],"states":[]}
+    """
+}
+
+test "block_actor_property_order_and_pairs" {
+    let bytes = std.bytes.of_str(actor_fixture_json())
+    let parsed_opt: Option<Vec<BlockActorRange>> = try {
+        parse_block_actor_ranges(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(ranges) = parsed_opt else { assert false; return }
+    let m_opt = actor_test_mapping(move ranges)
+    let .Some(m) = m_opt else { assert false; return }
+
+    // facing/waterlogged/type with reordered values: last property is fastest.
+    assert actor_is(m.block_actor(102u64), BLOCK_ACTOR_CHEST, 0i32, 1i32, true)
+    assert actor_is(m.block_actor(105u64), BLOCK_ACTOR_CHEST, 0i32, 1i32, true)
+    assert actor_is(m.block_actor(106u64), BLOCK_ACTOR_CHEST, -1i32, 0i32, false)
+    assert actor_is(m.block_actor(108u64), BLOCK_ACTOR_CHEST, 1i32, 0i32, true)
+    assert actor_is(m.block_actor(118u64), BLOCK_ACTOR_CHEST, 1i32, 0i32, false)
+    assert actor_is(m.block_actor(107u64), BLOCK_ACTOR_CHEST, 0i32, 0i32, false)
+    assert actor_is(m.block_actor(116u64), BLOCK_ACTOR_CHEST, 0i32, 0i32, false)
+    assert actor_is(m.block_actor(114u64), BLOCK_ACTOR_CHEST, 0i32, -1i32, true)
+    assert actor_is(m.block_actor(112u64), BLOCK_ACTOR_CHEST, 0i32, 1i32, false)
+    assert actor_is(m.block_actor(100u64), BLOCK_ACTOR_CHEST, 0i32, -1i32, false)
+
+    // type/facing ordering with the facing property last.
+    assert actor_is(m.block_actor(200u64), BLOCK_ACTOR_TRAPPED_CHEST, 1i32, 0i32, true)
+    assert actor_is(m.block_actor(208u64), BLOCK_ACTOR_TRAPPED_CHEST, -1i32, 0i32, false)
+    assert actor_is(m.block_actor(202u64), BLOCK_ACTOR_TRAPPED_CHEST, -1i32, 0i32, true)
+    assert actor_is(m.block_actor(209u64), BLOCK_ACTOR_TRAPPED_CHEST, 0i32, -1i32, false)
+    assert actor_is(m.block_actor(207u64), BLOCK_ACTOR_TRAPPED_CHEST, 0i32, 0i32, false)
+
+    // Signs stay unpaired; unknown types and gaps classify nothing.
+    assert actor_is(m.block_actor(300u64), BLOCK_ACTOR_SIGN, 0i32, 0i32, false)
+    assert actor_is(m.block_actor(303u64), BLOCK_ACTOR_SIGN, 0i32, 0i32, false)
+    assert actor_is(m.block_actor(304u64), BLOCK_ACTOR_HANGING_SIGN, 0i32, 0i32, false)
+    assert m.block_actor(99u64) is .None
+    assert m.block_actor(124u64) is .None
+    assert m.block_actor(400u64) is .None
+    assert m.block_actor(401u64) is .None
+    assert m.block_actor(402u64) is .None
+}
+
+test "block_actor_absent_metadata_is_empty" {
+    provide { std.sys.MemFs } {
+        assert load_block_actor_ranges("/no/such/data/dir").is_empty()
+    }
+}

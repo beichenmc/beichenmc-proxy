@@ -1,0 +1,857 @@
+/// RakNet v11 per-peer session: ordered delivery, reliable window, bounded
+/// fragmentation/reassembly, ACK/NACK handling and retransmission.
+namespace xb_bedrock_raknet
+
+pub const ORD_MASK: u32 = 0x00FF_FFFFu32
+pub const RELIABLE_WINDOW_SIZE: u32 = 4096u32
+pub const MAX_IN_FLIGHT_SPLITS: u64 = 32u64
+pub const MAX_SPLIT_PARTS: u32 = 256u32
+pub const MAX_TOTAL_SPLIT_BYTES: u64 = 8_388_608u64
+pub const MAX_ORDERED_BUF: u64 = 512u64
+pub const MAX_SENT_HISTORY: u64 = 2048u64
+pub const MAX_RETRANSMIT_RETRIES: u8 = 8u8
+pub const MAX_NACK_RETRANSMITS_PER_DATAGRAM: u64 = 16u64
+pub const RETRANSMIT_RTO_MS: u64 = 250u64
+pub const SPLIT_TTL_MS: u64 = 10_000u64
+pub const IDLE_TIMEOUT_MS: u64 = 30_000u64
+pub const MAX_IN_FLIGHT_DATAGRAMS: u64 = 256u64
+pub const MAX_IN_FLIGHT_BYTES: u64 = 262_144u64
+pub const MAX_PENDING_RELIABLE_FRAMES: u64 = 65_536u64
+pub const MAX_PENDING_RELIABLE_BYTES: u64 = 67_108_864u64
+pub const MAX_RETRANSMITS_PER_TICK: u64 = 64u64
+
+pub enum RakEvent {
+    Opened { id: u64, addr: std.sys.SocketAddr }
+    Data { id: u64, payload: Vec<u8> }
+    Closed { id: u64 }
+}
+
+pub struct SentDatagram {
+    pub seq: u32
+    pub wire: Vec<u8>
+    pub sent_at_ms: u64
+    pub retries: u8
+    pub bytes: u64
+}
+
+pub fn SentDatagram.empty() -> SentDatagram {
+    SentDatagram {
+        seq: 0u32,
+        wire: Vec.new(),
+        sent_at_ms: 0u64,
+        retries: 0u8,
+        bytes: 0u64,
+    }
+}
+
+pub struct SplitBucket {
+    pub total: u32
+    pub parts: Vec<Vec<u8>>
+    pub present: Vec<bool>
+    pub received: u32
+    pub created_ms: u64
+}
+
+pub struct Peer {
+    pub addr: std.sys.SocketAddr
+    pub mtu: u16
+    pub connected: bool
+    pub closed: bool
+    pub last_activity_ms: u64
+    pub next_seq: u32
+    pub next_reliable: u32
+    pub next_ordered: u32
+    pub next_split_id: u16
+    pending_acks: Vec<u32>
+    reliable_window_base: u32
+    seen_reliable: Map<u32, bool>
+    next_ordered_recv: u32
+    ordered_buf: Map<u32, Vec<u8>>
+    splits: Map<u16, SplitBucket>
+    split_bytes_in_flight: u64
+    sent_history: Vec<SentDatagram>
+    pending_reliable: Vec<Vec<u8>>
+    pending_head: u64
+    pending_bytes: u64
+    in_flight_bytes: u64
+}
+
+pub fn Peer.new(addr: std.sys.SocketAddr, mtu: u16, now_ms: u64) -> Peer {
+    let clamped = if mtu < 400u16 { 400u16 } else if mtu > 1492u16 { 1492u16 } else { mtu }
+    Peer {
+        addr: addr,
+        mtu: clamped,
+        connected: false,
+        closed: false,
+        last_activity_ms: now_ms,
+        next_seq: 0u32,
+        next_reliable: 0u32,
+        next_ordered: 0u32,
+        next_split_id: 0u16,
+        pending_acks: Vec.new(),
+        reliable_window_base: 0u32,
+        seen_reliable: Map.new(),
+        next_ordered_recv: 0u32,
+        ordered_buf: Map.new(),
+        splits: Map.new(),
+        split_bytes_in_flight: 0u64,
+        sent_history: Vec.new(),
+        pending_reliable: Vec.new(),
+        pending_head: 0u64,
+        pending_bytes: 0u64,
+        in_flight_bytes: 0u64,
+    }
+}
+
+pub fn Peer.close(mut p: Peer) {
+    p.closed = true
+    p.sent_history.clear()
+    p.pending_reliable.clear()
+    p.pending_head = 0u64
+    p.pending_bytes = 0u64
+    p.in_flight_bytes = 0u64
+    p.ordered_buf.clear()
+    p.splits.clear()
+    p.pending_acks.clear()
+}
+
+pub fn Peer.is_timed_out(p: Peer, now_ms: u64) -> bool {
+    p.closed || (now_ms >= p.last_activity_ms && now_ms - p.last_activity_ms >= IDLE_TIMEOUT_MS)
+}
+
+fn ord_diff(a: u32, b: u32) -> u32 {
+    (a + 0x0100_0000u32 - b) & ORD_MASK
+}
+
+pub fn copy_slice(xs: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(xs.len())
+    out.push_bytes(xs)
+    out
+}
+
+fn read_u64_be(data: [u8], at: u64) -> u64 {
+    let v: u64 = 0u64
+    for i in 0..8u64 {
+        v = (v << 8u64) | data[at + i].to_u64()
+    }
+    v
+}
+
+fn prune_seen_reliable(mut p: Peer) {
+    if p.seen_reliable.len() <= 8192u64 {
+        return
+    }
+    let fresh: Map<u32, bool> = Map.new()
+    let keys = p.seen_reliable.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let d = ord_diff(k, p.reliable_window_base)
+        if d < 0x0080_0000u32 {
+            fresh.insert(k, true)
+        }
+    }
+    p.seen_reliable = fresh
+}
+
+fn empty_bytes() -> Vec<u8> {
+    Vec.new()
+}
+
+fn compact_pending(mut p: Peer) {
+    if p.pending_head == 0u64 {
+        return
+    }
+    let total = p.pending_reliable.len()
+    if p.pending_head < total && p.pending_head < 64u64 {
+        return
+    }
+    let remaining = total - p.pending_head
+    if remaining == 0u64 {
+        p.pending_reliable.clear()
+        p.pending_head = 0u64
+        return
+    }
+    let fresh: Vec<Vec<u8>> = Vec.with_capacity(remaining)
+    for i in p.pending_head..total {
+        fresh.push(std.mem.replace(mut p.pending_reliable[i], empty_bytes()))
+    }
+    p.pending_reliable = fresh
+    p.pending_head = 0u64
+}
+
+fn enqueue_reliable(mut p: Peer, move wire: Vec<u8>) -> bool {
+    if p.closed {
+        return false
+    }
+    let pending_count = p.pending_reliable.len() - p.pending_head
+    let wire_len = wire.len()
+    if pending_count >= MAX_PENDING_RELIABLE_FRAMES
+        || p.pending_bytes + wire_len > MAX_PENDING_RELIABLE_BYTES {
+        p.close()
+        return false
+    }
+    p.pending_bytes += wire_len
+    p.pending_reliable.push(move wire)
+    true
+}
+
+fn drain_reliable(mut p: Peer, now_ms: u64, mut packets: Vec<Vec<u8>>) {
+    while !p.closed && p.pending_head < p.pending_reliable.len() {
+        let est = p.pending_reliable[p.pending_head].len()
+        if p.sent_history.len() >= MAX_IN_FLIGHT_DATAGRAMS {
+            break
+        }
+        if p.in_flight_bytes > 0u64 && p.in_flight_bytes + est > MAX_IN_FLIGHT_BYTES {
+            break
+        }
+        let tmpl = std.mem.replace(mut p.pending_reliable[p.pending_head], empty_bytes())
+        p.pending_head += 1u64
+        if p.pending_bytes >= est {
+            p.pending_bytes -= est
+        } else {
+            p.pending_bytes = 0u64
+        }
+        let seq = p.next_seq
+        p.next_seq = (p.next_seq + 1u32) & ORD_MASK
+        let wire = tmpl.clone()
+        set_datagram_sequence(mut wire, seq)
+        packets.push(wire)
+        p.sent_history.push(SentDatagram {
+            seq: seq,
+            wire: tmpl,
+            sent_at_ms: now_ms,
+            retries: 0u8,
+            bytes: est,
+        })
+        p.in_flight_bytes += est
+    }
+    compact_pending(mut p)
+}
+
+fn find_history_index(p: Peer, seq: u32) -> Option<u64> {
+    for i in 0..p.sent_history.len() {
+        if p.sent_history[i].seq == seq {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Retransmit one sent datagram under a fresh datagram sequence number while
+/// preserving its reliable/ordered indices, matching the reference client.
+fn retransmit_at(
+    mut p: Peer,
+    idx: u64,
+    now_ms: u64,
+    mut packets: Vec<Vec<u8>>,
+) -> bool {
+    let old = std.mem.replace(mut p.sent_history[idx], SentDatagram.empty())
+    let retries = old.retries
+    if retries >= MAX_RETRANSMIT_RETRIES {
+        p.sent_history[idx] = old
+        return false
+    }
+    let new_seq = p.next_seq
+    p.next_seq = (p.next_seq + 1u32) & ORD_MASK
+    let wire = old.wire.clone()
+    set_datagram_sequence(mut wire, new_seq)
+    packets.push(wire)
+    old.seq = new_seq
+    old.sent_at_ms = now_ms
+    old.retries = retries + 1u8
+    p.sent_history[idx] = old
+    true
+}
+
+fn ack_history(
+    mut p: Peer,
+    ranges: Vec<SeqRange>,
+    now_ms: u64,
+    mut packets: Vec<Vec<u8>>,
+) {
+    if !ranges.is_empty() && !p.sent_history.is_empty() {
+        let kept: Vec<SentDatagram> = Vec.with_capacity(p.sent_history.len())
+        let freed: u64 = 0u64
+        for i in 0..p.sent_history.len() {
+            let seq = p.sent_history[i].seq
+            let acked = false
+            for j in 0..ranges.len() {
+                let r = ranges[j]
+                if seq >= r.start && seq <= r.end {
+                    acked = true
+                    break
+                }
+            }
+            if acked {
+                freed += p.sent_history[i].bytes
+            } else {
+                kept.push(std.mem.replace(mut p.sent_history[i], SentDatagram.empty()))
+            }
+        }
+        p.sent_history = kept
+        if p.in_flight_bytes >= freed {
+            p.in_flight_bytes -= freed
+        } else {
+            p.in_flight_bytes = 0u64
+        }
+    }
+    drain_reliable(mut p, now_ms, mut packets)
+}
+
+fn retransmit_nack(
+    mut p: Peer,
+    ranges: Vec<SeqRange>,
+    now_ms: u64,
+    mut packets: Vec<Vec<u8>>,
+) {
+    let sent: u64 = 0u64
+    let exhausted = false
+    for j in 0..ranges.len() {
+        if sent >= MAX_NACK_RETRANSMITS_PER_DATAGRAM || exhausted {
+            break
+        }
+        let r = ranges[j]
+        let span = r.end - r.start
+        let limit = if span > 64u32 { 64u32 } else { span }
+        for off in 0..=limit {
+            if sent >= MAX_NACK_RETRANSMITS_PER_DATAGRAM || exhausted {
+                break
+            }
+            let seq = r.start + off
+            let idx_opt = find_history_index(p, seq)
+            match idx_opt {
+                .Some(idx) => {
+                    if !retransmit_at(mut p, idx, now_ms, mut packets) {
+                        exhausted = true
+                        break
+                    }
+                    sent += 1u64
+                },
+                .None => {},
+            }
+        }
+    }
+    if exhausted {
+        p.close()
+    }
+}
+
+fn max_frame_chunk(mtu: u16) -> u64 {
+    let raw = mtu.to_u64()
+    if raw <= 64u64 {
+        return 256u64
+    }
+    let c = raw - 64u64
+    if c < 256u64 {
+        256u64
+    } else if c > MAX_FRAME_PAYLOAD_BYTES {
+        MAX_FRAME_PAYLOAD_BYTES
+    } else {
+        c
+    }
+}
+
+/// Queue one outbound game batch as ReliableOrdered, splitting at MTU.
+pub fn Peer.queue_reliable(
+    mut p: Peer,
+    move payload: Vec<u8>,
+    now_ms: u64,
+    mut packets: Vec<Vec<u8>>,
+) {
+    if p.closed {
+        return
+    }
+    let max_chunk = max_frame_chunk(p.mtu)
+    let ordered_idx = p.next_ordered
+    p.next_ordered = (p.next_ordered + 1u32) & ORD_MASK
+    let data = payload.view_of()
+    if data.len() <= max_chunk {
+        let rel_idx = p.next_reliable
+        p.next_reliable = (p.next_reliable + 1u32) & ORD_MASK
+        let frame = Frame {
+            reliability: .ReliableOrdered,
+            reliable_index: rel_idx,
+            has_reliable: true,
+            sequenced_index: 0u32,
+            has_sequenced: false,
+            ordered_index: ordered_idx,
+            has_ordered: true,
+            order_channel: 0u8,
+            split: .None,
+            payload: move payload,
+        }
+        let frames: Vec<Frame> = Vec.with_capacity(1u64)
+        frames.push(frame)
+        let wire_opt = encode_frame_set(FrameSet { sequence_number: 0u32, frames: move frames })
+        let .Some(wire) = wire_opt else { return }
+        if !enqueue_reliable(mut p, move wire) {
+            return
+        }
+    } else {
+        let total: u64 = (data.len() + max_chunk - 1u64) / max_chunk
+        if total == 0u64 || total > MAX_SPLIT_PARTS.to_u64() {
+            p.close()
+            return
+        }
+        let split_id = p.next_split_id
+        p.next_split_id = (p.next_split_id + 1u16) & 0xFFFFu16
+        for idx in 0..total {
+            if p.closed {
+                return
+            }
+            let start = idx * max_chunk
+            let end = if start + max_chunk > data.len() { data.len() } else { start + max_chunk }
+            let chunk: Vec<u8> = Vec.with_capacity(end - start)
+            for j in start..end {
+                chunk.push(data[j])
+            }
+            let rel_idx = p.next_reliable
+            p.next_reliable = (p.next_reliable + 1u32) & ORD_MASK
+            let frame = Frame {
+                reliability: .ReliableOrdered,
+                reliable_index: rel_idx,
+                has_reliable: true,
+                sequenced_index: 0u32,
+                has_sequenced: false,
+                ordered_index: ordered_idx,
+                has_ordered: true,
+                order_channel: 0u8,
+                split: .Some(SplitInfo {
+                    count: total.to_u32(),
+                    id: split_id,
+                    index: idx.to_u32(),
+                }),
+                payload: move chunk,
+            }
+            let frames: Vec<Frame> = Vec.with_capacity(1u64)
+            frames.push(frame)
+            let wire_opt = encode_frame_set(FrameSet { sequence_number: 0u32, frames: move frames })
+            let .Some(wire) = wire_opt else { p.close(); return }
+            if !enqueue_reliable(mut p, move wire) {
+                return
+            }
+        }
+    }
+    drain_reliable(mut p, now_ms, mut packets)
+}
+
+/// Queue one outbound payload as Unreliable (never cached for NACK replay).
+pub fn Peer.queue_unreliable(
+    mut p: Peer,
+    move payload: Vec<u8>,
+    mut packets: Vec<Vec<u8>>,
+) {
+    if p.closed {
+        return
+    }
+    let max_chunk = max_frame_chunk(p.mtu)
+    let data = payload.view_of()
+    if data.len() <= max_chunk {
+        let seq = p.next_seq
+        p.next_seq = (p.next_seq + 1u32) & ORD_MASK
+        let frame = Frame {
+            reliability: .Unreliable,
+            reliable_index: 0u32,
+            has_reliable: false,
+            sequenced_index: 0u32,
+            has_sequenced: false,
+            ordered_index: 0u32,
+            has_ordered: false,
+            order_channel: 0u8,
+            split: .None,
+            payload: move payload,
+        }
+        let frames: Vec<Frame> = Vec.with_capacity(1u64)
+        frames.push(frame)
+        let wire_opt = encode_frame_set(FrameSet { sequence_number: seq, frames: move frames })
+        let .Some(wire) = wire_opt else { return }
+        packets.push(wire)
+    } else {
+        let total: u64 = (data.len() + max_chunk - 1u64) / max_chunk
+        if total == 0u64 || total > MAX_SPLIT_PARTS.to_u64() {
+            p.close()
+            return
+        }
+        let split_id = p.next_split_id
+        p.next_split_id = (p.next_split_id + 1u16) & 0xFFFFu16
+        for idx in 0..total {
+            let start = idx * max_chunk
+            let end = if start + max_chunk > data.len() { data.len() } else { start + max_chunk }
+            let chunk: Vec<u8> = Vec.with_capacity(end - start)
+            for j in start..end {
+                chunk.push(data[j])
+            }
+            let seq = p.next_seq
+            p.next_seq = (p.next_seq + 1u32) & ORD_MASK
+            let frame = Frame {
+                reliability: .Unreliable,
+                reliable_index: 0u32,
+                has_reliable: false,
+                sequenced_index: 0u32,
+                has_sequenced: false,
+                ordered_index: 0u32,
+                has_ordered: false,
+                order_channel: 0u8,
+                split: .Some(SplitInfo {
+                    count: total.to_u32(),
+                    id: split_id,
+                    index: idx.to_u32(),
+                }),
+                payload: move chunk,
+            }
+            let frames: Vec<Frame> = Vec.with_capacity(1u64)
+            frames.push(frame)
+            let wire_opt = encode_frame_set(FrameSet { sequence_number: seq, frames: move frames })
+            let .Some(wire) = wire_opt else { return }
+            packets.push(wire)
+        }
+    }
+}
+
+pub enum SplitOutcome {
+    Complete(Vec<u8>)
+    Buffered
+    Rejected
+}
+
+fn insert_split_part(
+    mut p: Peer,
+    move b: SplitBucket,
+    sp: SplitInfo,
+    move data: Vec<u8>,
+    split_id: u16,
+) -> SplitOutcome {
+    let idx = sp.index.to_u64()
+    if !b.present[idx] {
+        let n = data.len()
+        b.present[idx] = true
+        b.parts[idx] = move data
+        b.received += 1u32
+        p.split_bytes_in_flight += n
+    }
+    if b.received == b.total {
+        let total_len: u64 = 0u64
+        for i in 0..b.parts.len() {
+            total_len += b.parts[i].len()
+        }
+        if total_len > MAX_TOTAL_SPLIT_BYTES {
+            return .Rejected
+        }
+        let full: Vec<u8> = Vec.with_capacity(total_len)
+        for i in 0..b.parts.len() {
+            full.push_bytes(b.parts[i].view_of())
+        }
+        if p.split_bytes_in_flight >= total_len {
+            p.split_bytes_in_flight -= total_len
+        } else {
+            p.split_bytes_in_flight = 0u64
+        }
+        .Complete(full)
+    } else {
+        p.splits.insert(split_id, move b)
+        .Buffered
+    }
+}
+
+fn reassemble_split(
+    mut p: Peer,
+    sp: SplitInfo,
+    move data: Vec<u8>,
+    now_ms: u64,
+) -> SplitOutcome {
+    if sp.count == 0u32 || sp.count > MAX_SPLIT_PARTS || sp.index >= sp.count {
+        return .Rejected
+    }
+    let exists = p.splits.contains(sp.id)
+    if !exists && p.splits.len() >= MAX_IN_FLIGHT_SPLITS {
+        return .Rejected
+    }
+    if p.split_bytes_in_flight + data.len() > MAX_TOTAL_SPLIT_BYTES {
+        return .Rejected
+    }
+    let held = p.splits.remove(sp.id)
+    match held {
+        .Some(existing) => {
+            if existing.total != sp.count {
+                p.splits.insert(sp.id, existing)
+                return .Rejected
+            }
+            insert_split_part(mut p, move existing, sp, move data, sp.id)
+        },
+        .None => {
+            let parts: Vec<Vec<u8>> = Vec.with_capacity(sp.count.to_u64())
+            let present: Vec<bool> = Vec.with_capacity(sp.count.to_u64())
+            for _ in 0..sp.count.to_u64() {
+                parts.push(Vec.new())
+                present.push(false)
+            }
+            let b = SplitBucket {
+                total: sp.count,
+                parts: parts,
+                present: present,
+                received: 0u32,
+                created_ms: now_ms,
+            }
+            insert_split_part(mut p, move b, sp, move data, sp.id)
+        },
+    }
+}
+
+fn deliver_payload(
+    mut p: Peer,
+    id: u64,
+    move payload: Vec<u8>,
+    now_ms: u64,
+    mut packets: Vec<Vec<u8>>,
+    mut events: Vec<RakEvent>,
+) {
+    if payload.is_empty() {
+        return
+    }
+    let first = payload[0]
+    if first == ID_CONNECTION_REQUEST {
+        if p.connected {
+            return
+        }
+        let req_time: i64 = if payload.len() >= 17u64 {
+            read_u64_be(payload.view_of(), 9u64).cast_signed()
+        } else {
+            0i64
+        }
+        let accepted = encode_connection_request_accepted(p.addr, req_time, now_ms.to_i64())
+        p.queue_unreliable(accepted, mut packets)
+    } else if first == ID_NEW_INCOMING_CONNECTION {
+        if !p.connected {
+            p.connected = true
+            events.push(RakEvent.Opened { id: id, addr: p.addr })
+        }
+    } else if first == ID_CONNECTED_PING {
+        let ping_time: i64 = if payload.len() >= 9u64 {
+            read_u64_be(payload.view_of(), 1u64).cast_signed()
+        } else {
+            0i64
+        }
+        let pong = encode_connected_pong(ping_time, now_ms.to_i64())
+        p.queue_unreliable(pong, mut packets)
+    } else if first == ID_DISCONNECTION_NOTIFICATION {
+        p.close()
+    } else if first == 0xFEu8 {
+        if p.connected {
+            events.push(RakEvent.Data { id: id, payload: move payload })
+        }
+    }
+}
+
+pub fn Peer.on_datagram(
+    mut p: Peer,
+    id: u64,
+    data: [u8],
+    now_ms: u64,
+    mut packets: Vec<Vec<u8>>,
+    mut events: Vec<RakEvent>,
+) {
+    p.last_activity_ms = now_ms
+    if data.is_empty() || p.closed {
+        return
+    }
+    let header = data[0]
+    if header == ID_ACK {
+        let ranges_opt = decode_ack_or_nack(data)
+        let .Some(ranges) = ranges_opt else { return }
+        ack_history(mut p, ranges, now_ms, mut packets)
+        return
+    }
+    if header == ID_NACK {
+        let ranges_opt = decode_ack_or_nack(data)
+        let .Some(ranges) = ranges_opt else { return }
+        retransmit_nack(mut p, ranges, now_ms, mut packets)
+        return
+    }
+    if (header & 0x80u8) == 0u8 {
+        return
+    }
+    let fs_opt = decode_frame_set(data)
+    let .Some(fs) = fs_opt else { return }
+    let ack_datagram = true
+    for fi in 0..fs.frames.len() {
+        let frame = fs.frames[fi]
+        let has_rel = frame.has_reliable
+        let rel_idx = frame.reliable_index
+        let has_ord = frame.has_ordered
+        let ord_idx_raw = frame.ordered_index
+        let order_channel = frame.order_channel
+        let split_opt = frame.split
+        let frame_payload = copy_slice(frame.payload.view_of())
+
+        if has_rel {
+            let ri = rel_idx & ORD_MASK
+            let rel_diff = ord_diff(ri, p.reliable_window_base)
+            if rel_diff >= 0x0080_0000u32 {
+                continue
+            }
+            if p.seen_reliable.contains(ri) {
+                continue
+            }
+            p.seen_reliable.insert(ri, true)
+            if rel_diff >= RELIABLE_WINDOW_SIZE {
+                let new_base = (ri + 0x0100_0000u32 - (RELIABLE_WINDOW_SIZE / 2u32)) & ORD_MASK
+                p.reliable_window_base = new_base
+                prune_seen_reliable(mut p)
+            }
+        }
+        let ord_opt: Option<u32> = if has_ord && order_channel == 0u8 {
+            .Some(ord_idx_raw & ORD_MASK)
+        } else {
+            .None
+        }
+        let payload: Vec<u8> = Vec.new()
+        match split_opt {
+            .Some(sp) => {
+                if !p.connected {
+                    ack_datagram = false
+                    continue
+                }
+                match reassemble_split(mut p, sp, move frame_payload, now_ms) {
+                    .Complete(full) => payload = move full,
+                    .Buffered => continue,
+                    .Rejected => {
+                        ack_datagram = false
+                        p.close()
+                        break
+                    },
+                }
+            },
+            .None => {
+                payload = move frame_payload
+            },
+        }
+        if payload.is_empty() {
+            if has_rel {
+                ack_datagram = false
+            }
+            continue
+        }
+        match ord_opt {
+            .Some(ord) => {
+                let diff = ord_diff(ord, p.next_ordered_recv)
+                if diff == 0u32 {
+                    deliver_payload(mut p, id, move payload, now_ms, mut packets, mut events)
+                    p.next_ordered_recv = (p.next_ordered_recv + 1u32) & ORD_MASK
+                    loop {
+                        let q = p.ordered_buf.remove(p.next_ordered_recv)
+                        match q {
+                            .Some(queued) => {
+                                deliver_payload(mut p, id, move queued, now_ms, mut packets, mut events)
+                                p.next_ordered_recv = (p.next_ordered_recv + 1u32) & ORD_MASK
+                                if p.closed { break }
+                            },
+                            .None => break,
+                        }
+                    }
+                } else if diff < 0x0080_0000u32 {
+                    if p.ordered_buf.len() < MAX_ORDERED_BUF {
+                        if !p.ordered_buf.contains(ord) {
+                            p.ordered_buf.insert(ord, move payload)
+                        }
+                    } else {
+                        ack_datagram = false
+                        p.close()
+                        break
+                    }
+                }
+            },
+            .None => {
+                deliver_payload(mut p, id, move payload, now_ms, mut packets, mut events)
+            },
+        }
+        if p.closed {
+            break
+        }
+    }
+    if ack_datagram && !p.closed {
+        p.pending_acks.push(fs.sequence_number)
+    }
+    if !p.pending_acks.is_empty() {
+        let acks: Vec<u32> = Vec.with_capacity(p.pending_acks.len())
+        for i in 0..p.pending_acks.len() {
+            acks.push(p.pending_acks[i])
+        }
+        p.pending_acks.clear()
+        packets.push(encode_ack_or_nack(ID_ACK, mut acks))
+    }
+}
+
+/// Periodic retransmission, split expiry and idle timeout handling.
+pub fn Peer.poll_tick(
+    mut p: Peer,
+    now_ms: u64,
+    mut packets: Vec<Vec<u8>>,
+) {
+    if p.closed {
+        return
+    }
+    if now_ms >= p.last_activity_ms && now_ms - p.last_activity_ms >= IDLE_TIMEOUT_MS {
+        p.close()
+        return
+    }
+    let exhausted = false
+    let resent: u64 = 0u64
+    let count = p.sent_history.len()
+    for i in 0..count {
+        if resent >= MAX_RETRANSMITS_PER_TICK {
+            break
+        }
+        let sent_at = p.sent_history[i].sent_at_ms
+        if now_ms >= sent_at && now_ms - sent_at >= RETRANSMIT_RTO_MS {
+            if p.sent_history[i].retries >= MAX_RETRANSMIT_RETRIES {
+                exhausted = true
+                break
+            }
+            if retransmit_at(mut p, i, now_ms, mut packets) {
+                resent += 1u64
+            } else {
+                exhausted = true
+                break
+            }
+        }
+    }
+    if exhausted {
+        p.close()
+        return
+    }
+    let keys = p.splits.keys_view()
+    let stale: Vec<u16> = Vec.new()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let view = p.splits.get_view(k)
+        match view {
+            .Some(b) => {
+                if now_ms >= b.created_ms && now_ms - b.created_ms >= SPLIT_TTL_MS {
+                    stale.push(k)
+                }
+            },
+            .None => {},
+        }
+    }
+    if !stale.is_empty() {
+        for i in 0..stale.len() {
+            let k = stale[i]
+            let removed = p.splits.remove(k)
+            match removed {
+                .Some(b) => {
+                    let bytes: u64 = 0u64
+                    for j in 0..b.parts.len() {
+                        bytes += b.parts[j].len()
+                    }
+                    if p.split_bytes_in_flight >= bytes {
+                        p.split_bytes_in_flight -= bytes
+                    } else {
+                        p.split_bytes_in_flight = 0u64
+                    }
+                },
+                .None => {},
+            }
+        }
+        p.close()
+    }
+}

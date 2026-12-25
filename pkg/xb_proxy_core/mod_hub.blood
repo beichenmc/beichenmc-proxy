@@ -1,0 +1,360 @@
+/// Cross-worker moderation store helpers, online session registry, and action
+/// dispatch bus for `SO_REUSEPORT` proxy workers.
+namespace xb_proxy_core
+
+pub struct OnlineSession {
+    pub worker_id: u64
+    pub fd: i32
+    pub name: str
+    pub ip: str
+}
+
+pub enum WorkerAction {
+    KickPlayer { target: str, reason: str }
+    KickIp { ip: str, reason: str }
+    NotifyPlayer { target: str, message: str }
+    NotifyStaff { perm: str, message: str }
+    Broadcast { message: str }
+    Stop
+}
+
+pub fn clone_worker_action(a: WorkerAction) -> WorkerAction {
+    match a {
+        .KickPlayer { target, reason } => .KickPlayer { target: target.clone(), reason: reason.clone() },
+        .KickIp { ip, reason } => .KickIp { ip: ip.clone(), reason: reason.clone() },
+        .NotifyPlayer { target, message } => .NotifyPlayer { target: target.clone(), message: message.clone() },
+        .NotifyStaff { perm, message } => .NotifyStaff { perm: perm.clone(), message: message.clone() },
+        .Broadcast { message } => .Broadcast { message: message.clone() },
+        .Stop => .Stop,
+    }
+}
+
+pub struct ProxyHub {
+    pub mailboxes: Vec<Vec<WorkerAction>>
+    pub sessions: Map<str, Vec<OnlineSession>>
+}
+
+pub fn ProxyHub.new(worker_count: u64) -> ProxyHub {
+    let boxes: Vec<Vec<WorkerAction>> = Vec.with_capacity(worker_count)
+    for _ in 0..worker_count {
+        boxes.push([])
+    }
+    ProxyHub {
+        mailboxes: move boxes,
+        sessions: Map.new(),
+    }
+}
+
+pub fn ProxyHub.register_session(mut h: ProxyHub, worker_id: u64, fd: i32, name: str, ip: str) {
+    let key = std.text.ascii_lower_str(name.trim())
+    if key.is_empty() {
+        return
+    }
+    let list: Vec<OnlineSession> = h.sessions.lookup(key) ?? []
+    let filtered: Vec<OnlineSession> = Vec.with_capacity(list.len() + 1)
+    for i in 0..list.len() {
+        let s = list[i]
+        if s.worker_id != worker_id || s.fd != fd {
+            filtered.push(OnlineSession {
+                worker_id: s.worker_id,
+                fd: s.fd,
+                name: s.name.clone(),
+                ip: s.ip.clone(),
+            })
+        }
+    }
+    filtered.push(OnlineSession {
+        worker_id: worker_id,
+        fd: fd,
+        name: name.trim().clone(),
+        ip: ip.trim().clone(),
+    })
+    h.sessions.insert(key, move filtered)
+}
+
+pub fn ProxyHub.unregister_session(mut h: ProxyHub, worker_id: u64, fd: i32, name: str) {
+    let key = std.text.ascii_lower_str(name.trim())
+    if key.is_empty() {
+        return
+    }
+    let held = h.sessions.remove(key)
+    let .Some(list) = held else { return }
+    let kept: Vec<OnlineSession> = Vec.with_capacity(list.len())
+    for i in 0..list.len() {
+        let s = list[i]
+        if s.worker_id != worker_id || s.fd != fd {
+            kept.push(OnlineSession {
+                worker_id: s.worker_id,
+                fd: s.fd,
+                name: s.name.clone(),
+                ip: s.ip.clone(),
+            })
+        }
+    }
+    if kept.len() > 0 {
+        h.sessions.insert(key, move kept)
+    }
+}
+
+pub fn ProxyHub.find_player_ip(h: ProxyHub, name: str) -> str {
+    let key = std.text.ascii_lower_str(name.trim())
+    if key.is_empty() {
+        return ""
+    }
+    if h.sessions.get_view(key) is .Some(list) {
+        if list.len() > 0 {
+            return list[list.len() - 1u64].ip.clone()
+        }
+    }
+    ""
+}
+
+pub fn ProxyHub.all_player_names(h: ProxyHub) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(h.sessions.len())
+    let keys = h.sessions.keys_view()
+    for i in 0..keys.len() {
+        if h.sessions.get_view(keys[i]) is .Some(list) {
+            if list.len() > 0 {
+                out.push(list[0].name.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn ProxyHub.enqueue_peers(mut h: ProxyHub, origin_worker: u64, action: WorkerAction) {
+    for i in 0..h.mailboxes.len() {
+        if i != origin_worker {
+            h.mailboxes[i].push(clone_worker_action(action))
+        }
+    }
+}
+
+pub fn ProxyHub.enqueue_all(mut h: ProxyHub, action: WorkerAction) {
+    for mbox in mut h.mailboxes {
+        mbox.push(clone_worker_action(action))
+    }
+}
+
+pub fn ProxyHub.drain_worker(mut h: ProxyHub, worker_id: u64) -> Vec<WorkerAction> {
+    if worker_id >= h.mailboxes.len() {
+        return []
+    }
+    let out: Vec<WorkerAction> = Vec.with_capacity(h.mailboxes[worker_id].len())
+    for i in 0..h.mailboxes[worker_id].len() {
+        out.push(clone_worker_action(h.mailboxes[worker_id][i]))
+    }
+    h.mailboxes[worker_id].clear()
+    out
+}
+
+pub linear struct SharedRuntime {
+    pub mod_store: std.sync.Shared<std.sync.Mutex<xb_proxy_addons.ModerationStore>>
+    pub hub: std.sync.Shared<std.sync.Mutex<ProxyHub>>
+    pub bus_version: std.sync.Shared<std.sync.Atomic<u64>>
+    pub worker_id: u64
+    pub worker_count: u64
+    pub punishments_path: str
+}
+
+pub fn SharedRuntime.release(move rt: SharedRuntime) {
+    let SharedRuntime { mod_store, hub, bus_version, worker_id: _, worker_count: _, punishments_path: _ } = move rt
+    std.sync.Shared.release_mutex(move mod_store)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_atomic(move bus_version)
+}
+
+pub fn wall_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+pub fn persist_moderation_json(path: str, json: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if path.is_empty() {
+        return
+    }
+    let dir = parent_dir(path)
+    if dir.len() > 0 && dir != "." && dir != "/" {
+        let _ = try {
+            std.sys.Fs.make_dir_all(dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let bytes = std.bytes.of_str(json)
+    let _ = try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to write moderation store $path")
+            false
+        },
+    }
+}
+
+pub fn register_online_player(rt: SharedRuntime, fd: i32, name: str, ip: str) {
+    if name.is_empty() {
+        return
+    }
+    std.sync.Shared.with_mutex(rt.hub) { h =>
+        h.register_session(rt.worker_id, fd, name, ip)
+    }
+}
+
+pub fn unregister_online_player(rt: SharedRuntime, fd: i32, name: str) {
+    if name.is_empty() {
+        return
+    }
+    std.sync.Shared.with_mutex(rt.hub) { h =>
+        h.unregister_session(rt.worker_id, fd, name)
+    }
+}
+
+pub fn find_online_player_ip(rt: SharedRuntime, name: str) -> str {
+    std.sync.Shared.with_mutex(rt.hub) { h =>
+        h.find_player_ip(name)
+    }
+}
+
+pub fn all_online_player_names(rt: SharedRuntime) -> Vec<str> {
+    std.sync.Shared.with_mutex(rt.hub) { h =>
+        h.all_player_names()
+    }
+}
+
+pub fn publish_peer_action(rt: SharedRuntime, action: WorkerAction) {
+    if rt.worker_count <= 1u64 {
+        return
+    }
+    std.sync.Shared.with_mutex(rt.hub) { h =>
+        h.enqueue_peers(rt.worker_id, action)
+    }
+    let _ = std.sync.Shared.with(rt.bus_version) { a =>
+        a.fetch_add(1u64, std.sync.Ordering.Release)
+    }
+}
+
+pub fn check_ban_shared(rt: SharedRuntime, username: str, ip: str, now_ms: i64) -> Option<xb_proxy_addons.PunishmentRecord> needs { std.sys.Fs, std.sys.Stdio } {
+    std.sync.Shared.with_mutex(rt.mod_store) { store =>
+        let res = store.check_ban(username, ip, now_ms)
+        if store.take_dirty_json() is .Some(json) {
+            persist_moderation_json(rt.punishments_path, json)
+        }
+        res
+    }
+}
+
+pub fn check_mute_shared(rt: SharedRuntime, username: str, now_ms: i64) -> Option<xb_proxy_addons.PunishmentRecord> needs { std.sys.Fs, std.sys.Stdio } {
+    std.sync.Shared.with_mutex(rt.mod_store) { store =>
+        let res = store.check_mute(username, now_ms)
+        if store.take_dirty_json() is .Some(json) {
+            persist_moderation_json(rt.punishments_path, json)
+        }
+        res
+    }
+}
+
+pub struct ModApplyOutcome {
+    pub ok: bool
+    pub reply_override: Vec<str>
+    pub kick_ip: str
+    pub disconnect_msg: str
+    pub target_notice: str
+    pub suppress_notify: bool
+}
+
+pub fn apply_moderation_store(
+    mut store: xb_proxy_addons.ModerationStore,
+    action: str,
+    target: str,
+    duration_ms: i64,
+    reason: str,
+    actor: str,
+    target_ip: str,
+    now_ms: i64,
+) -> ModApplyOutcome {
+    let out = ModApplyOutcome {
+        ok: true,
+        reply_override: [],
+        kick_ip: "",
+        disconnect_msg: "",
+        target_notice: "",
+        suppress_notify: false,
+    }
+    if !store.enabled {
+        // Keep `/kick` working even when `[bans].enabled = false` (skip persistence).
+        if action == "kick" {
+            return out
+        }
+        out.ok = false
+        out.suppress_notify = true
+        out.reply_override.push("Moderation is disabled ([bans].enabled = false).")
+        return out
+    }
+    if action == "ban" {
+        let rec = store.ban(target, target_ip, now_ms, actor, reason)
+        out.disconnect_msg = xb_proxy_addons.format_ban_disconnect(rec, now_ms)
+    } else if action == "tempban" {
+        let rec = store.tempban(target, target_ip, actor, duration_ms, reason, now_ms)
+        out.disconnect_msg = xb_proxy_addons.format_ban_disconnect(rec, now_ms)
+    } else if action == "ipban" {
+        let rec = store.ipban(target, target_ip, now_ms, actor, reason)
+        out.kick_ip = rec.ip.clone()
+        out.disconnect_msg = xb_proxy_addons.format_ban_disconnect(rec, now_ms)
+    } else if action == "unban" {
+        let removed = store.unban(target, actor, now_ms)
+        if !removed {
+            out.ok = false
+            out.suppress_notify = true
+            out.reply_override.push("No active ban found for $target.")
+        }
+    } else if action == "mute" {
+        let rec = store.mute(target, actor, reason, now_ms)
+        out.target_notice = xb_proxy_addons.format_mute_notice(rec, now_ms)
+    } else if action == "tempmute" {
+        let rec = store.tempmute(target, actor, duration_ms, reason, now_ms)
+        out.target_notice = xb_proxy_addons.format_mute_notice(rec, now_ms)
+    } else if action == "unmute" {
+        let removed = store.unmute(target, actor, now_ms)
+        if !removed {
+            out.ok = false
+            out.suppress_notify = true
+            out.reply_override.push("No active mute found for $target.")
+        }
+    } else if action == "warn" {
+        let _ = store.warn(target, actor, reason, now_ms)
+    } else if action == "kick" {
+        let _ = store.kick(target, actor, reason, now_ms)
+    } else if action == "check" {
+        out.suppress_notify = true
+        out.reply_override = store.check_summary(target, now_ms)
+    } else if action == "history" {
+        out.suppress_notify = true
+        out.reply_override = store.history_lines(target, 10u64, now_ms)
+    } else {
+        out.ok = false
+        out.suppress_notify = true
+        out.reply_override.push("Unknown moderation action: $action")
+    }
+    out
+}
+
+pub fn apply_moderation_shared(
+    rt: SharedRuntime,
+    action: str,
+    target: str,
+    duration_ms: i64,
+    reason: str,
+    actor: str,
+    target_ip: str,
+    now_ms: i64,
+) -> ModApplyOutcome needs { std.sys.Fs, std.sys.Stdio } {
+    std.sync.Shared.with_mutex(rt.mod_store) { store =>
+        let out = apply_moderation_store(mut store, action, target, duration_ms, reason, actor, target_ip, now_ms)
+        if store.take_dirty_json() is .Some(json) {
+            persist_moderation_json(rt.punishments_path, json)
+        }
+        out
+    }
+}

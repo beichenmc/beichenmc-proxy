@@ -1,0 +1,3209 @@
+/// Stateful bidirectional packet translator for Java protocols 763..779.
+namespace xb_via
+
+pub const LOGIN_S2C_HELLO: u16 = 3
+pub const LOGIN_S2C_FINISHED: u16 = 7
+pub const LOGIN_C2S_HELLO: u16 = 2
+pub const LOGIN_C2S_ACK: u16 = 4
+
+pub const CONFIG_S2C_COC: u16 = 1
+pub const CONFIG_S2C_DISCONNECT: u16 = 6
+pub const CONFIG_S2C_FINISH: u16 = 7
+pub const CONFIG_S2C_KEEPALIVE: u16 = 8
+pub const CONFIG_S2C_PING: u16 = 9
+pub const CONFIG_S2C_REGDATA: u16 = 11
+pub const CONFIG_S2C_RP: u16 = 13
+pub const CONFIG_S2C_RPPUSH: u16 = 15
+pub const CONFIG_S2C_KNOWN: u16 = 16
+pub const CONFIG_S2C_TAGS: u16 = 22
+
+pub const CONFIG_C2S_ACCEPT: u16 = 0
+pub const CONFIG_C2S_CLIENTINFO: u16 = 1
+pub const CONFIG_C2S_FINISH: u16 = 5
+pub const CONFIG_C2S_KEEPALIVE: u16 = 6
+pub const CONFIG_C2S_PONG: u16 = 7
+pub const CONFIG_C2S_RP: u16 = 8
+pub const CONFIG_C2S_KNOWN: u16 = 9
+
+pub const PLAY_S2C_ADD_ENTITY: u16 = 0
+pub const PLAY_S2C_ORB: u16 = 2
+pub const PLAY_S2C_ADD_PLAYER: u16 = 3
+pub const PLAY_S2C_ADD_TRANSIENT: u16 = 4
+pub const PLAY_S2C_ANIMATE: u16 = 5
+pub const PLAY_S2C_BLOCK_ENTITY: u16 = 9
+pub const PLAY_S2C_BLOCK_EVENT: u16 = 10
+pub const PLAY_S2C_BLOCK_UPDATE: u16 = 11
+pub const PLAY_S2C_CHUNK_BATCH_FIN: u16 = 15
+pub const PLAY_S2C_CHUNK_BATCH_START: u16 = 16
+pub const PLAY_S2C_COMMANDS: u16 = 21
+pub const PLAY_S2C_CONTAINER_CONTENT: u16 = 23
+pub const PLAY_S2C_CONTAINER_SLOT: u16 = 25
+pub const PLAY_S2C_DISCONNECT: u16 = 38
+pub const PLAY_S2C_RECIPE_BOOK_ADD: u16 = 84
+pub const PLAY_S2C_SET_TIME: u16 = 125
+pub const PLAY_S2C_DISGUISED_CHAT: u16 = 39
+pub const PLAY_S2C_ENTITY_POS_SYNC: u16 = 41
+pub const PLAY_S2C_CHUNK: u16 = 51
+pub const PLAY_S2C_PARTICLES: u16 = 53
+pub const PLAY_S2C_LOGIN: u16 = 55
+pub const PLAY_S2C_MOVE_ENTITY_POS: u16 = 60
+pub const PLAY_S2C_MOVE_ENTITY_POS_ROT: u16 = 61
+pub const PLAY_S2C_MOVE_ENTITY_ROT: u16 = 62
+pub const PLAY_S2C_PLACE_GHOST_RECIPE: u16 = 69
+pub const PLAY_S2C_PLAYER_CHAT: u16 = 71
+pub const PLAY_S2C_PLAYER_POSITION: u16 = 78
+pub const PLAY_S2C_ROTATE_HEAD: u16 = 94
+pub const PLAY_S2C_RESOURCE_PACK: u16 = 90
+pub const PLAY_S2C_RESOURCE_PACK_PUSH: u16 = 92
+pub const PLAY_S2C_ACTION_BAR: u16 = 99
+pub const PLAY_S2C_CURSOR_ITEM: u16 = 108
+pub const PLAY_S2C_SET_ENTITY_DATA: u16 = 111
+pub const PLAY_S2C_SET_ENTITY_MOTION: u16 = 113
+pub const PLAY_S2C_SET_EQUIPMENT: u16 = 114
+pub const PLAY_S2C_SET_PLAYER_INV: u16 = 120
+pub const PLAY_S2C_SUBTITLE: u16 = 124
+pub const PLAY_S2C_TITLE: u16 = 126
+pub const PLAY_S2C_SWING_ANIMATION: u16 = 134
+pub const PLAY_S2C_SYSTEM_CHAT: u16 = 135
+pub const PLAY_S2C_TELEPORT_ENTITY: u16 = 139
+pub const PLAY_S2C_UPDATE_ADVANCEMENTS: u16 = 144
+pub const PLAY_S2C_UPDATE_RECIPES: u16 = 148
+pub const PLAY_S2C_UPDATE_TAGS: u16 = 149
+
+pub const PLAY_C2S_ACCEPT_TELEPORTATION: u16 = 0
+pub const PLAY_C2S_ATTACK: u16 = 1
+pub const PLAY_C2S_CHAT: u16 = 6
+pub const PLAY_C2S_CHAT_COMMAND: u16 = 8
+pub const PLAY_C2S_CHAT_COMMAND_SIGNED: u16 = 9
+pub const PLAY_C2S_CLIENT_INFO: u16 = 13
+pub const PLAY_C2S_CLIENT_TICK_END: u16 = 14
+pub const PLAY_C2S_MOVE_PLAYER_POS: u16 = 32
+pub const PLAY_C2S_MOVE_PLAYER_POS_ROT: u16 = 33
+pub const PLAY_C2S_MOVE_PLAYER_ROT: u16 = 34
+pub const PLAY_C2S_MOVE_PLAYER_STATUS_ONLY: u16 = 35
+pub const PLAY_C2S_PLAYER_ACTION: u16 = 44
+pub const PLAY_C2S_PLAYER_COMMAND: u16 = 45
+pub const PLAY_C2S_PLAYER_LOADED: u16 = 47
+pub const PLAY_C2S_USE_ITEM: u16 = 71
+pub const PLAY_C2S_USE_ITEM_ON: u16 = 72
+pub const PLAY_C2S_CONTAINER_CLICK: u16 = 18
+pub const PLAY_C2S_CONTAINER_CLOSE: u16 = 19
+pub const PLAY_C2S_CUSTOM_PAYLOAD: u16 = 23
+pub const PLAY_C2S_EDIT_BOOK: u16 = 26
+pub const PLAY_C2S_INTERACT: u16 = 28
+pub const PLAY_C2S_PLAYER_INPUT: u16 = 46
+pub const PLAY_C2S_RESOURCE_PACK: u16 = 53
+pub const PLAY_C2S_CREATIVE_SLOT: u16 = 60
+pub const PLAY_C2S_SET_GAME_RULE: u16 = 61
+pub const PLAY_C2S_SWING: u16 = 68
+
+fn empty_vec() -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    v
+}
+
+fn one_packet(id: i32, body: [u8]) -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = Vec.with_capacity(1u64)
+    v.push(wrap_packet(id, body))
+    v
+}
+
+fn copy_body(body: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(body.len())
+    v.push_bytes(body)
+    v
+}
+
+/// Translate one packet (payload includes the VarInt packet ID). Returns packet
+/// payloads in the destination protocol, each including its packet ID. `None`
+/// means malformed input; an empty Vec means the packet is dropped.
+pub fn translate(
+    mut session: ViaSession,
+    maps: Mappings,
+    clientbound: bool,
+    phase: u8,
+    payload: [u8],
+) -> Option<Vec<Vec<u8>>> {
+    if session.client == session.backend {
+        let v: Vec<Vec<u8>> = Vec.with_capacity(1u64)
+        v.push(copy_body(payload))
+        return .Some(v)
+    }
+    let r = Reader.new(payload)
+    let raw_id = r.read_varint()?
+    let body = r.rest()
+    let src = if clientbound { session.backend } else { session.client }
+    let dst = if clientbound { session.client } else { session.backend }
+    let canon_opt = maps.raw_to_canon(phase, clientbound, src, raw_id)
+    let .Some(canon) = canon_opt else { return .Some(empty_vec()) }
+    if phase == 0u8 {
+        if clientbound {
+            return login_s2c(mut session, maps, canon, body, src, dst)
+        }
+        return login_c2s(mut session, maps, canon, body, src, dst)
+    }
+    if phase == 1u8 {
+        if clientbound {
+            return config_s2c(mut session, maps, canon, body, src, dst)
+        }
+        return config_c2s(mut session, maps, canon, body, src, dst)
+    }
+    if phase == 2u8 {
+        if clientbound {
+            return play_s2c(mut session, maps, canon, body, src, dst)
+        }
+        return play_c2s(mut session, maps, canon, body, src, dst)
+    }
+    .None
+}
+
+// ---- Login ----
+
+fn login_s2c(
+    mut session: ViaSession,
+    maps: Mappings,
+    canon: u16,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<Vec<u8>>> {
+    let .Some(dst_id) = maps.canon_to_raw(0u8, true, dst, canon) else {
+        return .Some(empty_vec())
+    }
+    if canon == LOGIN_S2C_HELLO {
+        let src_auth = src >= P_1_20_5
+        let dst_auth = dst >= P_1_20_5
+        if src_auth == dst_auth {
+            return .Some(one_packet(dst_id, body))
+        }
+        let r = Reader.new(body)
+        let out = std.bytes.Bytes.with_capacity(body.len() + 2u64)
+        copy_str(mut r, mut out, 32767u64)?
+        copy_byte_array(mut r, mut out, 1048576u64)?
+        copy_byte_array(mut r, mut out, 1048576u64)?
+        let should_auth = if src_auth { r.read_bool()? } else { true }
+        if dst_auth {
+            push_bool(mut out, should_auth)
+        }
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    if canon == LOGIN_S2C_FINISHED {
+        let src_strict = src == P_1_20_5 || src == P_1_21
+        let dst_strict = dst == P_1_20_5 || dst == P_1_21
+        let src_sid = src >= P_26_2
+        let dst_sid = dst >= P_26_2
+        let src_opts = src >= P_26_4
+        let dst_opts = dst >= P_26_4
+        if src_strict == dst_strict && src_sid == dst_sid && src_opts == dst_opts {
+            return .Some(one_packet(dst_id, body))
+        }
+        let r = Reader.new(body)
+        let out = std.bytes.Bytes.with_capacity(body.len() + 17u64)
+        copy_bytes(mut r, mut out, 16u64)? // uuid
+        copy_str(mut r, mut out, 32767u64)? // username
+        let n = r.read_count(64u64)?
+        push_varint(mut out, n)
+        for _ in 0..n.to_u64() {
+            copy_str(mut r, mut out, 32767u64)?
+            copy_str(mut r, mut out, 32767u64)?
+            let hs = r.read_bool()?
+            push_bool(mut out, hs)
+            if hs {
+                copy_str(mut r, mut out, 32767u64)?
+            }
+        }
+        let strict = if src_strict && !r.is_empty() { r.read_bool()? } else { false }
+        let sid_opt: Option<Vec<u8>> = if src_sid && r.remaining() >= 16u64 {
+            .Some(r.read_uuid_bytes()?)
+        } else {
+            .None
+        }
+        let opts = if src_opts && !r.is_empty() { r.read_u8()? } else { 0u8 }
+        if dst_strict {
+            push_bool(mut out, strict)
+        }
+        if dst_sid {
+            if sid_opt is .Some(sid) {
+                out.push_bytes(sid)
+            } else {
+                push_uuid_nil(mut out)
+            }
+        }
+        if dst_opts {
+            out.push_byte(opts)
+        }
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    .Some(one_packet(dst_id, body))
+}
+
+fn login_c2s(
+    mut session: ViaSession,
+    maps: Mappings,
+    canon: u16,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<Vec<u8>>> {
+    let .Some(dst_id) = maps.canon_to_raw(0u8, false, dst, canon) else {
+        return .Some(empty_vec())
+    }
+    if canon == LOGIN_C2S_HELLO {
+        let src_opt = src == P_1_20
+        let dst_opt = dst == P_1_20
+        if src_opt == dst_opt {
+            return .Some(one_packet(dst_id, body))
+        }
+        let r = Reader.new(body)
+        let out = std.bytes.Bytes.with_capacity(body.len() + 17u64)
+        let name = r.read_str(32767u64)?
+        push_str(mut out, name)
+        let uuid = if src_opt {
+            let has_uuid = r.read_bool()?
+            if has_uuid {
+                r.read_uuid_bytes()?
+            } else {
+                // Offline UUID v3 requires MD5("OfflinePlayer:" + name).
+                // Emit a deterministic all-zero UUID rather than fabricating a
+                // wrong hash.
+                zero_uuid_vec()
+            }
+        } else {
+            r.read_uuid_bytes()?
+        }
+        if dst_opt {
+            push_bool(mut out, true)
+        }
+        out.push_bytes(uuid)
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    .Some(one_packet(dst_id, body))
+}
+
+fn zero_uuid_vec() -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(16u64)
+    for _ in 0..16u64 {
+        v.push(0u8)
+    }
+    v
+}
+
+// ---- Configuration ----
+
+fn config_s2c(
+    mut session: ViaSession,
+    maps: Mappings,
+    canon: u16,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<Vec<u8>>> {
+    if !ver_has_config_phase(dst) {
+        // Virtual Configuration absorption for 1.20.1 clients.
+        if canon == CONFIG_S2C_COC {
+            if maps.canon_to_raw(1u8, false, src, CONFIG_C2S_ACCEPT) is .Some(accept_id) {
+                session.config.pending_backend.push(wrap_packet(accept_id, empty_bytes()))
+            }
+            return .Some(empty_vec())
+        }
+        if canon == CONFIG_S2C_KNOWN {
+            if maps.canon_to_raw(1u8, false, src, CONFIG_C2S_KNOWN) is .Some(skp_id) {
+                session.config.pending_backend.push(wrap_packet(skp_id, [0u8]))
+            }
+            return .Some(empty_vec())
+        }
+        if canon == CONFIG_S2C_REGDATA {
+            if src <= P_1_20_3 {
+                let r = Reader.new(body)
+                let codec = nbt_read(mut r, ver_has_nameless_nbt(src))?
+                let _ = ingest_legacy_registry_codec(maps, codec, src, dst, mut session.config)
+            } else {
+                let _ = translate_registry_data(maps, body, src, dst, mut session.config)?
+            }
+            return .Some(empty_vec())
+        }
+        if canon == CONFIG_S2C_TAGS {
+            let out_opt = translate_update_tags_with_state(maps, body, src, dst, session.config)
+            session.config.deferred_update_tags = out_opt
+            return .Some(empty_vec())
+        }
+        if canon == CONFIG_S2C_FINISH {
+            if maps.canon_to_raw(1u8, false, src, CONFIG_C2S_FINISH) is .Some(fin_id) {
+                session.config.pending_backend.push(wrap_packet(fin_id, empty_bytes()))
+            }
+            return .Some(empty_vec())
+        }
+        if canon == CONFIG_S2C_PING {
+            if maps.canon_to_raw(1u8, false, src, CONFIG_C2S_PONG) is .Some(pong_id) {
+                session.config.pending_backend.push(wrap_packet(pong_id, body))
+            }
+            return .Some(empty_vec())
+        }
+        if canon == CONFIG_S2C_KEEPALIVE {
+            if maps.canon_to_raw(1u8, false, src, CONFIG_C2S_KEEPALIVE) is .Some(ka_id) {
+                session.config.pending_backend.push(wrap_packet(ka_id, body))
+            }
+            return .Some(empty_vec())
+        }
+        return .Some(empty_vec())
+    }
+
+    if canon == CONFIG_S2C_KNOWN && dst <= P_1_20_3 {
+        if maps.canon_to_raw(1u8, false, src, CONFIG_C2S_KNOWN) is .Some(skp_id) {
+            session.config.pending_backend.push(wrap_packet(skp_id, [0u8]))
+        }
+        return .Some(empty_vec())
+    }
+    if canon == CONFIG_S2C_COC && dst < P_1_21_9 {
+        if maps.canon_to_raw(1u8, false, src, CONFIG_C2S_ACCEPT) is .Some(acc_id) {
+            session.config.pending_backend.push(wrap_packet(acc_id, empty_bytes()))
+        }
+        return .Some(empty_vec())
+    }
+    if canon == CONFIG_S2C_RPPUSH && dst == P_1_20_2 {
+        let .Some(rp_id) = maps.canon_to_raw(1u8, true, dst, CONFIG_S2C_RP) else {
+            return .Some(empty_vec())
+        }
+        let r = Reader.new(body)
+        let out = std.bytes.Bytes.with_capacity(body.len() + 8u64)
+        let _ = r.read_bytes(16u64)?
+        copy_str(mut r, mut out, 32767u64)?
+        copy_str(mut r, mut out, 32767u64)?
+        push_bool(mut out, r.read_bool()?)
+        copy_opt_text_nbt(mut r, mut out, src, dst)?
+        return .Some(one_packet(rp_id, finish(move out)))
+    }
+    if canon == CONFIG_S2C_RP && dst >= P_1_20_3 {
+        let .Some(push_id) = maps.canon_to_raw(1u8, true, dst, CONFIG_S2C_RPPUSH) else {
+            return .Some(empty_vec())
+        }
+        let r = Reader.new(body)
+        let out = std.bytes.Bytes.with_capacity(body.len() + 24u64)
+        let url = r.read_str(32767u64)?
+        let hash = r.read_str(32767u64)?
+        let forced = r.read_bool()?
+        push_uuid_nil(mut out)
+        push_str(mut out, url)
+        push_str(mut out, hash)
+        push_bool(mut out, forced)
+        copy_opt_text_nbt(mut r, mut out, src, dst)?
+        return .Some(one_packet(push_id, finish(move out)))
+    }
+
+    let .Some(dst_id) = maps.canon_to_raw(1u8, true, dst, canon) else {
+        return .Some(empty_vec())
+    }
+    if canon == CONFIG_S2C_KNOWN {
+        let out = translate_s2c_select_known_packs(body, dst, mut session.config)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == CONFIG_S2C_REGDATA {
+        if src <= P_1_20_3 {
+            let r = Reader.new(body)
+            let codec = nbt_read(mut r, ver_has_nameless_nbt(src))?
+            if dst <= P_1_20_3 {
+                let _ = ingest_legacy_registry_codec(maps, codec, src, dst, mut session.config)
+                cfg_mark_sent(mut session.config, "__legacy_codec__")
+                return .Some(one_packet(dst_id, body))
+            }
+            let bodies = ingest_legacy_registry_codec(maps, codec, src, dst, mut session.config)
+            let pkts = empty_vec()
+            for i in 0..bodies.len() {
+                pkts.push(wrap_packet(dst_id, bodies[i].view_of()))
+            }
+            return .Some(pkts)
+        }
+        let out = translate_registry_data(maps, body, src, dst, mut session.config)?
+        if out.len() == 0u64 {
+            return .Some(empty_vec())
+        }
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == CONFIG_S2C_TAGS {
+        let out = translate_update_tags_with_state(maps, body, src, dst, session.config)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == CONFIG_S2C_FINISH {
+        let pkts = empty_vec()
+        if src != dst {
+            let bodies = build_missing_registries_before_finish(maps, dst, mut session.config)
+            if maps.canon_to_raw(1u8, true, dst, CONFIG_S2C_REGDATA) is .Some(reg_id) {
+                for i in 0..bodies.len() {
+                    pkts.push(wrap_packet(reg_id, bodies[i].view_of()))
+                }
+            }
+        }
+        pkts.push(wrap_packet(dst_id, body))
+        return .Some(pkts)
+    }
+    if canon == CONFIG_S2C_DISCONNECT {
+        let out = translate_text_packet_body(body, src, dst)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == CONFIG_S2C_RPPUSH {
+        if !needs_text_rewrite(src, dst) {
+            return .Some(one_packet(dst_id, body))
+        }
+        let r = Reader.new(body)
+        let out = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+        copy_bytes(mut r, mut out, 16u64)?
+        copy_str(mut r, mut out, 32767u64)?
+        copy_str(mut r, mut out, 32767u64)?
+        push_bool(mut out, r.read_bool()?)
+        copy_opt_text_nbt(mut r, mut out, src, dst)?
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    .Some(one_packet(dst_id, body))
+}
+
+fn config_c2s(
+    mut session: ViaSession,
+    maps: Mappings,
+    canon: u16,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<Vec<u8>>> {
+    let .Some(dst_id) = maps.canon_to_raw(1u8, false, dst, canon) else {
+        return .Some(empty_vec())
+    }
+    if canon == CONFIG_C2S_KNOWN {
+        let out = translate_c2s_select_known_packs(body, src, mut session.config)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == CONFIG_C2S_CLIENTINFO {
+        let out = translate_client_information(body, src, dst)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == CONFIG_C2S_RP {
+        let src_uuid = src >= P_1_20_3
+        let dst_uuid = dst >= P_1_20_3
+        if src_uuid == dst_uuid {
+            return .Some(one_packet(dst_id, body))
+        }
+        let r = Reader.new(body)
+        let out = std.bytes.Bytes.with_capacity(24u64)
+        let uuid = if src_uuid { r.read_uuid_bytes()? } else { zero_uuid_vec() }
+        let status = r.read_varint()?
+        if dst_uuid {
+            out.push_bytes(uuid)
+        }
+        push_varint(mut out, status)
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    .Some(one_packet(dst_id, body))
+}
+
+// ---- Play clientbound ----
+
+fn play_s2c(
+    mut session: ViaSession,
+    maps: Mappings,
+    canon: u16,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<Vec<u8>>> {
+    // 778 <-> 779 are wire-identical clientbound (only serverbound SetGameRule differs).
+    if src >= P_26_4 && dst >= P_26_4 {
+        let .Some(dst_id) = maps.canon_to_raw(2u8, true, dst, canon) else {
+            return .Some(empty_vec())
+        }
+        return .Some(one_packet(dst_id, body))
+    }
+
+    // Chunk batching did not exist on 1.20.1.
+    if src >= P_1_20_2 && dst < P_1_20_2 {
+        if canon == PLAY_S2C_CHUNK_BATCH_START {
+            return .Some(empty_vec())
+        }
+        if canon == PLAY_S2C_CHUNK_BATCH_FIN {
+            if maps.canon_to_raw(2u8, false, src, 11u16) is .Some(ack_id) {
+                let b = std.bytes.Bytes.with_capacity(4u64)
+                push_f32(mut b, 9.0f32)
+                session.play.pending_backend.push(wrap_packet(ack_id, finish(move b)))
+            }
+            return .Some(empty_vec())
+        }
+    }
+
+    // Special cross-named packets first.
+    if canon == PLAY_S2C_ORB && dst >= P_1_21_5 {
+        let .Some(add_id) = maps.canon_to_raw(2u8, true, dst, PLAY_S2C_ADD_ENTITY) else {
+            return .Some(empty_vec())
+        }
+        let .Some(xp_type) = maps.registry_id_by_name(REG_ENTITY_TYPE, dst, "minecraft:experience_orb") else {
+            return .Some(empty_vec())
+        }
+        let r = Reader.new(body)
+        let eid = r.read_varint()?
+        play_set_entity_type(mut session.play, eid, "minecraft:experience_orb")
+        let x = r.read_f64()?
+        let y = r.read_f64()?
+        let z = r.read_f64()?
+        let val = r.read_i16()?
+        let out = std.bytes.Bytes.with_capacity(64u64)
+        push_varint(mut out, eid)
+        push_uuid_nil(mut out)
+        push_varint(mut out, xp_type)
+        push_f64(mut out, x)
+        push_f64(mut out, y)
+        push_f64(mut out, z)
+        if dst >= P_1_21_9 {
+            out.push_byte(0u8) // zero lp vec3
+            push_i8(mut out, 0i8)
+            push_i8(mut out, 0i8)
+            push_i8(mut out, 0i8)
+            push_varint(mut out, val.to_i32())
+        } else {
+            push_i8(mut out, 0i8)
+            push_i8(mut out, 0i8)
+            push_i8(mut out, 0i8)
+            push_varint(mut out, val.to_i32())
+            push_i16(mut out, 0i16)
+            push_i16(mut out, 0i16)
+            push_i16(mut out, 0i16)
+        }
+        return .Some(one_packet(add_id, finish(move out)))
+    }
+    if canon == PLAY_S2C_ADD_PLAYER && dst >= P_1_20_2 {
+        let .Some(add_id) = maps.canon_to_raw(2u8, true, dst, PLAY_S2C_ADD_ENTITY) else {
+            return .Some(empty_vec())
+        }
+        let .Some(player_et) = maps.registry_id_by_name(REG_ENTITY_TYPE, dst, "minecraft:player") else {
+            return .Some(empty_vec())
+        }
+        let r = Reader.new(body)
+        let eid = r.read_varint()?
+        play_set_entity_type(mut session.play, eid, "minecraft:player")
+        let uuid = r.read_uuid_bytes()?
+        let x = r.read_f64()?
+        let y = r.read_f64()?
+        let z = r.read_f64()?
+        let yaw = r.read_i8()?
+        let pitch = r.read_i8()?
+        let out = std.bytes.Bytes.with_capacity(64u64)
+        push_varint(mut out, eid)
+        out.push_bytes(uuid)
+        push_varint(mut out, player_et)
+        push_f64(mut out, x)
+        push_f64(mut out, y)
+        push_f64(mut out, z)
+        if dst >= P_1_21_9 {
+            out.push_byte(0u8)
+            push_i8(mut out, pitch)
+            push_i8(mut out, yaw)
+            push_i8(mut out, yaw)
+            push_varint(mut out, 0)
+        } else {
+            push_i8(mut out, pitch)
+            push_i8(mut out, yaw)
+            push_i8(mut out, yaw)
+            push_varint(mut out, 0)
+            push_i16(mut out, 0i16)
+            push_i16(mut out, 0i16)
+            push_i16(mut out, 0i16)
+        }
+        return .Some(one_packet(add_id, finish(move out)))
+    }
+    if canon == PLAY_S2C_SWING_ANIMATION && dst < P_26_3 {
+        let r = Reader.new(body)
+        let eid = r.read_varint()?
+        let hand = r.read_varint()?
+        let anim = if !r.is_empty() { r.read_varint()? } else { 1i32 }
+        if anim == 0i32 {
+            return .Some(empty_vec())
+        }
+        let .Some(anim_id) = maps.canon_to_raw(2u8, true, dst, PLAY_S2C_ANIMATE) else {
+            return .Some(empty_vec())
+        }
+        let out = std.bytes.Bytes.with_capacity(8u64)
+        push_varint(mut out, eid)
+        out.push_byte(if hand == 0i32 { 0u8 } else { 3u8 })
+        return .Some(one_packet(anim_id, finish(move out)))
+    }
+    if canon == PLAY_S2C_ADD_TRANSIENT {
+        let target_canon = if dst < P_26_3 { PLAY_S2C_BLOCK_UPDATE } else { PLAY_S2C_ADD_TRANSIENT }
+        let target_id = if maps.canon_to_raw(2u8, true, dst, target_canon) is .Some(id) {
+            id
+        } else if maps.canon_to_raw(2u8, true, dst, PLAY_S2C_BLOCK_UPDATE) is .Some(id2) {
+            id2
+        } else {
+            return .Some(empty_vec())
+        }
+        let out = translate_block_update(maps, body, src, dst)?
+        return .Some(one_packet(target_id, out))
+    }
+    if canon == PLAY_S2C_RESOURCE_PACK_PUSH && dst <= P_1_20_2 {
+        let .Some(rp_id) = maps.canon_to_raw(2u8, true, dst, PLAY_S2C_RESOURCE_PACK) else {
+            return .Some(empty_vec())
+        }
+        let r = Reader.new(body)
+        let out = std.bytes.Bytes.with_capacity(body.len() + 8u64)
+        let _ = r.read_bytes(16u64)?
+        copy_str(mut r, mut out, 32767u64)?
+        copy_str(mut r, mut out, 32767u64)?
+        push_bool(mut out, r.read_bool()?)
+        copy_opt_text_nbt(mut r, mut out, src, dst)?
+        return .Some(one_packet(rp_id, finish(move out)))
+    }
+    if canon == PLAY_S2C_RESOURCE_PACK && dst >= P_1_20_3 {
+        let .Some(push_id) = maps.canon_to_raw(2u8, true, dst, PLAY_S2C_RESOURCE_PACK_PUSH) else {
+            return .Some(empty_vec())
+        }
+        let r = Reader.new(body)
+        let out = std.bytes.Bytes.with_capacity(body.len() + 24u64)
+        let url = r.read_str(32767u64)?
+        let hash = r.read_str(32767u64)?
+        let forced = r.read_bool()?
+        push_uuid_nil(mut out)
+        push_str(mut out, url)
+        push_str(mut out, hash)
+        push_bool(mut out, forced)
+        copy_opt_text_nbt(mut r, mut out, src, dst)?
+        return .Some(one_packet(push_id, finish(move out)))
+    }
+    if canon == PLAY_S2C_SET_PLAYER_INV {
+        if dst <= P_1_21 {
+            let .Some(ss_id) = maps.canon_to_raw(2u8, true, dst, PLAY_S2C_CONTAINER_SLOT) else {
+                return .Some(empty_vec())
+            }
+            let r = Reader.new(body)
+            let slot = r.read_varint()?
+            let out = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+            push_i8(mut out, -2i8)
+            push_varint(mut out, 0)
+            push_i16(mut out, slot.to_i16())
+            let slot_out = translate_slot(maps, r.rest(), src, dst)?
+            out.push_bytes(slot_out)
+            return .Some(one_packet(ss_id, finish(move out)))
+        }
+        let .Some(dst_id) = maps.canon_to_raw(2u8, true, dst, canon) else {
+            return .Some(empty_vec())
+        }
+        let r = Reader.new(body)
+        let out = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+        push_varint(mut out, r.read_varint()?)
+        let slot_out = translate_slot(maps, r.rest(), src, dst)?
+        out.push_bytes(slot_out.view_of())
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    if canon == PLAY_S2C_CURSOR_ITEM {
+        if dst <= P_1_21 {
+            let .Some(ss_id) = maps.canon_to_raw(2u8, true, dst, PLAY_S2C_CONTAINER_SLOT) else {
+                return .Some(empty_vec())
+            }
+            let r = Reader.new(body)
+            let out = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+            push_i8(mut out, -1i8)
+            push_varint(mut out, 0)
+            push_i16(mut out, -1i16)
+            let slot_out = translate_slot(maps, r.rest(), src, dst)?
+            out.push_bytes(slot_out)
+            return .Some(one_packet(ss_id, finish(move out)))
+        }
+        let .Some(dst_id) = maps.canon_to_raw(2u8, true, dst, canon) else {
+            return .Some(empty_vec())
+        }
+        let out = translate_slot(maps, body, src, dst)?
+        return .Some(one_packet(dst_id, out))
+    }
+
+    let .Some(dst_id) = maps.canon_to_raw(2u8, true, dst, canon) else {
+        return .Some(empty_vec())
+    }
+
+    if canon == PLAY_S2C_SET_TIME {
+        let out = translate_set_time(body, src, dst)?
+        if out.len() == 0u64 {
+            return .Some(empty_vec())
+        }
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == PLAY_S2C_RECIPE_BOOK_ADD {
+        let out = translate_recipe_book_add(maps, body, src, dst)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == PLAY_S2C_UPDATE_RECIPES {
+        let out = translate_update_recipes(maps, body, src, dst)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == PLAY_S2C_UPDATE_ADVANCEMENTS {
+        let out = translate_update_advancements(maps, body, src, dst)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == PLAY_S2C_PLACE_GHOST_RECIPE {
+        let out = translate_place_ghost_recipe(maps, body, src, dst)?
+        if out.len() == 0u64 {
+            return .Some(empty_vec())
+        }
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == PLAY_S2C_CHUNK {
+        let out = translate_level_chunk(maps, body, src, dst, session.config)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == 54u16 { // LightUpdate
+        let out = translate_light_update(body, src, dst)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == 17u16 { // ChunksBiomes
+        let out = translate_chunks_biomes(maps, body, src, dst, session.config)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == PLAY_S2C_BLOCK_UPDATE {
+        let out = translate_block_update(maps, body, src, dst)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == 95u16 { // SectionBlocksUpdate
+        let out = translate_section_blocks_update(maps, body, src, dst)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == PLAY_S2C_BLOCK_EVENT {
+        let out = translate_block_event(maps, body, src, dst)?
+        if out.len() == 0u64 {
+            return .Some(empty_vec())
+        }
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == 52u16 { // LevelEvent
+        let out = translate_level_event(maps, body, src, dst)?
+        if out.len() == 0u64 {
+            return .Some(empty_vec())
+        }
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == PLAY_S2C_BLOCK_ENTITY {
+        let out = translate_block_entity_data(maps, body, src, dst)?
+        if out.len() == 0u64 {
+            return .Some(empty_vec())
+        }
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == PLAY_S2C_COMMANDS {
+        let out = translate_commands(maps, body, src, dst)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == PLAY_S2C_UPDATE_TAGS {
+        let out = translate_update_tags(maps, body, src, dst)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == PLAY_S2C_PARTICLES {
+        let out = translate_level_particles(maps, body, src, dst)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == PLAY_S2C_CONTAINER_SLOT {
+        let out = translate_container_set_slot(maps, body, src, dst)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == PLAY_S2C_CONTAINER_CONTENT {
+        let out = translate_container_set_content(maps, body, src, dst)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == PLAY_S2C_SET_EQUIPMENT {
+        let out = translate_set_equipment(maps, body, src, dst, session.play)?
+        if out.len() == 0u64 {
+            return .Some(empty_vec())
+        }
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == PLAY_S2C_LOGIN {
+        return translate_play_login(mut session, maps, dst_id, body, src, dst)
+    }
+    if canon == 93u16 { // Respawn
+        return translate_play_respawn(mut session, maps, dst_id, body, src, dst)
+    }
+    if canon == PLAY_S2C_PLAYER_POSITION {
+        return translate_player_position(mut session, dst_id, body, src, dst)
+    }
+    if canon == PLAY_S2C_SYSTEM_CHAT {
+        let out = translate_system_chat(body, src, dst)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == PLAY_S2C_DISGUISED_CHAT {
+        let out = translate_text_packet_body(body, src, dst)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == PLAY_S2C_ACTION_BAR || canon == PLAY_S2C_TITLE || canon == PLAY_S2C_SUBTITLE
+        || canon == PLAY_S2C_DISCONNECT {
+        let out = translate_text_packet_body(body, src, dst)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == 74u16 { // PlayerCombatKill: player_id + text
+        if !needs_text_rewrite(src, dst) {
+            return .Some(one_packet(dst_id, body))
+        }
+        let r = Reader.new(body)
+        let out = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+        push_varint(mut out, r.read_varint()?)
+        copy_text_nbt(mut r, mut out, src, dst)?
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    if canon == PLAY_S2C_PLAYER_CHAT {
+        let out = translate_player_chat(mut session, body, src, dst)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == PLAY_S2C_RESOURCE_PACK_PUSH {
+        if !needs_text_rewrite(src, dst) {
+            return .Some(one_packet(dst_id, body))
+        }
+        let r = Reader.new(body)
+        let out = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+        copy_bytes(mut r, mut out, 16u64)?
+        copy_str(mut r, mut out, 32767u64)?
+        copy_str(mut r, mut out, 32767u64)?
+        push_bool(mut out, r.read_bool()?)
+        copy_opt_text_nbt(mut r, mut out, src, dst)?
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    if canon == PLAY_S2C_ADD_ENTITY {
+        return translate_add_entity(maps, dst_id, body, src, dst, mut session.play)
+    }
+    if canon == PLAY_S2C_ENTITY_POS_SYNC {
+        return translate_entity_position_sync(maps, dst_id, body, src, dst)
+    }
+    if canon == PLAY_S2C_TELEPORT_ENTITY {
+        return translate_teleport_entity(dst_id, body, src, dst)
+    }
+    if canon == PLAY_S2C_MOVE_ENTITY_POS {
+        return translate_move_entity_pos(dst_id, body, src, dst)
+    }
+    if canon == PLAY_S2C_MOVE_ENTITY_POS_ROT {
+        return translate_move_entity_pos_rot(dst_id, body, src, dst)
+    }
+    if canon == PLAY_S2C_MOVE_ENTITY_ROT {
+        return translate_move_entity_rot(dst_id, body, src, dst)
+    }
+    if canon == PLAY_S2C_SET_ENTITY_MOTION {
+        return translate_set_entity_motion(dst_id, body, src, dst)
+    }
+    if canon == PLAY_S2C_SET_ENTITY_DATA {
+        let r = Reader.new(body)
+        let eid = r.read_varint()?
+        let et = play_entity_type(session.play, eid) ?? ""
+        let out = translate_set_entity_data(maps, body, src, dst, et, session.config)?
+        return .Some(one_packet(dst_id, out))
+    }
+    .Some(one_packet(dst_id, body))
+}
+
+fn saturating_abs_i64(v: i64) -> i64 {
+    if v == std.i64.MIN {
+        std.i64.MAX
+    } else if v < 0i64 {
+        -v
+    } else {
+        v
+    }
+}
+
+fn saturating_neg_i64(v: i64) -> i64 {
+    if v == std.i64.MIN { std.i64.MAX } else { -v }
+}
+
+fn set_time_mode(ver: u32) -> u8 {
+    if ver >= P_26_1 {
+        2u8
+    } else if ver >= P_1_21_2 {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+fn translate_set_time(body: [u8], src: u32, dst: u32) -> Option<Vec<u8>> {
+    let src_mode = set_time_mode(src)
+    let dst_mode = set_time_mode(dst)
+    if src_mode == dst_mode {
+        let v: Vec<u8> = Vec.with_capacity(body.len())
+        v.push_bytes(body)
+        return .Some(v)
+    }
+    let r = Reader.new(body)
+    let game_time = r.read_i64()?
+    let day_time = 0i64
+    let tick = false
+    if src_mode == 2u8 {
+        let n = r.read_count(256u64)?
+        let found = false
+        for _ in 0..n.to_u64() {
+            let cid = r.read_varint()?
+            let total = r.read_varlong()?
+            let _partial = r.read_f32()?
+            let rate = r.read_f32()?
+            if cid == 0i32 {
+                day_time = total
+                tick = rate != 0.0f32
+                found = true
+            }
+        }
+        if !found {
+            let empty: Vec<u8> = Vec.new()
+            return .Some(empty)
+        }
+    } else if src_mode == 1u8 {
+        day_time = r.read_i64()?
+        tick = r.read_bool()?
+    } else {
+        let raw = r.read_i64()?
+        if raw < 0i64 {
+            day_time = saturating_neg_i64(raw)
+            tick = false
+        } else {
+            day_time = raw
+            tick = true
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+    push_i64(mut out, game_time)
+    if dst_mode == 2u8 {
+        push_varint(mut out, 1)
+        push_varint(mut out, 0)
+        push_varlong(mut out, saturating_abs_i64(day_time))
+        push_f32(mut out, 0.0f32)
+        push_f32(mut out, if tick { 1.0f32 } else { 0.0f32 })
+    } else if dst_mode == 1u8 {
+        push_i64(mut out, saturating_abs_i64(day_time))
+        push_bool(mut out, tick)
+    } else {
+        let abs = saturating_abs_i64(day_time)
+        let v = if tick {
+            abs
+        } else if abs == 0i64 {
+            -1i64
+        } else {
+            -abs
+        }
+        push_i64(mut out, v)
+    }
+    .Some(finish(move out))
+}
+
+fn translate_level_event(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<u8>> {
+    let r = Reader.new(body)
+    let event = r.read_i32()?
+    let pos = r.read_i64()?
+    let mut_data = r.read_i32()?
+    let global = r.read_bool()?
+    if (event == 1053i32 || event == 1054i32) && dst < P_26_3 {
+        return .Some([])
+    }
+    let data = if event == 2001i32 || event == 2008i32 {
+        maps.map_block_state(src, dst, mut_data)
+    } else {
+        mut_data
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 8u64)
+    push_i32(mut out, event)
+    push_i64(mut out, pos)
+    push_i32(mut out, data)
+    push_bool(mut out, global)
+    .Some(finish(move out))
+}
+
+fn translate_chat_type_bound(
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+) -> Option<()> {
+    let src_holder = src >= P_1_21
+    let dst_holder = dst >= P_1_21
+    let raw = r.read_varint()?
+    if src_holder && dst_holder {
+        push_varint(mut out, raw)
+        if raw == 0i32 {
+            out.push_bytes(r.rest())
+            return .Some(())
+        }
+    } else if !src_holder && !dst_holder {
+        push_varint(mut out, raw)
+    } else if src_holder && !dst_holder {
+        if raw == 0i32 {
+            for _ in 0..2u64 {
+                let _tk = r.read_str(32767u64)?
+                let np = r.read_count(16u64)?
+                for _ in 0..np.to_u64() {
+                    let _ = r.read_varint()?
+                }
+                skip_nbt_ver(mut r, src)?
+            }
+            push_varint(mut out, 0)
+        } else {
+            push_varint(mut out, if raw > 1i32 { raw - 1i32 } else { 0 })
+        }
+    } else {
+        push_varint(mut out, if raw >= 0i32 { raw + 1i32 } else { 1 })
+    }
+    copy_text_nbt(mut r, mut out, src, dst)?
+    copy_opt_text_nbt(mut r, mut out, src, dst)?
+    .Some(())
+}
+
+fn translate_player_chat(
+    mut session: ViaSession,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<u8>> {
+    let src_g = src >= P_1_21_5
+    let dst_g = dst >= P_1_21_5
+    let src_ct = src >= P_1_21
+    let dst_ct = dst >= P_1_21
+    let src_bs = src >= P_26_3
+    let dst_bs = dst >= P_26_3
+    let bs_diff = src_bs != dst_bs
+    let text_diff = needs_text_rewrite(src, dst)
+    if src_g == dst_g && src_ct == dst_ct && !text_diff && !bs_diff {
+        return .Some(copy_body(body))
+    }
+    let r = Reader.new(body)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 64u64)
+    if src_g {
+        let _global_idx = r.read_varint()?
+    }
+    if dst_g {
+        push_varint(mut out, session.play.chat_global_index)
+        session.play.chat_global_index += 1
+    }
+    if src_ct == dst_ct && !text_diff && !bs_diff {
+        out.push_bytes(r.rest())
+        return .Some(finish(move out))
+    }
+    copy_bytes(mut r, mut out, 16u64)?
+    push_varint(mut out, r.read_varint()?)
+    let has_sig = r.read_bool()?
+    push_bool(mut out, has_sig)
+    if has_sig {
+        copy_bytes(mut r, mut out, 256u64)?
+    }
+    copy_str(mut r, mut out, 32767u64)?
+    copy_bytes(mut r, mut out, 16u64)?
+    let n_prev = r.read_count(64u64)?
+    push_varint(mut out, n_prev)
+    for _ in 0..n_prev.to_u64() {
+        let id_p1 = r.read_varint()?
+        push_varint(mut out, id_p1)
+        if id_p1 == 0i32 {
+            copy_bytes(mut r, mut out, 256u64)?
+        }
+    }
+    copy_opt_text_nbt(mut r, mut out, src, dst)?
+    let fty = r.read_varint()?
+    push_varint(mut out, fty)
+    if fty == 2i32 {
+        let words = if src_bs {
+            read_bitset_bytes(mut r)?
+        } else {
+            read_bitset_longs(mut r)?
+        }
+        if dst_bs {
+            write_bitset_bytes(mut out, words)
+        } else {
+            write_bitset_longs(mut out, words)
+        }
+    }
+    translate_chat_type_bound(mut r, mut out, src, dst)?
+    .Some(finish(move out))
+}
+
+fn translate_system_chat(body: [u8], src: u32, dst: u32) -> Option<Vec<u8>> {
+    if !needs_text_rewrite(src, dst) {
+        return .Some(copy_body(body))
+    }
+    let r = Reader.new(body)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+    copy_text_nbt(mut r, mut out, src, dst)?
+    out.push_bytes(r.rest())
+    .Some(finish(move out))
+}
+
+fn translate_level_particles(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<u8>> {
+    let r = Reader.new(body)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+    if src >= P_26_3 {
+        let src_pid = r.read_varint()?
+        let (dpid, extra) = translate_particle_split(maps, src_pid, mut r, src, dst)?
+        let long_dist = r.read_bool()?
+        let always_show = r.read_bool()?
+        let x = r.read_f64()?
+        let y = r.read_f64()?
+        let z = r.read_f64()?
+        let ox = r.read_f32()?
+        let oy = r.read_f32()?
+        let oz = r.read_f32()?
+        let vx = r.read_f32()?
+        let vy = r.read_f32()?
+        let vz = r.read_f32()?
+        let count = r.read_varint()?
+        let rand_ty = r.read_varint()?
+        write_level_particles(
+            mut out, dst, dpid, extra, long_dist, always_show,
+            x, y, z, ox, oy, oz, vx, vy, vz, count, rand_ty,
+        )
+        return .Some(finish(move out))
+    }
+    if src <= P_1_20_3 {
+        let src_pid = r.read_varint()?
+        let long_dist = r.read_bool()?
+        let x = r.read_f64()?
+        let y = r.read_f64()?
+        let z = r.read_f64()?
+        let ox = r.read_f32()?
+        let oy = r.read_f32()?
+        let oz = r.read_f32()?
+        let speed = r.read_f32()?
+        let count = r.read_i32()?
+        let (dpid, extra) = translate_particle_split(maps, src_pid, mut r, src, dst)?
+        write_level_particles(
+            mut out, dst, dpid, extra, long_dist, false,
+            x, y, z, ox, oy, oz, speed, speed, speed, count, 0,
+        )
+        return .Some(finish(move out))
+    }
+    let long_dist = r.read_bool()?
+    let always_show = if src >= P_1_21_4 { r.read_bool()? } else { false }
+    let x = r.read_f64()?
+    let y = r.read_f64()?
+    let z = r.read_f64()?
+    let ox = r.read_f32()?
+    let oy = r.read_f32()?
+    let oz = r.read_f32()?
+    let speed = r.read_f32()?
+    let count = r.read_i32()?
+    let src_pid = r.read_varint()?
+    let (dpid, extra) = translate_particle_split(maps, src_pid, mut r, src, dst)?
+    write_level_particles(
+        mut out, dst, dpid, extra, long_dist, always_show,
+        x, y, z, ox, oy, oz, speed, speed, speed, count, 0,
+    )
+    .Some(finish(move out))
+}
+
+fn write_level_particles(
+    mut out: std.bytes.Bytes,
+    dst: u32,
+    dpid: i32,
+    extra: Vec<u8>,
+    long_dist: bool,
+    always_show: bool,
+    x: f64,
+    y: f64,
+    z: f64,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    count: i32,
+    rand_ty: i32,
+) {
+    if dst >= P_26_3 {
+        push_varint(mut out, dpid)
+        out.push_bytes(extra)
+        push_bool(mut out, long_dist)
+        push_bool(mut out, always_show)
+        push_f64(mut out, x)
+        push_f64(mut out, y)
+        push_f64(mut out, z)
+        push_f32(mut out, ox)
+        push_f32(mut out, oy)
+        push_f32(mut out, oz)
+        push_f32(mut out, vx)
+        push_f32(mut out, vy)
+        push_f32(mut out, vz)
+        push_varint(mut out, count)
+        push_varint(mut out, rand_ty)
+    } else if dst <= P_1_20_3 {
+        push_varint(mut out, dpid)
+        push_bool(mut out, long_dist)
+        push_f64(mut out, x)
+        push_f64(mut out, y)
+        push_f64(mut out, z)
+        push_f32(mut out, ox)
+        push_f32(mut out, oy)
+        push_f32(mut out, oz)
+        push_f32(mut out, std.f32.max(std.f32.max(vx, vy), vz))
+        push_i32(mut out, count)
+        out.push_bytes(extra)
+    } else {
+        push_bool(mut out, long_dist)
+        if dst >= P_1_21_4 {
+            push_bool(mut out, always_show)
+        }
+        push_f64(mut out, x)
+        push_f64(mut out, y)
+        push_f64(mut out, z)
+        push_f32(mut out, ox)
+        push_f32(mut out, oy)
+        push_f32(mut out, oz)
+        push_f32(mut out, std.f32.max(std.f32.max(vx, vy), vz))
+        push_i32(mut out, count)
+        push_varint(mut out, dpid)
+        out.push_bytes(extra)
+    }
+}
+
+// ---- AddEntity ----
+
+fn read_lp_vec3(mut r: Reader) -> Option<(f64, f64, f64)> {
+    let lowest = r.read_u8()?.to_i64()
+    if lowest == 0i64 {
+        return .Some((0.0, 0.0, 0.0))
+    }
+    let middle = r.read_u8()?.to_i64()
+    let highest = r.read_i32()?.to_i64() & 0xFFFF_FFFFi64
+    let buffer = (highest << 16i64) | (middle << 8i64) | lowest
+    let scale = lowest & 3i64
+    if (lowest & 4i64) != 0i64 {
+        let hi = r.read_varint()?.to_i64()
+        scale = scale | ((hi & 0xFFFF_FFFFi64) << 2i64)
+    }
+    let mask = 0x7FFFi64
+    let maxq = 32766.0f64
+    let b0 = buffer >> 3i64
+    let b1 = buffer >> 18i64
+    let b2 = buffer >> 33i64
+    let x = lp_unpack(b0, mask, maxq, scale)
+    let y = lp_unpack(b1, mask, maxq, scale)
+    let z = lp_unpack(b2, mask, maxq, scale)
+    .Some((x, y, z))
+}
+
+fn lp_unpack(bits: i64, mask: i64, maxq: f64, scale: i64) -> f64 {
+    let m = bits & mask
+    let clamped = if m > 32766i64 { 32766i64 } else { m }
+    (clamped.to_f64() * 2.0f64 / maxq - 1.0f64) * scale.to_f64()
+}
+
+fn write_lp_vec3(mut out: std.bytes.Bytes, x: f64, y: f64, z: f64) {
+    let sx = sanitize_lp(x)
+    let sy = sanitize_lp(y)
+    let sz = sanitize_lp(z)
+    let chess = std.f64.max(std.f64.max(std.f64.abs(sx), std.f64.abs(sy)), std.f64.abs(sz))
+    if chess < 3.051944088384301e-5f64 {
+        out.push_byte(0u8)
+        return
+    }
+    let scale = std.f64.ceil(chess).to_i64()
+    let partial = (scale & 3i64) != scale
+    let markers = if partial { (scale & 3i64) | 4i64 } else { scale }
+    let px = lp_pack(sx / scale.to_f64())
+    let py = lp_pack(sy / scale.to_f64())
+    let pz = lp_pack(sz / scale.to_f64())
+    let buffer = markers | (px << 3i64) | (py << 18i64) | (pz << 33i64)
+    out.push_byte((buffer & 0xFFi64).to_u8())
+    out.push_byte(((buffer >> 8i64) & 0xFFi64).to_u8())
+    out.push_u32_be(((buffer >> 16i64) & 0xFFFF_FFFFi64).to_u32())
+    if partial {
+        push_varint(mut out, (scale >> 2i64).to_i32())
+    }
+}
+
+fn sanitize_lp(c: f64) -> f64 {
+    if std.f64.is_nan(c) {
+        0.0f64
+    } else if c < -1.7179869183e10f64 {
+        -1.7179869183e10f64
+    } else if c > 1.7179869183e10f64 {
+        1.7179869183e10f64
+    } else {
+        c
+    }
+}
+
+fn lp_pack(c: f64) -> i64 {
+    std.f64.round((c * 0.5f64 + 0.5f64) * 32766.0f64).to_i64()
+}
+
+fn read_vec3i16_velocity(mut r: Reader) -> Option<(f64, f64, f64)> {
+    let vx = r.read_i16()?.to_f64()
+    let vy = r.read_i16()?.to_f64()
+    let vz = r.read_i16()?.to_f64()
+    .Some((vx / 8000.0f64, vy / 8000.0f64, vz / 8000.0f64))
+}
+
+fn write_vec3i16_velocity(mut out: std.bytes.Bytes, vx: f64, vy: f64, vz: f64) {
+    push_i16(mut out, clamp_velocity(vx))
+    push_i16(mut out, clamp_velocity(vy))
+    push_i16(mut out, clamp_velocity(vz))
+}
+
+fn clamp_velocity(c: f64) -> i16 {
+    let clamped = if c < -3.9f64 {
+        -3.9f64
+    } else if c > 3.9f64 {
+        3.9f64
+    } else {
+        c
+    }
+    std.f64.round(clamped * 8000.0f64).to_i16()
+}
+
+fn translate_add_entity(
+    maps: Mappings,
+    dst_id: i32,
+    body: [u8],
+    src: u32,
+    dst: u32,
+    mut play: PlayState,
+) -> Option<Vec<Vec<u8>>> {
+    let r = Reader.new(body)
+    let eid = r.read_varint()?
+    let uuid = r.read_uuid_bytes()?
+    let src_et = r.read_varint()?
+    let x = r.read_f64()?
+    let y = r.read_f64()?
+    let z = r.read_f64()?
+    let (vx, vy, vz, pitch, yaw, head_yaw, data) = if src >= P_1_21_9 {
+        let (a, b, c) = read_lp_vec3(mut r)?
+        let p = r.read_i8()?
+        let yw = r.read_i8()?
+        let hy = r.read_i8()?
+        let d = r.read_varint()?
+        (a, b, c, p, yw, hy, d)
+    } else {
+        let p = r.read_i8()?
+        let yw = r.read_i8()?
+        let hy = r.read_i8()?
+        let d = r.read_varint()?
+        let (a, b, c) = read_vec3i16_velocity(mut r)?
+        (a, b, c, p, yw, hy, d)
+    }
+    let et_name_opt = maps.registry_name(REG_ENTITY_TYPE, src, src_et)
+    let et_name = if et_name_opt is .Some(n) { n } else { "minecraft:pig" }
+    play_set_entity_type(mut play, eid, et_name.clone())
+    let mapped_data = if et_name == "minecraft:falling_block" {
+        maps.map_block_state(src, dst, data)
+    } else {
+        data
+    }
+
+    // experience_orb downgrade to AddExperienceOrb for <=1.21.4.
+    if dst <= P_1_21_4 && et_name == "minecraft:experience_orb" {
+        let .Some(orb_id) = maps.canon_to_raw(2u8, true, dst, PLAY_S2C_ORB) else {
+            return .Some(empty_vec())
+        }
+        let out = std.bytes.Bytes.with_capacity(48u64)
+        push_varint(mut out, eid)
+        push_f64(mut out, x)
+        push_f64(mut out, y)
+        push_f64(mut out, z)
+        push_i16(mut out, data.to_i16())
+        return .Some(one_packet(orb_id, finish(move out)))
+    }
+    // 1.20.2+ AddEntity(player) -> 1.20.1 AddPlayer.
+    if dst == P_1_20 && et_name == "minecraft:player" {
+        let .Some(ap_id) = maps.canon_to_raw(2u8, true, dst, PLAY_S2C_ADD_PLAYER) else {
+            return .Some(empty_vec())
+        }
+        let out = std.bytes.Bytes.with_capacity(64u64)
+        push_varint(mut out, eid)
+        out.push_bytes(uuid)
+        push_f64(mut out, x)
+        push_f64(mut out, y)
+        push_f64(mut out, z)
+        push_i8(mut out, yaw)
+        push_i8(mut out, pitch)
+        let pkts: Vec<Vec<u8>> = Vec.with_capacity(2u64)
+        pkts.push(wrap_packet(ap_id, finish(move out)))
+        if head_yaw != yaw {
+            if maps.canon_to_raw(2u8, true, dst, 94u16) is .Some(rh_id) {
+                let rh = std.bytes.Bytes.with_capacity(6u64)
+                push_varint(mut rh, eid)
+                push_i8(mut rh, head_yaw)
+                pkts.push(wrap_packet(rh_id, finish(move rh)))
+            }
+        }
+        return .Some(pkts)
+    }
+
+    let mapped_opt = maps.map_registry(REG_ENTITY_TYPE, src, dst, src_et)
+    if mapped_opt is .None {
+        return .Some(empty_vec())
+    }
+    let .Some(dst_et) = mapped_opt else { return .Some(empty_vec()) }
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    push_varint(mut out, eid)
+    out.push_bytes(uuid)
+    push_varint(mut out, dst_et)
+    push_f64(mut out, x)
+    push_f64(mut out, y)
+    push_f64(mut out, z)
+    if dst >= P_1_21_9 {
+        write_lp_vec3(mut out, vx, vy, vz)
+        push_i8(mut out, pitch)
+        push_i8(mut out, yaw)
+        push_i8(mut out, head_yaw)
+        push_varint(mut out, mapped_data)
+    } else {
+        push_i8(mut out, pitch)
+        push_i8(mut out, yaw)
+        push_i8(mut out, head_yaw)
+        push_varint(mut out, mapped_data)
+        write_vec3i16_velocity(mut out, vx, vy, vz)
+    }
+    .Some(one_packet(dst_id, finish(move out)))
+}
+
+// ---- Movement packets (stepped paths/deltas in 26.3+) ----
+
+@derive(Copy)
+struct PosStep {
+    x: f64,
+    y: f64,
+    z: f64,
+    ticks: i32,
+}
+
+struct PosPath {
+    stepped: bool,
+    x: f64,
+    y: f64,
+    z: f64,
+    steps: Vec<PosStep>,
+    start_immediately: bool,
+}
+
+fn read_position_path(mut r: Reader, ver: u32) -> Option<PosPath> {
+    let kind = r.read_varint()?
+    if kind != 1i32 {
+        return .Some(PosPath {
+            stepped: false,
+            x: r.read_f64()?,
+            y: r.read_f64()?,
+            z: r.read_f64()?,
+            steps: [],
+            start_immediately: false,
+        })
+    }
+    let n = r.read_count(4096u64)?
+    let steps: Vec<PosStep> = Vec.with_capacity(n.to_u64())
+    for _ in 0..n.to_u64() {
+        steps.push(PosStep {
+            x: r.read_f64()?,
+            y: r.read_f64()?,
+            z: r.read_f64()?,
+            ticks: r.read_varint()?,
+        })
+    }
+    let start_immediately = if ver >= P_26_4 { r.read_bool()? } else { false }
+    .Some(PosPath {
+        stepped: true,
+        x: 0.0f64,
+        y: 0.0f64,
+        z: 0.0f64,
+        steps,
+        start_immediately,
+    })
+}
+
+fn write_position_path(mut out: std.bytes.Bytes, ver: u32, path: PosPath) {
+    if !path.stepped {
+        push_varint(mut out, 0)
+        push_f64(mut out, path.x)
+        push_f64(mut out, path.y)
+        push_f64(mut out, path.z)
+        return
+    }
+    push_varint(mut out, 1)
+    push_varint(mut out, path.steps.len().to_i32())
+    for i in 0..path.steps.len() {
+        push_f64(mut out, path.steps[i].x)
+        push_f64(mut out, path.steps[i].y)
+        push_f64(mut out, path.steps[i].z)
+        push_varint(mut out, path.steps[i].ticks)
+    }
+    if ver >= P_26_4 {
+        push_bool(mut out, path.start_immediately)
+    }
+}
+
+fn pos_path_end(path: PosPath) -> (f64, f64, f64) {
+    if path.stepped && path.steps.len() > 0u64 {
+        let last = path.steps[path.steps.len() - 1u64]
+        return (last.x, last.y, last.z)
+    }
+    if path.stepped {
+        return (0.0f64, 0.0f64, 0.0f64)
+    }
+    (path.x, path.y, path.z)
+}
+
+@derive(Copy)
+struct VecStep {
+    ticks: i32,
+    xa: i16,
+    ya: i16,
+    za: i16,
+}
+
+struct VecDelta {
+    stepped: bool,
+    xa: i16,
+    ya: i16,
+    za: i16,
+    steps: Vec<VecStep>,
+    start_immediately: bool,
+}
+
+fn read_move_delta(mut r: Reader, ver: u32) -> Option<(VecDelta, bool)> {
+    if ver >= P_26_3 {
+        let props = r.read_varint()?
+        let on_ground = (props & 1i32) != 0i32
+        let step_count = (props.cast_unsigned() >> 1u32).to_i32()
+        if step_count < 0i32 || step_count > 1024i32 {
+            return .None
+        }
+        if step_count == 0i32 {
+            let xa = r.read_i16()?
+            let ya = r.read_i16()?
+            let za = r.read_i16()?
+            return .Some((VecDelta {
+                stepped: false,
+                xa,
+                ya,
+                za,
+                steps: [],
+                start_immediately: false,
+            }, on_ground))
+        }
+        let start_immediately = if ver >= P_26_4 { r.read_bool()? } else { false }
+        let steps: Vec<VecStep> = Vec.with_capacity(step_count.to_u64())
+        for _ in 0..step_count.to_u64() {
+            steps.push(VecStep {
+                ticks: r.read_varint()?,
+                xa: r.read_i16()?,
+                ya: r.read_i16()?,
+                za: r.read_i16()?,
+            })
+        }
+        return .Some((VecDelta {
+            stepped: true,
+            xa: 0i16,
+            ya: 0i16,
+            za: 0i16,
+            steps,
+            start_immediately,
+        }, on_ground))
+    }
+    let xa = r.read_i16()?
+    let ya = r.read_i16()?
+    let za = r.read_i16()?
+    let og = r.read_bool()?
+    .Some((VecDelta {
+        stepped: false,
+        xa,
+        ya,
+        za,
+        steps: [],
+        start_immediately: false,
+    }, og))
+}
+
+fn vec_delta_total(d: VecDelta) -> (i16, i16, i16) {
+    if !d.stepped {
+        return (d.xa, d.ya, d.za)
+    }
+    let sx = 0i32
+    let sy = 0i32
+    let sz = 0i32
+    for i in 0..d.steps.len() {
+        sx += d.steps[i].xa.to_i32()
+        sy += d.steps[i].ya.to_i32()
+        sz += d.steps[i].za.to_i32()
+    }
+    (clamp_i16(sx), clamp_i16(sy), clamp_i16(sz))
+}
+
+fn clamp_i16(v: i32) -> i16 {
+    if v < -32768i32 {
+        -32768i16
+    } else if v > 32767i32 {
+        32767i16
+    } else {
+        v.to_i16()
+    }
+}
+
+fn write_move_delta(mut out: std.bytes.Bytes, ver: u32, d: VecDelta, on_ground: bool) {
+    if ver >= P_26_3 {
+        if d.stepped && d.steps.len() > 0u64 {
+            let props: i32 = (if on_ground { 1i32 } else { 0i32 }) | (d.steps.len().to_i32() << 1i32)
+            push_varint(mut out, props)
+            if ver >= P_26_4 {
+                push_bool(mut out, d.start_immediately)
+            }
+            for i in 0..d.steps.len() {
+                push_varint(mut out, d.steps[i].ticks)
+                push_i16(mut out, d.steps[i].xa)
+                push_i16(mut out, d.steps[i].ya)
+                push_i16(mut out, d.steps[i].za)
+            }
+            return
+        }
+        push_varint(mut out, if on_ground { 1i32 } else { 0i32 })
+        let (xa, ya, za) = vec_delta_total(d)
+        push_i16(mut out, xa)
+        push_i16(mut out, ya)
+        push_i16(mut out, za)
+        return
+    }
+    let (xa, ya, za) = vec_delta_total(d)
+    push_i16(mut out, xa)
+    push_i16(mut out, ya)
+    push_i16(mut out, za)
+    push_bool(mut out, on_ground)
+}
+
+fn pack_angle_byte(deg: f32) -> i8 {
+    let scaled = std.f32.floor(deg * 256.0f32 / 360.0f32)
+    (scaled.to_i32() & 0xFF).to_u8().to_i8()
+}
+
+fn push_rotate_head(
+    maps: Mappings,
+    mut pkts: Vec<Vec<u8>>,
+    dst: u32,
+    eid: i32,
+    yaw: f32,
+    head_yaw: f32,
+    force: bool,
+) {
+    let head = pack_angle_byte(head_yaw)
+    if !force && head == pack_angle_byte(yaw) {
+        return
+    }
+    if maps.canon_to_raw(2u8, true, dst, PLAY_S2C_ROTATE_HEAD) is .Some(id) {
+        let b = std.bytes.Bytes.with_capacity(6u64)
+        push_varint(mut b, eid)
+        push_i8(mut b, head)
+        pkts.push(wrap_packet(id, finish(move b)))
+    }
+}
+
+fn translate_entity_position_sync(
+    maps: Mappings,
+    dst_id: i32,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<Vec<u8>>> {
+    if (src >= P_26_3) == (dst >= P_26_3) && (src >= P_26_4) == (dst >= P_26_4) {
+        return .Some(one_packet(dst_id, body))
+    }
+    let r = Reader.new(body)
+    let eid = r.read_varint()?
+    let (path, dx, dy, dz, yaw, pitch, head_yaw, on_ground) = if src >= P_26_3 {
+        let p = read_position_path(mut r, src)?
+        let yw = r.read_f32()?
+        let pt = r.read_f32()?
+        let hy = if src >= P_26_4 { r.read_f32()? } else { yw }
+        let og = r.read_bool()?
+        (p, 0.0f64, 0.0f64, 0.0f64, yw, pt, hy, og)
+    } else {
+        let x = r.read_f64()?
+        let y = r.read_f64()?
+        let z = r.read_f64()?
+        let ddx = r.read_f64()?
+        let ddy = r.read_f64()?
+        let ddz = r.read_f64()?
+        let yw = r.read_f32()?
+        let pt = r.read_f32()?
+        let og = r.read_bool()?
+        (PosPath { stepped: false, x, y, z, steps: [], start_immediately: false }, ddx, ddy, ddz, yw, pt, yw, og)
+    }
+    let (x, y, z) = pos_path_end(path)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 64u64)
+    push_varint(mut out, eid)
+    if dst >= P_26_3 {
+        write_position_path(mut out, dst, path)
+        push_f32(mut out, yaw)
+        push_f32(mut out, pitch)
+        if dst >= P_26_4 {
+            push_f32(mut out, head_yaw)
+        }
+        push_bool(mut out, on_ground)
+    } else {
+        push_f64(mut out, x)
+        push_f64(mut out, y)
+        push_f64(mut out, z)
+        push_f64(mut out, dx)
+        push_f64(mut out, dy)
+        push_f64(mut out, dz)
+        push_f32(mut out, yaw)
+        push_f32(mut out, pitch)
+        push_bool(mut out, on_ground)
+    }
+    let pkts: Vec<Vec<u8>> = Vec.with_capacity(2u64)
+    pkts.push(wrap_packet(dst_id, finish(move out)))
+    push_rotate_head(maps, mut pkts, dst, eid, yaw, head_yaw, src >= P_26_4 && dst < P_26_4)
+    .Some(pkts)
+}
+
+fn translate_teleport_entity(
+    dst_id: i32,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<Vec<u8>>> {
+    let src_new = src >= P_1_21_2
+    let dst_new = dst >= P_1_21_2
+    if src_new == dst_new {
+        return .Some(one_packet(dst_id, body))
+    }
+    let r = Reader.new(body)
+    let eid = r.read_varint()?
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+    push_varint(mut out, eid)
+    if src_new {
+        let x = r.read_f64()?
+        let y = r.read_f64()?
+        let z = r.read_f64()?
+        let _dx = r.read_f64()?
+        let _dy = r.read_f64()?
+        let _dz = r.read_f64()?
+        let yaw = r.read_f32()?
+        let pitch = r.read_f32()?
+        let _flags = r.read_i32()?
+        let og = r.read_bool()?
+        push_f64(mut out, x)
+        push_f64(mut out, y)
+        push_f64(mut out, z)
+        push_i8(mut out, pack_angle_byte(yaw))
+        push_i8(mut out, pack_angle_byte(pitch))
+        push_bool(mut out, og)
+    } else {
+        let x = r.read_f64()?
+        let y = r.read_f64()?
+        let z = r.read_f64()?
+        let yaw = r.read_i8()?.to_f32() * 360.0f32 / 256.0f32
+        let pitch = r.read_i8()?.to_f32() * 360.0f32 / 256.0f32
+        let og = r.read_bool()?
+        push_f64(mut out, x)
+        push_f64(mut out, y)
+        push_f64(mut out, z)
+        push_f64(mut out, 0.0f64)
+        push_f64(mut out, 0.0f64)
+        push_f64(mut out, 0.0f64)
+        push_f32(mut out, yaw)
+        push_f32(mut out, pitch)
+        push_i32(mut out, 0)
+        push_bool(mut out, og)
+    }
+    .Some(one_packet(dst_id, finish(move out)))
+}
+
+fn translate_move_entity_pos(
+    dst_id: i32,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<Vec<u8>>> {
+    if (src >= P_26_3) == (dst >= P_26_3) && (src >= P_26_4) == (dst >= P_26_4) {
+        return .Some(one_packet(dst_id, body))
+    }
+    let r = Reader.new(body)
+    let eid = r.read_varint()?
+    let (delta, on_ground) = read_move_delta(mut r, src)?
+    let out = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+    push_varint(mut out, eid)
+    write_move_delta(mut out, dst, delta, on_ground)
+    .Some(one_packet(dst_id, finish(move out)))
+}
+
+fn translate_move_entity_pos_rot(
+    dst_id: i32,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<Vec<u8>>> {
+    if (src >= P_26_3) == (dst >= P_26_3) && (src >= P_26_4) == (dst >= P_26_4) {
+        return .Some(one_packet(dst_id, body))
+    }
+    let r = Reader.new(body)
+    let eid = r.read_varint()?
+    let (delta, yaw, pitch, on_ground) = if src >= P_26_3 {
+        let (d, og) = read_move_delta(mut r, src)?
+        let yw = r.read_i8()?
+        let pt = r.read_i8()?
+        (d, yw, pt, og)
+    } else {
+        let xa = r.read_i16()?
+        let ya = r.read_i16()?
+        let za = r.read_i16()?
+        let yw = r.read_i8()?
+        let pt = r.read_i8()?
+        let og = r.read_bool()?
+        (VecDelta { stepped: false, xa, ya, za, steps: [], start_immediately: false }, yw, pt, og)
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+    push_varint(mut out, eid)
+    if dst >= P_26_3 {
+        write_move_delta(mut out, dst, delta, on_ground)
+        push_i8(mut out, yaw)
+        push_i8(mut out, pitch)
+    } else {
+        let (xa, ya, za) = vec_delta_total(delta)
+        push_i16(mut out, xa)
+        push_i16(mut out, ya)
+        push_i16(mut out, za)
+        push_i8(mut out, yaw)
+        push_i8(mut out, pitch)
+        push_bool(mut out, on_ground)
+    }
+    .Some(one_packet(dst_id, finish(move out)))
+}
+
+fn translate_move_entity_rot(
+    dst_id: i32,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<Vec<u8>>> {
+    if (src >= P_26_3) == (dst >= P_26_3) {
+        return .Some(one_packet(dst_id, body))
+    }
+    let r = Reader.new(body)
+    let eid = r.read_varint()?
+    let (yaw, pitch, on_ground) = if src >= P_26_3 {
+        let og = r.read_bool()?
+        let yw = r.read_i8()?
+        let pt = r.read_i8()?
+        (yw, pt, og)
+    } else {
+        let yw = r.read_i8()?
+        let pt = r.read_i8()?
+        let og = r.read_bool()?
+        (yw, pt, og)
+    }
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    push_varint(mut out, eid)
+    if dst >= P_26_3 {
+        push_bool(mut out, on_ground)
+        push_i8(mut out, yaw)
+        push_i8(mut out, pitch)
+    } else {
+        push_i8(mut out, yaw)
+        push_i8(mut out, pitch)
+        push_bool(mut out, on_ground)
+    }
+    .Some(one_packet(dst_id, finish(move out)))
+}
+
+fn entity_supports_body_equipment(et: str) -> bool {
+    let short = std.text.strip_prefix(et, "minecraft:") catch { std.NotFound { .. } => et.clone() }
+    short == "wolf" || short == "horse" || short == "donkey" || short == "mule"
+        || short == "skeleton_horse" || short == "zombie_horse" || short == "llama"
+        || short == "trader_llama" || short == "happy_ghast" || short == "nautilus"
+        || short == "zombie_nautilus"
+}
+
+fn entity_supports_saddle_equipment(et: str) -> bool {
+    let short = std.text.strip_prefix(et, "minecraft:") catch { std.NotFound { .. } => et.clone() }
+    short == "pig" || short == "strider" || short == "horse" || short == "donkey"
+        || short == "mule" || short == "skeleton_horse" || short == "zombie_horse"
+        || short == "camel" || short == "camel_husk" || short == "happy_ghast"
+        || short == "nautilus" || short == "zombie_nautilus"
+}
+
+fn translate_set_equipment(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+    play: PlayState,
+) -> Option<Vec<u8>> {
+    let r = Reader.new(body)
+    let eid = r.read_varint()?
+    let et_opt = play_entity_type(play, eid)
+    let max_slot: u8 = if dst <= P_1_20_3 {
+        5u8
+    } else if dst <= P_1_21_4 {
+        6u8
+    } else {
+        7u8
+    }
+    let kept: Vec<(u8, Vec<u8>)> = Vec.with_capacity(8u64)
+    loop {
+        let slot_byte = r.read_u8()?
+        let slot_id = slot_byte & 0x7Fu8
+        let has_more = (slot_byte & 0x80u8) != 0u8
+        let rest = r.rest()
+        let consumed = slot_wire_len(maps, rest, src)?
+        let slot_out = translate_slot(maps, rest[0..consumed], src, dst)?
+        r.advance(consumed)?
+        let is_empty = slot_out.len() == 1u64 && slot_out[0] == 0u8
+        let drop_unused = if is_empty && et_opt is .Some(et) {
+            if slot_id == 6u8 {
+                !entity_supports_body_equipment(et)
+            } else if slot_id == 7u8 {
+                !entity_supports_saddle_equipment(et)
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if slot_id <= max_slot && !drop_unused {
+            kept.push((slot_id, slot_out))
+        }
+        if !has_more {
+            break
+        }
+    }
+    if kept.len() == 0u64 {
+        let empty: Vec<u8> = []
+        return .Some(empty)
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+    push_varint(mut out, eid)
+    let last = kept.len() - 1u64
+    for i in 0..kept.len() {
+        let sid = kept[i].0
+        out.push_byte(if i < last { sid | 0x80u8 } else { sid })
+        out.push_bytes(kept[i].1.view_of())
+    }
+    .Some(finish(move out))
+}
+
+fn translate_set_entity_motion(
+    dst_id: i32,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<Vec<u8>>> {
+    if (src >= P_1_21_9) == (dst >= P_1_21_9) {
+        return .Some(one_packet(dst_id, body))
+    }
+    let r = Reader.new(body)
+    let eid = r.read_varint()?
+    let (vx, vy, vz) = if src >= P_1_21_9 {
+        read_lp_vec3(mut r)?
+    } else {
+        read_vec3i16_velocity(mut r)?
+    }
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    push_varint(mut out, eid)
+    if dst >= P_1_21_9 {
+        write_lp_vec3(mut out, vx, vy, vz)
+    } else {
+        write_vec3i16_velocity(mut out, vx, vy, vz)
+    }
+    .Some(one_packet(dst_id, finish(move out)))
+}
+
+// ---- Login / Respawn play packets ----
+
+struct SpawnInfo {
+    dim_type_id: i32,
+    dim_type_name: str,
+    dim_name: str,
+    hashed_seed: i64,
+    gamemode: i32,
+    prev_gamemode: i32,
+    has_prev: bool,
+    is_debug: bool,
+    is_flat: bool,
+    has_death: bool,
+    death_dim: str,
+    death_pos: i64,
+    portal_cooldown: i32,
+    sea_level: i32,
+}
+
+fn dim_id_for_name(state: ConfigState, name: str) -> i32 {
+    cfg_dimension_id(state, name)
+}
+
+fn dim_name_for_id(state: ConfigState, id: i32) -> str {
+    cfg_dimension_name(state, id) ?? "minecraft:overworld"
+}
+
+fn read_spawn_info(
+    mut r: Reader,
+    src: u32,
+    dst: u32,
+    state: ConfigState,
+) -> Option<SpawnInfo> {
+    let (dim_type_id, dim_type_name) = if src <= P_1_20_3 {
+        let nm = r.read_str(32767u64)?
+        (-1i32, nm.clone())
+    } else {
+        let backend_dim = r.read_varint()?
+        (backend_dim, dim_name_for_id(state, backend_dim))
+    }
+    let dim_name = r.read_str(32767u64)?
+    let hashed_seed = if src < P_26_4 { r.read_i64()? } else { 0i64 }
+    let (gamemode, prev_gamemode, has_prev) = if src >= P_26_3 {
+        let g = r.read_varint()?
+        let pg_raw = r.read_varint()?
+        if pg_raw == 0i32 {
+            (g, -1i32, false)
+        } else {
+            (g, pg_raw - 1i32, true)
+        }
+    } else {
+        let g = r.read_u8()?.to_i32()
+        let pg_raw = r.read_i8()?
+        if pg_raw < 0i8 {
+            (g, -1i32, false)
+        } else {
+            (g, pg_raw.to_i32(), true)
+        }
+    }
+    let is_debug = if src < P_26_4 { r.read_bool()? } else { false }
+    let is_flat = r.read_bool()?
+    let has_death = r.read_bool()?
+    let (death_dim, death_pos) = if has_death {
+        (r.read_str(32767u64)?, r.read_i64()?)
+    } else {
+        ("", 0i64)
+    }
+    let portal_cooldown = r.read_varint()?
+    let sea_level = if src >= P_1_21_2 { r.read_varint()? } else { 63 }
+    .Some(SpawnInfo {
+        dim_type_id,
+        dim_type_name,
+        dim_name,
+        hashed_seed,
+        gamemode,
+        prev_gamemode,
+        has_prev,
+        is_debug,
+        is_flat,
+        has_death,
+        death_dim,
+        death_pos,
+        portal_cooldown,
+        sea_level,
+    })
+}
+
+fn write_spawn_info(mut out: std.bytes.Bytes, dst: u32, info: SpawnInfo, state: ConfigState) {
+    if dst <= P_1_20_3 {
+        push_str(mut out, info.dim_type_name)
+    } else {
+        let id = dim_id_for_name(state, info.dim_type_name)
+        push_varint(mut out, id)
+    }
+    push_str(mut out, info.dim_name)
+    if dst < P_26_4 {
+        push_i64(mut out, info.hashed_seed)
+    }
+    if dst >= P_26_3 {
+        push_varint(mut out, info.gamemode)
+        if info.has_prev {
+            push_varint(mut out, info.prev_gamemode + 1i32)
+        } else {
+            push_varint(mut out, 0)
+        }
+    } else {
+        push_i8(mut out, info.gamemode.to_u8().to_i8())
+        if info.has_prev {
+            push_i8(mut out, info.prev_gamemode.to_i8())
+        } else {
+            push_i8(mut out, -1i8)
+        }
+    }
+    if dst < P_26_4 {
+        push_bool(mut out, info.is_debug)
+    }
+    push_bool(mut out, info.is_flat)
+    push_bool(mut out, info.has_death)
+    if info.has_death {
+        push_str(mut out, info.death_dim)
+        push_i64(mut out, info.death_pos)
+    }
+    push_varint(mut out, info.portal_cooldown)
+    if dst >= P_1_21_2 {
+        push_varint(mut out, info.sea_level)
+    }
+}
+
+fn translate_play_login(
+    mut session: ViaSession,
+    maps: Mappings,
+    dst_id: i32,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<Vec<u8>>> {
+    let r = Reader.new(body)
+    let player_eid = r.read_i32()?
+    let hardcore = r.read_bool()?
+    let worlds: Vec<str> = []
+    let (max_players, view_distance, simulation_distance, reduced_debug, respawn_screen, limited_crafting, spawn, online_mode, enforces_secure) = if src == P_1_20 {
+        let gm = r.read_u8()?.to_i32()
+        let prev_raw = r.read_i8()?
+        let prev_gm = if prev_raw < 0i8 { -1i32 } else { prev_raw.to_i32() }
+        let has_prev = prev_raw >= 0i8
+        let n_lvl = r.read_count(4096u64)?
+        for _ in 0..n_lvl.to_u64() {
+            worlds.push(r.read_str(32767u64)?)
+        }
+        let codec = nbt_read(mut r, ver_has_nameless_nbt(src))?
+        let _ = ingest_legacy_registry_codec(maps, codec, src, dst, mut session.config)
+        let dim_type_name = r.read_str(32767u64)?
+        let dim_name = r.read_str(32767u64)?
+        let hashed_seed = r.read_i64()?
+        let mp = r.read_varint()?
+        let vd = r.read_varint()?
+        let sd = r.read_varint()?
+        let rd = r.read_bool()?
+        let rs = r.read_bool()?
+        let is_debug = r.read_bool()?
+        let is_flat = r.read_bool()?
+        let has_death = r.read_bool()?
+        let (death_dim, death_pos) = if has_death {
+            (r.read_str(32767u64)?, r.read_i64()?)
+        } else {
+            ("", 0i64)
+        }
+        let portal_cooldown = r.read_varint()?
+        let sp = SpawnInfo {
+            dim_type_id: -1i32,
+            dim_type_name,
+            dim_name,
+            hashed_seed,
+            gamemode: gm,
+            prev_gamemode: prev_gm,
+            has_prev,
+            is_debug,
+            is_flat,
+            has_death,
+            death_dim,
+            death_pos,
+            portal_cooldown,
+            sea_level: 63,
+        }
+        (mp, vd, sd, rd, rs, false, sp, false, false)
+    } else {
+        let n_lvl = r.read_count(4096u64)?
+        for _ in 0..n_lvl.to_u64() {
+            worlds.push(r.read_str(32767u64)?)
+        }
+        let mp = r.read_varint()?
+        let vd = r.read_varint()?
+        let sd = r.read_varint()?
+        let rd = r.read_bool()?
+        let rs = r.read_bool()?
+        let lc = r.read_bool()?
+        let sp = read_spawn_info(mut r, src, dst, session.config)?
+        let om = if src >= P_26_2 { r.read_bool()? } else { false }
+        let es = if src >= P_1_20_5 { r.read_bool()? } else { false }
+        (mp, vd, sd, rd, rs, lc, sp, om, es)
+    }
+    session.play.player_entity_id = player_eid
+    session.play.entity_types.clear()
+    play_set_entity_type(mut session.play, player_eid, "minecraft:player")
+    session.play.pending_teleports = Map.new()
+    session.play.teleport_echo = .None
+    session.play.needs_synthetic_player_loaded = src >= P_1_21_4 && dst < P_1_21_4
+    session.play.gamemode = clamp_gm(spawn.gamemode)
+    update_dim_sections_for(mut session.play, session.config, spawn.dim_type_id, spawn.dim_type_name)
+
+    let out = std.bytes.Bytes.with_capacity(body.len() + 128u64)
+    push_i32(mut out, player_eid)
+    push_bool(mut out, hardcore)
+    if dst == P_1_20 {
+        push_i8(mut out, spawn.gamemode.to_u8().to_i8())
+        if spawn.has_prev {
+            push_i8(mut out, spawn.prev_gamemode.to_i8())
+        } else {
+            push_i8(mut out, -1i8)
+        }
+        push_varint(mut out, worlds.len().to_i32())
+        for i in 0..worlds.len() {
+            push_str(mut out, worlds[i])
+        }
+        let codec = maps.legacy_registry_codec_bytes(P_1_20)
+        out.push_bytes(codec.view_of())
+        push_str(mut out, spawn.dim_type_name)
+        push_str(mut out, spawn.dim_name)
+        push_i64(mut out, spawn.hashed_seed)
+        push_varint(mut out, max_players)
+        push_varint(mut out, view_distance)
+        push_varint(mut out, simulation_distance)
+        push_bool(mut out, reduced_debug)
+        push_bool(mut out, respawn_screen)
+        push_bool(mut out, spawn.is_debug)
+        push_bool(mut out, spawn.is_flat)
+        push_bool(mut out, spawn.has_death)
+        if spawn.has_death {
+            push_str(mut out, spawn.death_dim)
+            push_i64(mut out, spawn.death_pos)
+        }
+        push_varint(mut out, spawn.portal_cooldown)
+        let pkts: Vec<Vec<u8>> = Vec.with_capacity(2u64)
+        pkts.push(wrap_packet(dst_id, finish(move out)))
+        let deferred = session.config.deferred_update_tags.clone()
+        if deferred is .Some(tags) {
+            if maps.canon_to_raw(2u8, true, dst, PLAY_S2C_UPDATE_TAGS) is .Some(tags_id) {
+                pkts.push(wrap_packet(tags_id, tags))
+                session.config.deferred_update_tags = .None
+            }
+        }
+        return .Some(pkts)
+    }
+    push_varint(mut out, worlds.len().to_i32())
+    for i in 0..worlds.len() {
+        push_str(mut out, worlds[i])
+    }
+    push_varint(mut out, max_players)
+    push_varint(mut out, view_distance)
+    push_varint(mut out, simulation_distance)
+    push_bool(mut out, reduced_debug)
+    push_bool(mut out, respawn_screen)
+    push_bool(mut out, limited_crafting)
+    write_spawn_info(mut out, dst, spawn, session.config)
+    if dst >= P_26_2 {
+        push_bool(mut out, online_mode)
+    }
+    if dst >= P_1_20_5 {
+        push_bool(mut out, enforces_secure)
+    }
+    .Some(one_packet(dst_id, finish(move out)))
+}
+
+fn translate_play_respawn(
+    mut session: ViaSession,
+    maps: Mappings,
+    dst_id: i32,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<Vec<u8>>> {
+    let r = Reader.new(body)
+    let (spawn, data_to_keep) = if src == P_1_20 {
+        let dim_type_name = r.read_str(32767u64)?
+        let dim_name = r.read_str(32767u64)?
+        let hashed_seed = r.read_i64()?
+        let gamemode = r.read_u8()?.to_i32()
+        let prev_raw = r.read_i8()?
+        let prev_gm = if prev_raw < 0i8 { -1i32 } else { prev_raw.to_i32() }
+        let has_prev = prev_raw >= 0i8
+        let is_debug = r.read_bool()?
+        let is_flat = r.read_bool()?
+        let dtk = r.read_u8()?
+        let has_death = r.read_bool()?
+        let (death_dim, death_pos) = if has_death {
+            (r.read_str(32767u64)?, r.read_i64()?)
+        } else {
+            ("", 0i64)
+        }
+        let portal_cooldown = r.read_varint()?
+        let sp = SpawnInfo {
+            dim_type_id: -1i32,
+            dim_type_name,
+            dim_name,
+            hashed_seed,
+            gamemode: gamemode,
+            prev_gamemode: prev_gm,
+            has_prev,
+            is_debug,
+            is_flat,
+            has_death,
+            death_dim,
+            death_pos,
+            portal_cooldown,
+            sea_level: 63,
+        }
+        (sp, dtk)
+    } else {
+        let sp = read_spawn_info(mut r, src, dst, session.config)?
+        let dtk = r.read_u8()?
+        (sp, dtk)
+    }
+    session.play.entity_types.clear()
+    play_set_entity_type(mut session.play, session.play.player_entity_id, "minecraft:player")
+    session.play.pending_teleports = Map.new()
+    session.play.teleport_echo = .None
+    session.play.needs_synthetic_player_loaded = src >= P_1_21_4 && dst < P_1_21_4
+    session.play.gamemode = clamp_gm(spawn.gamemode)
+    update_dim_sections_for(mut session.play, session.config, spawn.dim_type_id, spawn.dim_type_name)
+
+    let out = std.bytes.Bytes.with_capacity(body.len() + 64u64)
+    if dst == P_1_20 {
+        push_str(mut out, spawn.dim_type_name)
+        push_str(mut out, spawn.dim_name)
+        push_i64(mut out, spawn.hashed_seed)
+        push_i8(mut out, spawn.gamemode.to_u8().to_i8())
+        if spawn.has_prev {
+            push_i8(mut out, spawn.prev_gamemode.to_i8())
+        } else {
+            push_i8(mut out, -1i8)
+        }
+        push_bool(mut out, spawn.is_debug)
+        push_bool(mut out, spawn.is_flat)
+        out.push_byte(data_to_keep)
+        push_bool(mut out, spawn.has_death)
+        if spawn.has_death {
+            push_str(mut out, spawn.death_dim)
+            push_i64(mut out, spawn.death_pos)
+        }
+        push_varint(mut out, spawn.portal_cooldown)
+    } else {
+        write_spawn_info(mut out, dst, spawn, session.config)
+        out.push_byte(data_to_keep)
+    }
+    .Some(one_packet(dst_id, finish(move out)))
+}
+
+fn translate_player_position(
+    mut session: ViaSession,
+    dst_id: i32,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<Vec<u8>>> {
+    let r = Reader.new(body)
+    let src_new = src >= P_1_21_2
+    let dst_new = dst >= P_1_21_2
+    let tid = 0i32
+    let x = 0.0f64
+    let y = 0.0f64
+    let z = 0.0f64
+    let dx = 0.0f64
+    let dy = 0.0f64
+    let dz = 0.0f64
+    let yaw = 0.0f32
+    let pitch = 0.0f32
+    let rel = 0i32
+    if src_new {
+        tid = r.read_varint()?
+        x = r.read_f64()?
+        y = r.read_f64()?
+        z = r.read_f64()?
+        dx = r.read_f64()?
+        dy = r.read_f64()?
+        dz = r.read_f64()?
+        yaw = r.read_f32()?
+        pitch = r.read_f32()?
+        rel = r.read_i32()?
+    } else {
+        x = r.read_f64()?
+        y = r.read_f64()?
+        z = r.read_f64()?
+        yaw = r.read_f32()?
+        pitch = r.read_f32()?
+        rel = r.read_i8()?.to_i32()
+        tid = r.read_varint()?
+    }
+    let cur = play_player_pos(session.play)
+    let nx = if (rel & 1i32) != 0i32 { cur.x + x } else { x }
+    let ny = if (rel & 2i32) != 0i32 { cur.y + y } else { y }
+    let nz = if (rel & 4i32) != 0i32 { cur.z + z } else { z }
+    let nyaw = if (rel & 8i32) != 0i32 { cur.yaw + yaw } else { yaw }
+    let npitch = if (rel & 16i32) != 0i32 { cur.pitch + pitch } else { pitch }
+    let pos = TeleportPos { x: nx, y: ny, z: nz, yaw: nyaw, pitch: npitch }
+    play_set_player_pos(mut session.play, pos)
+    play_record_teleport(mut session.play, tid, pos)
+    if src_new == dst_new {
+        return .Some(one_packet(dst_id, body))
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+    if dst_new {
+        push_varint(mut out, tid)
+        push_f64(mut out, x)
+        push_f64(mut out, y)
+        push_f64(mut out, z)
+        push_f64(mut out, dx)
+        push_f64(mut out, dy)
+        push_f64(mut out, dz)
+        push_f32(mut out, yaw)
+        push_f32(mut out, pitch)
+        push_i32(mut out, rel & 0x1Fi32)
+    } else {
+        push_f64(mut out, x)
+        push_f64(mut out, y)
+        push_f64(mut out, z)
+        push_f32(mut out, yaw)
+        push_f32(mut out, pitch)
+        push_i8(mut out, (rel & 0x1Fi32).to_i8())
+        push_varint(mut out, tid)
+    }
+    .Some(one_packet(dst_id, finish(move out)))
+}
+
+fn clamp_gm(g: i32) -> u8 {
+    if g < 0i32 {
+        0u8
+    } else if g > 3i32 {
+        3u8
+    } else {
+        g.to_u8()
+    }
+}
+
+fn update_dim_sections(mut play: PlayState, dim_type_name: str) {
+    if dim_type_name == "minecraft:the_nether" || dim_type_name == "minecraft:the_end" {
+        play.sections = 16u64
+        play.min_y = 0
+    } else {
+        play.sections = 24u64
+        play.min_y = -64
+    }
+}
+
+fn update_dim_sections_for(
+    mut play: PlayState,
+    state: ConfigState,
+    dim_type_id: i32,
+    dim_type_name: str,
+) {
+    if dim_type_id >= 0i32 {
+        let h = cfg_dimension_height(state, dim_type_id)
+        let min_y = cfg_dimension_min_y(state, dim_type_id)
+        if h > 0i64 {
+            play.sections = (h / 16i64).to_u64()
+            play.min_y = min_y.to_i32()
+            return
+        }
+    }
+    update_dim_sections(mut play, dim_type_name)
+}
+
+// ---- Play serverbound ----
+
+fn is_move_player_canon(canon: u16) -> bool {
+    canon == PLAY_C2S_MOVE_PLAYER_POS
+        || canon == PLAY_C2S_MOVE_PLAYER_POS_ROT
+        || canon == PLAY_C2S_MOVE_PLAYER_ROT
+        || canon == PLAY_C2S_MOVE_PLAYER_STATUS_ONLY
+}
+
+fn is_player_loaded_trigger(canon: u16) -> bool {
+    canon == PLAY_C2S_ACCEPT_TELEPORTATION
+        || canon == PLAY_C2S_MOVE_PLAYER_POS
+        || canon == PLAY_C2S_MOVE_PLAYER_POS_ROT
+        || canon == PLAY_C2S_MOVE_PLAYER_ROT
+        || canon == PLAY_C2S_MOVE_PLAYER_STATUS_ONLY
+        || canon == PLAY_C2S_PLAYER_ACTION
+        || canon == PLAY_C2S_USE_ITEM
+        || canon == PLAY_C2S_USE_ITEM_ON
+        || canon == PLAY_C2S_ATTACK
+        || canon == PLAY_C2S_INTERACT
+        || canon == PLAY_C2S_CONTAINER_CLICK
+}
+
+fn action_tier(ver: u32) -> u8 {
+    if ver >= P_26_4 {
+        2u8
+    } else if ver >= P_26_3 {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+fn player_action_norm(act: i32, tier: u8) -> Option<i32> {
+    if tier == 0u8 {
+        if act == 0i32 { return .Some(0i32) }
+        if act >= 1i32 { return .Some(act + 1i32) }
+        return .Some(act)
+    }
+    if tier == 1u8 { return .Some(act) }
+    if act >= 0i32 && act <= 6i32 { return .Some(act) }
+    if act == 7i32 { return .Some(6i32) }
+    if act >= 8i32 { return .Some(act - 1i32) }
+    .Some(act)
+}
+
+fn player_action_encode(norm: i32, tier: u8) -> Option<i32> {
+    if tier == 0u8 {
+        if norm == 0i32 { return .Some(0i32) }
+        if norm == 1i32 { return .None }
+        if norm >= 2i32 { return .Some(norm - 1i32) }
+        return .Some(norm)
+    }
+    if tier == 1u8 { return .Some(norm) }
+    if norm >= 0i32 && norm <= 6i32 { return .Some(norm) }
+    if norm >= 7i32 { return .Some(norm + 1i32) }
+    .Some(norm)
+}
+
+fn play_c2s(
+    mut session: ViaSession,
+    maps: Mappings,
+    canon: u16,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<Vec<u8>>> {
+    if src >= P_26_4 && dst >= P_26_4 {
+        let .Some(dst_id) = maps.canon_to_raw(2u8, false, dst, canon) else {
+            return .Some(empty_vec())
+        }
+        if canon == PLAY_C2S_SET_GAME_RULE {
+            return translate_set_game_rule_patch(dst_id, body, src, dst)
+        }
+        return .Some(one_packet(dst_id, body))
+    }
+    let prepend_pl = session.play.needs_synthetic_player_loaded
+        && src < P_1_21_4
+        && dst >= P_1_21_4
+        && is_player_loaded_trigger(canon)
+    let pl_id_opt: Option<i32> = if prepend_pl {
+        session.play.needs_synthetic_player_loaded = false
+        maps.canon_to_raw(2u8, false, dst, PLAY_C2S_PLAYER_LOADED)
+    } else {
+        .None
+    }
+    let .Some(pkts) = play_c2s_core(mut session, maps, canon, body, src, dst) else {
+        return .None
+    }
+    if pl_id_opt is .Some(pl_id) {
+        let out: Vec<Vec<u8>> = Vec.with_capacity(pkts.len() + 1u64)
+        out.push(wrap_packet(pl_id, empty_bytes()))
+        for i in 0..pkts.len() {
+            out.push(pkts[i].clone())
+        }
+        pkts = out
+    }
+    if is_move_player_canon(canon) && src < P_1_21_2 && dst >= P_1_21_2 {
+        if maps.canon_to_raw(2u8, false, dst, PLAY_C2S_CLIENT_TICK_END) is .Some(cte_id) {
+            pkts.push(wrap_packet(cte_id, empty_bytes()))
+        }
+    }
+    .Some(pkts)
+}
+
+fn play_c2s_core(
+    mut session: ViaSession,
+    maps: Mappings,
+    canon: u16,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<Vec<u8>>> {
+    let teleport_echo = session.play.teleport_echo
+    session.play.teleport_echo = .None
+    if canon == PLAY_C2S_CHAT_COMMAND_SIGNED && dst <= P_1_20_3 {
+        let .Some(cid) = maps.canon_to_raw(2u8, false, dst, PLAY_C2S_CHAT_COMMAND) else {
+            return .Some(empty_vec())
+        }
+        let r = Reader.new(body)
+        let cmd = r.read_str(32767u64)?
+        let client_ts = if r.remaining() >= 8u64 { r.read_i64() ?? 0i64 } else { 0i64 }
+        let ts = play_next_chat_timestamp(mut session.play, client_ts)
+        let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+        push_str(mut out, cmd)
+        push_i64(mut out, ts)
+        push_i64(mut out, 0i64)
+        push_varint(mut out, 0)
+        push_varint(mut out, 0)
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        return .Some(one_packet(cid, finish(move out)))
+    }
+    if canon == PLAY_C2S_ATTACK && dst < P_26_1 {
+        let r = Reader.new(body)
+        let target = r.read_varint()?
+        if maps.canon_to_raw(2u8, false, dst, PLAY_C2S_INTERACT) is .Some(iid) {
+            let out = std.bytes.Bytes.with_capacity(8u64)
+            push_varint(mut out, target)
+            push_varint(mut out, 1)
+            push_bool(mut out, false)
+            return .Some(one_packet(iid, finish(move out)))
+        }
+        return .Some(empty_vec())
+    }
+    let .Some(dst_id) = maps.canon_to_raw(2u8, false, dst, canon) else {
+        return .Some(empty_vec())
+    }
+    if canon == PLAY_C2S_CLIENT_INFO {
+        let out = translate_client_information(body, src, dst)?
+        return .Some(one_packet(dst_id, out))
+    }
+    if canon == PLAY_C2S_RESOURCE_PACK {
+        let src_uuid = src >= P_1_20_3
+        let dst_uuid = dst >= P_1_20_3
+        if src_uuid == dst_uuid {
+            return .Some(one_packet(dst_id, body))
+        }
+        let r = Reader.new(body)
+        let out = std.bytes.Bytes.with_capacity(24u64)
+        let uuid = if src_uuid { r.read_uuid_bytes()? } else { zero_uuid_vec() }
+        let status = r.read_varint()?
+        if dst_uuid {
+            out.push_bytes(uuid)
+        }
+        push_varint(mut out, status)
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    if canon == PLAY_C2S_PLAYER_INPUT && (src >= P_1_21_2) != (dst >= P_1_21_2) {
+        let r = Reader.new(body)
+        let out = std.bytes.Bytes.with_capacity(16u64)
+        if src >= P_1_21_2 {
+            let flags = r.read_u8()?
+            let sideways: f32 = if (flags & 4u8) != 0u8 {
+                1.0f32
+            } else if (flags & 8u8) != 0u8 {
+                -1.0f32
+            } else {
+                0.0f32
+            }
+            let forward: f32 = if (flags & 1u8) != 0u8 {
+                1.0f32
+            } else if (flags & 2u8) != 0u8 {
+                -1.0f32
+            } else {
+                0.0f32
+            }
+            let sv_flags = 0u8
+            if (flags & 0x10u8) != 0u8 {
+                sv_flags |= 1u8
+            }
+            if (flags & 0x20u8) != 0u8 {
+                sv_flags |= 2u8
+            }
+            push_f32(mut out, sideways)
+            push_f32(mut out, forward)
+            out.push_byte(sv_flags)
+        } else {
+            let sideways = r.read_f32()?
+            let forward = r.read_f32()?
+            let sv_flags = r.read_u8()?
+            let flags = 0u8
+            if forward > 0.0f32 {
+                flags |= 1u8
+            } else if forward < 0.0f32 {
+                flags |= 2u8
+            }
+            if sideways > 0.0f32 {
+                flags |= 4u8
+            } else if sideways < 0.0f32 {
+                flags |= 8u8
+            }
+            if (sv_flags & 1u8) != 0u8 {
+                flags |= 0x10u8
+            }
+            if (sv_flags & 2u8) != 0u8 {
+                flags |= 0x20u8
+            }
+            out.push_byte(flags)
+        }
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    if canon == PLAY_C2S_CREATIVE_SLOT {
+        let r = Reader.new(body)
+        let slot_num = r.read_i16()?
+        let out = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+        push_i16(mut out, slot_num)
+        let slot_out = translate_untrusted_slot(maps, r.rest(), src, dst)?
+        out.push_bytes(slot_out)
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    if canon == PLAY_C2S_CONTAINER_CLICK {
+        let r = Reader.new(body)
+        let out = std.bytes.Bytes.with_capacity(body.len() + 64u64)
+        let cid = if src >= P_1_21_2 {
+            r.read_varint()?
+        } else {
+            r.read_u8()?.to_i32()
+        }
+        if dst >= P_1_21_2 {
+            push_varint(mut out, cid)
+        } else {
+            out.push_byte(cid.to_u8())
+        }
+        push_varint(mut out, r.read_varint()?) // state id
+        copy_bytes(mut r, mut out, 3u64)? // slot i16 + button i8
+        push_varint(mut out, r.read_varint()?) // mode
+        let n = r.read_count(512u64)?
+        push_varint(mut out, n)
+        for _ in 0..n.to_u64() {
+            copy_bytes(mut r, mut out, 2u64)? // slot i16
+            translate_click_slot(maps, mut r, mut out, src, dst)?
+        }
+        translate_click_slot(maps, mut r, mut out, src, dst)?
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    if canon == PLAY_C2S_CONTAINER_CLOSE {
+        let src_var = src >= P_1_21_2
+        let dst_var = dst >= P_1_21_2
+        if src_var == dst_var {
+            return .Some(one_packet(dst_id, body))
+        }
+        let r = Reader.new(body)
+        let cid = if src_var { r.read_varint()? } else { r.read_u8()?.to_i32() }
+        let out = std.bytes.Bytes.with_capacity(8u64)
+        if dst_var {
+            push_varint(mut out, cid)
+        } else {
+            out.push_byte(cid.to_u8())
+        }
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    if canon == PLAY_C2S_USE_ITEM {
+        let src_rot = src >= P_1_21
+        let dst_rot = dst >= P_1_21
+        let r = Reader.new(body)
+        let hand = r.read_varint()?
+        let seq = r.read_varint()?
+        let yaw = 0.0f32
+        let pitch = 0.0f32
+        if src_rot {
+            yaw = r.read_f32()?
+            pitch = r.read_f32()?
+            let cur = play_player_pos(session.play)
+            play_set_player_pos(mut session.play, TeleportPos { x: cur.x, y: cur.y, z: cur.z, yaw: yaw, pitch: pitch })
+        }
+        if src_rot == dst_rot {
+            return .Some(one_packet(dst_id, body))
+        }
+        let out = std.bytes.Bytes.with_capacity(24u64)
+        push_varint(mut out, hand)
+        push_varint(mut out, seq)
+        if dst_rot {
+            let cur = play_player_pos(session.play)
+            push_f32(mut out, cur.yaw)
+            push_f32(mut out, cur.pitch)
+        }
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    if canon == PLAY_C2S_USE_ITEM_ON {
+        let src_wb = src >= P_1_21_2
+        let dst_wb = dst >= P_1_21_2
+        if src_wb == dst_wb {
+            return .Some(one_packet(dst_id, body))
+        }
+        let r = Reader.new(body)
+        let out = std.bytes.Bytes.with_capacity(body.len() + 8u64)
+        push_varint(mut out, r.read_varint()?) // hand
+        copy_bytes(mut r, mut out, 8u64)? // position
+        push_varint(mut out, r.read_varint()?) // direction
+        copy_bytes(mut r, mut out, 12u64)? // cursor x,y,z
+        push_bool(mut out, r.read_bool()?) // inside block
+        let wb = if src_wb { r.read_bool()? } else { false }
+        if dst_wb {
+            push_bool(mut out, wb)
+        }
+        push_varint(mut out, r.read_varint()?) // sequence
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    if canon == PLAY_C2S_PLAYER_ACTION {
+        let st = action_tier(src)
+        let dt = action_tier(dst)
+        if st == dt {
+            return .Some(one_packet(dst_id, body))
+        }
+        let r = Reader.new(body)
+        let act = r.read_varint()?
+        let .Some(norm) = player_action_norm(act, st) else { return .Some(empty_vec()) }
+        let .Some(mapped) = player_action_encode(norm, dt) else { return .Some(empty_vec()) }
+        let out = std.bytes.Bytes.with_capacity(body.len() + 4u64)
+        push_varint(mut out, mapped)
+        out.push_bytes(r.rest())
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    if canon == PLAY_C2S_PLAYER_COMMAND {
+        let src_old = src <= P_1_21_5
+        let dst_old = dst <= P_1_21_5
+        if src_old == dst_old {
+            return .Some(one_packet(dst_id, body))
+        }
+        let r = Reader.new(body)
+        let eid = r.read_varint()?
+        let act = r.read_varint()?
+        let jump = r.read_varint()?
+        let mapped = 0i32
+        if src_old {
+            if act < 2i32 { return .Some(empty_vec()) }
+            mapped = act - 2i32
+        } else {
+            mapped = act + 2i32
+        }
+        let out = std.bytes.Bytes.with_capacity(16u64)
+        push_varint(mut out, eid)
+        push_varint(mut out, mapped)
+        push_varint(mut out, jump)
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    if is_move_player_canon(canon) {
+        let r = Reader.new(body)
+        let cur = play_player_pos(session.play)
+        let x = cur.x
+        let y = cur.y
+        let z = cur.z
+        let yaw = cur.yaw
+        let pitch = cur.pitch
+        if canon == PLAY_C2S_MOVE_PLAYER_POS {
+            x = r.read_f64()?
+            y = r.read_f64()?
+            z = r.read_f64()?
+        } else if canon == PLAY_C2S_MOVE_PLAYER_POS_ROT {
+            x = r.read_f64()?
+            y = r.read_f64()?
+            z = r.read_f64()?
+            yaw = r.read_f32()?
+            pitch = r.read_f32()?
+            // Before 26.3 clients confirm a teleport with an ID and then echo
+            // the same position separately; suppress that exact echo when we
+            // already folded it into the upgraded AcceptTeleportation ACK.
+            if r.remaining() == 1u64 && r.rest()[0] == 0u8 {
+                if teleport_echo is .Some(te) {
+                    if te.x == x && te.y == y && te.z == z && te.yaw == yaw && te.pitch == pitch {
+                        return .Some(empty_vec())
+                    }
+                }
+            }
+        } else if canon == PLAY_C2S_MOVE_PLAYER_ROT {
+            yaw = r.read_f32()?
+            pitch = r.read_f32()?
+        }
+        play_set_player_pos(mut session.play, TeleportPos { x: x, y: y, z: z, yaw: yaw, pitch: pitch })
+        let out = std.bytes.Bytes.with_capacity(body.len())
+        if src >= P_1_21_2 && dst < P_1_21_2 && body.len() > 0u64 {
+            out.push_bytes(body[0..(body.len() - 1u64)])
+            out.push_byte(body[body.len() - 1u64] & 1u8)
+        } else {
+            out.push_bytes(body)
+        }
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    if canon == PLAY_C2S_ACCEPT_TELEPORTATION {
+        let r = Reader.new(body)
+        let tid = r.read_varint()?
+        let src_coords = src >= P_26_3
+        let dst_coords = dst >= P_26_3
+        let tracked = play_take_teleport(mut session.play, tid)
+        let coords = if src_coords {
+            let x = r.read_f64()?
+            let y = r.read_f64()?
+            let z = r.read_f64()?
+            let yaw = r.read_f32()?
+            let pitch = r.read_f32()?
+            TeleportPos { x: x, y: y, z: z, yaw: yaw, pitch: pitch }
+        } else {
+            match tracked {
+                .Some(tp) => {
+                    if dst_coords && src >= P_1_21_2 && r.is_empty() {
+                        session.play.teleport_echo = .Some(tp)
+                    }
+                    tp
+                },
+                .None => play_player_pos(session.play),
+            }
+        }
+        play_set_player_pos(mut session.play, coords)
+        let out = std.bytes.Bytes.with_capacity(body.len() + 40u64)
+        push_varint(mut out, tid)
+        if dst_coords {
+            push_f64(mut out, coords.x)
+            push_f64(mut out, coords.y)
+            push_f64(mut out, coords.z)
+            push_f32(mut out, coords.yaw)
+            push_f32(mut out, coords.pitch)
+        }
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    if canon == PLAY_C2S_CHAT_COMMAND {
+        let src_signed = src <= P_1_20_3
+        let dst_signed = dst <= P_1_20_3
+        if src_signed != dst_signed {
+            let r = Reader.new(body)
+            let cmd = r.read_str(32767u64)?
+            let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+            push_str(mut out, cmd)
+            if dst_signed {
+                let client_ts = if r.remaining() >= 8u64 { r.read_i64() ?? 0i64 } else { 0i64 }
+                let ts = play_next_chat_timestamp(mut session.play, client_ts)
+                push_i64(mut out, ts)
+                push_i64(mut out, 0i64)
+                push_varint(mut out, 0)
+                push_varint(mut out, 0)
+                out.push_byte(0u8)
+                out.push_byte(0u8)
+                out.push_byte(0u8)
+            }
+            return .Some(one_packet(dst_id, finish(move out)))
+        }
+        return .Some(one_packet(dst_id, body))
+    }
+    if canon == PLAY_C2S_CHAT_COMMAND_SIGNED {
+        let src_cs = src >= P_1_21_5
+        let dst_cs = dst >= P_1_21_5
+        if src_cs == dst_cs {
+            return .Some(one_packet(dst_id, body))
+        }
+        let out = std.bytes.Bytes.with_capacity(body.len() + 1u64)
+        if src_cs {
+            if body.len() > 0u64 {
+                out.push_bytes(body[0..(body.len() - 1u64)])
+            }
+        } else {
+            out.push_bytes(body)
+            out.push_byte(0u8)
+        }
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    if canon == PLAY_C2S_CHAT {
+        let src_cs = src >= P_1_21_5
+        let dst_cs = dst >= P_1_21_5
+        if src_cs == dst_cs {
+            return .Some(one_packet(dst_id, body))
+        }
+        let out = std.bytes.Bytes.with_capacity(body.len() + 1u64)
+        if src_cs {
+            if body.len() > 0u64 {
+                out.push_bytes(body[0..(body.len() - 1u64)])
+            }
+        } else {
+            out.push_bytes(body)
+            out.push_byte(0u8)
+        }
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    if canon == PLAY_C2S_INTERACT && (src >= P_26_1) != (dst >= P_26_1) {
+        if src < P_26_1 {
+            let r = Reader.new(body)
+            let target = r.read_varint()?
+            let mode = r.read_varint()?
+            if mode == 1i32 {
+                let _sneaking = r.read_bool()?
+                if maps.canon_to_raw(2u8, false, dst, PLAY_C2S_ATTACK) is .Some(aid) {
+                    let out = std.bytes.Bytes.with_capacity(8u64)
+                    push_varint(mut out, target)
+                    return .Some(one_packet(aid, finish(move out)))
+                }
+                return .Some(empty_vec())
+            }
+            if mode == 0i32 {
+                let hand = r.read_varint()?
+                let sneaking = r.read_bool()?
+                let out = std.bytes.Bytes.with_capacity(16u64)
+                push_varint(mut out, target)
+                push_varint(mut out, hand)
+                write_lp_vec3(mut out, 0.0f64, 0.0f64, 0.0f64)
+                push_bool(mut out, sneaking)
+                return .Some(one_packet(dst_id, finish(move out)))
+            }
+            if mode == 2i32 {
+                let x = r.read_f32()?.to_f64()
+                let y = r.read_f32()?.to_f64()
+                let z = r.read_f32()?.to_f64()
+                let hand = r.read_varint()?
+                let sneaking = r.read_bool()?
+                let is_stand = false
+                if play_entity_type(session.play, target) is .Some(t) {
+                    if t == "minecraft:armor_stand" {
+                        is_stand = true
+                    }
+                }
+                if !is_stand {
+                    return .Some(empty_vec())
+                }
+                let out = std.bytes.Bytes.with_capacity(24u64)
+                push_varint(mut out, target)
+                push_varint(mut out, hand)
+                write_lp_vec3(mut out, x, y, z)
+                push_bool(mut out, sneaking)
+                return .Some(one_packet(dst_id, finish(move out)))
+            }
+            return .Some(empty_vec())
+        }
+        let r = Reader.new(body)
+        let target = r.read_varint()?
+        let hand = r.read_varint()?
+        let (lx, ly, lz) = read_lp_vec3(mut r)?
+        let sneaking = r.read_bool()?
+        let out = std.bytes.Bytes.with_capacity(32u64)
+        push_varint(mut out, target)
+        if lx == 0.0f64 && ly == 0.0f64 && lz == 0.0f64 {
+            push_varint(mut out, 0)
+        } else {
+            push_varint(mut out, 2)
+            push_f32(mut out, lx.to_f32())
+            push_f32(mut out, ly.to_f32())
+            push_f32(mut out, lz.to_f32())
+        }
+        push_varint(mut out, hand)
+        push_bool(mut out, sneaking)
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    .Some(one_packet(dst_id, body))
+}
+
+fn translate_click_slot(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+) -> Option<()> {
+    let rest = Reader.rest(r)
+    let src_hashed = src >= P_1_21_5
+    let dst_hashed = dst >= P_1_21_5
+    if !src_hashed && !dst_hashed {
+        let slot_out = translate_slot(maps, rest, src, dst)?
+        let consumed = slot_wire_len(maps, rest, src)?
+        r.advance(consumed)?
+        out.push_bytes(slot_out.view_of())
+    } else if src_hashed && dst_hashed {
+        let (slot_out, consumed) = translate_hashed_slot_body(maps, rest, src, dst)?
+        r.advance(consumed)?
+        out.push_bytes(slot_out.view_of())
+    } else if !src_hashed && dst_hashed {
+        let (slot_out, consumed) = translate_slot_to_hashed_body(maps, rest, src, dst)?
+        r.advance(consumed)?
+        out.push_bytes(slot_out.view_of())
+    } else {
+        let (slot_out, consumed) = translate_hashed_to_slot_body(maps, rest, src, dst)?
+        r.advance(consumed)?
+        out.push_bytes(slot_out.view_of())
+    }
+    .Some(())
+}
+
+// ---- 778 <-> 779 SetGameRule ----
+
+fn game_rules_2641() -> Vec<str> {
+    let v: Vec<str> = []
+    v.push("advance_time")
+    v.push("advance_weather")
+    v.push("allow_entering_nether_using_portals")
+    v.push("block_drops")
+    v.push("block_explosion_drop_decay")
+    v.push("command_blocks_work")
+    v.push("command_block_output")
+    v.push("drowning_damage")
+    v.push("elytra_movement_check")
+    v.push("ender_pearls_vanish_on_death")
+    v.push("entity_drops")
+    v.push("fall_damage")
+    v.push("fire_damage")
+    v.push("fire_spread_radius_around_player")
+    v.push("forgive_dead_players")
+    v.push("freeze_damage")
+    v.push("global_sound_events")
+    v.push("immediate_respawn")
+    v.push("keep_inventory")
+    v.push("lava_source_conversion")
+    v.push("limited_crafting")
+    v.push("locator_bar")
+    v.push("log_admin_commands")
+    v.push("max_block_modifications")
+    v.push("max_command_forks")
+    v.push("max_command_sequence_length")
+    v.push("max_entity_cramming")
+    v.push("max_minecart_speed")
+    v.push("max_snow_accumulation_height")
+    v.push("mob_drops")
+    v.push("mob_explosion_drop_decay")
+    v.push("mob_griefing")
+    v.push("natural_health_regeneration")
+    v.push("player_movement_check")
+    v.push("players_nether_portal_creative_delay")
+    v.push("players_nether_portal_default_delay")
+    v.push("players_sleeping_percentage")
+    v.push("projectiles_can_break_blocks")
+    v.push("pvp")
+    v.push("raids")
+    v.push("random_tick_speed")
+    v.push("reduced_debug_info")
+    v.push("respawn_radius")
+    v.push("send_command_feedback")
+    v.push("show_advancement_messages")
+    v.push("show_death_messages")
+    v.push("spawner_blocks_work")
+    v.push("spawn_mobs")
+    v.push("spawn_monsters")
+    v.push("spawn_patrols")
+    v.push("spawn_phantoms")
+    v.push("spawn_wandering_traders")
+    v.push("spawn_wardens")
+    v.push("spectators_generate_chunks")
+    v.push("spread_vines")
+    v.push("tnt_explodes")
+    v.push("tnt_explosion_drop_decay")
+    v.push("universal_anger")
+    v.push("water_source_conversion")
+    v
+}
+
+fn game_rule_id(name: str) -> Option<i32> {
+    let bare = std.text.strip_prefix(name, "minecraft:") catch { std.NotFound { .. } => name.clone() }
+    let rules = game_rules_2641()
+    for i in 0..rules.len() {
+        if rules[i] == bare {
+            return .Some(i.to_i32())
+        }
+    }
+    .None
+}
+
+fn translate_set_game_rule_patch(
+    dst_id: i32,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<Vec<u8>>> {
+    let r = Reader.new(body)
+    let count = r.read_count(1024u64)?
+    if src == P_26_4_1 {
+        // 779 (id, value) -> 778 (key, value)
+        let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+        let entries: Vec<(str, str)> = Vec.with_capacity(count.to_u64())
+        let rules = game_rules_2641()
+        for _ in 0..count.to_u64() {
+            let id = r.read_varint()?
+            let value = r.read_str(32767u64)?
+            if id >= 0i32 && id.to_u64() < rules.len() {
+                let bare = rules[id.to_u64()]
+                entries.push(("minecraft:$bare", value))
+            }
+        }
+        if entries.len() == 0u64 {
+            return .Some(empty_vec())
+        }
+        push_varint(mut out, entries.len().to_i32())
+        for i in 0..entries.len() {
+            push_str(mut out, entries[i].0)
+            push_str(mut out, entries[i].1)
+        }
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    // 778 (key, value) -> 779 (id, value), dropping unknown keys and long values.
+    let mapped: Vec<(i32, str)> = Vec.with_capacity(count.to_u64())
+    for _ in 0..count.to_u64() {
+        let key = r.read_str(32767u64)?
+        let value = r.read_str(32767u64)?
+        if utf16_units(value) > 64u64 {
+            continue
+        }
+        if game_rule_id(key) is .Some(id) {
+            mapped.push((id, value))
+        }
+    }
+    if mapped.len() == 0u64 {
+        return .Some(empty_vec())
+    }
+    let pkts: Vec<Vec<u8>> = []
+    let start = 0u64
+    while start < mapped.len() {
+        let end = if start + 256u64 < mapped.len() { start + 256u64 } else { mapped.len() }
+        let out = std.bytes.Bytes.with_capacity(16u64 + (end - start) * 16u64)
+        push_varint(mut out, (end - start).to_i32())
+        for i in start..end {
+            push_varint(mut out, mapped[i].0)
+            push_str(mut out, mapped[i].1)
+        }
+        pkts.push(wrap_packet(dst_id, finish(move out)))
+        start = end
+    }
+    .Some(pkts)
+}

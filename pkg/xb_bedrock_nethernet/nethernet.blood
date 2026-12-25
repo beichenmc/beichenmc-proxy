@@ -1,0 +1,434 @@
+/// NetherNet server runtime: dynamic UDP media socket, built-in HTTP signaling
+/// TCP listener on the requested port, and non-owning core channels.
+///
+/// Channel message framing:
+/// - outgoing: `[conn_id: u64 LE][full Bedrock batch]`; an 8-byte message
+///   closes that connection.
+/// - incoming: the same framing for decrypted client batches; an 8-byte
+///   message reports a closed connection.
+namespace xb_bedrock_nethernet
+
+const LISTENER_TOKEN: u64 = 1u64
+const UDP_TOKEN: u64 = 2u64
+const CLIENT_TOKEN_BASE: u64 = 16u64
+const MAX_TCP_CLIENTS: u64 = 32u64
+const TCP_CLIENT_TIMEOUT_NS: u64 = 10_000_000_000u64
+const TCP_RECV_CHUNK: u64 = 8192u64
+const POLL_TICK_NS: u64 = 10_000_000u64
+
+struct TcpClient {
+    fd_raw: i32,
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    created_ns: u64,
+    closing: bool,
+    continued: bool,
+}
+
+pub fn run(
+    bind: str,
+    online: bool,
+    incoming: std.sync.Channel<Vec<u8>>,
+    outgoing: std.sync.Channel<Vec<u8>>,
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, xb_ossl.Ossl } {
+    let bind_addr = parse_bind(bind) ?? {
+        std.sys.Stdio.eprintln("xb_bedrock_nethernet: invalid bind address")
+        return 1u8
+    }
+
+    // The signaling TCP listener owns the requested port; ICE media uses a
+    // dynamically assigned UDP port so RakNet can keep the requested UDP port.
+    let udp_bind = std.sys.SocketAddr.with_port(bind_addr, 0u16)
+    let udp_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.bind_udp(udp_bind)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(udp_fd) = udp_opt else {
+        std.sys.Stdio.eprintln("xb_bedrock_nethernet: failed to bind UDP")
+        return 1u8
+    }
+    let nb_udp = try {
+        std.sys.Net.set_nonblocking(udp_fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !nb_udp {
+        std.sys.Net.close_quiet(move udp_fd)
+        std.sys.Stdio.eprintln("xb_bedrock_nethernet: failed to set UDP nonblocking")
+        return 1u8
+    }
+    let udp_port = std.sys.Net.local_port(udp_fd) ?? 0u16
+    if udp_port == 0u16 {
+        std.sys.Net.close_quiet(move udp_fd)
+        std.sys.Stdio.eprintln("xb_bedrock_nethernet: UDP port unavailable")
+        return 1u8
+    }
+    let udp_raw = std.os.into_raw(move udp_fd)
+
+    let listener_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.listen(bind_addr, std.sys.ListenOptions { reuse_addr: true, backlog: 64 })?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(listener) = listener_opt else {
+        close_raw(udp_raw)
+        std.sys.Stdio.eprintln("xb_bedrock_nethernet: failed to listen TCP")
+        return 1u8
+    }
+    let nb_tcp = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !nb_tcp {
+        std.sys.Net.close_quiet(move listener)
+        close_raw(udp_raw)
+        std.sys.Stdio.eprintln("xb_bedrock_nethernet: failed to set TCP nonblocking")
+        return 1u8
+    }
+    let listener_raw = std.os.into_raw(move listener)
+
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(poll) = poll_opt else {
+        close_raw(listener_raw)
+        close_raw(udp_raw)
+        std.sys.Stdio.eprintln("xb_bedrock_nethernet: poll open failed")
+        return 1u8
+    }
+    if !watch_fd(mut poll, listener_raw, LISTENER_TOKEN, std.sys.Interest.of(.Readable)) ||
+        !watch_fd(mut poll, udp_raw, UDP_TOKEN, std.sys.Interest.of(.Readable)) {
+        std.sys.Poll.close(mut poll) ?? ()
+        close_raw(listener_raw)
+        close_raw(udp_raw)
+        std.sys.Stdio.eprintln("xb_bedrock_nethernet: poll register failed")
+        return 1u8
+    }
+
+    let identity_key = xb_ossl.p384_new()
+    if identity_key == 0u64 {
+        std.sys.Poll.close(mut poll) ?? ()
+        close_raw(listener_raw)
+        close_raw(udp_raw)
+        std.sys.Stdio.eprintln("xb_bedrock_nethernet: identity key generation failed")
+        return 1u8
+    }
+    let advertise_ips = collect_advertise_ips(bind_addr)
+    let allow_loopback = is_loopback_addr(bind_addr)
+    let start_ns = std.sys.Clock.now()
+    let hub = Hub.new(udp_raw, udp_port, identity_key, online, allow_loopback, move advertise_ips, start_ns)
+
+    let clients: Map<i32, TcpClient> = Map.new()
+    let udp_buf = std.bytes.Bytes.with_capacity(65536u64)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
+    let running = true
+
+    while running {
+        if std.sync.Channel.is_closed(incoming) || std.sync.Channel.is_closed(outgoing) {
+            break
+        }
+        events.clear()
+        let _ = try {
+            std.sys.Poll.wait(mut poll, mut events, .Some(POLL_TICK_NS))?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        let now_ns = std.sys.Clock.now()
+        for i in 0..events.len() {
+            let ev = events[i]
+            if ev.token.raw == UDP_TOKEN {
+                loop {
+                    udp_buf.clear()
+                    let uf = std.os.from_raw(udp_raw)
+                    let info_opt: Option<std.sys.DatagramInfo> = try {
+                        .Some(std.sys.Net.recv_from(uf, mut udp_buf, 65535u64)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    let _ = std.os.into_raw(move uf)
+                    let .Some(info) = info_opt else { break }
+                    if info.len == 0u64 {
+                        continue
+                    }
+                    hub.on_udp(udp_buf.view_range(0u64, info.len), info.addr, now_ns)
+                }
+            } else if ev.token.raw == LISTENER_TOKEN {
+                loop {
+                    let lf = std.os.from_raw(listener_raw)
+                    let acc_opt: Option<std.os.Fd> = try {
+                        .Some(std.sys.Net.accept_nonblocking(lf)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    let _ = std.os.into_raw(move lf)
+                    let .Some(accepted) = acc_opt else { break }
+                    if clients.len() >= MAX_TCP_CLIENTS {
+                        std.sys.Net.close_quiet(move accepted)
+                        continue
+                    }
+                    let nb_ok = try {
+                        std.sys.Net.set_nonblocking(accepted, true)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if !nb_ok {
+                        std.sys.Net.close_quiet(move accepted)
+                        continue
+                    }
+                    let client_raw = std.os.into_raw(move accepted)
+                    if !watch_fd(mut poll, client_raw, CLIENT_TOKEN_BASE + client_raw.to_u64(), std.sys.Interest.of(.Readable)) {
+                        close_raw(client_raw)
+                        continue
+                    }
+                    clients.insert(client_raw, TcpClient {
+                        fd_raw: client_raw,
+                        inbox: std.bytes.Bytes.with_capacity(4096u64),
+                        outbox: std.bytes.Bytes.with_capacity(4096u64),
+                        created_ns: now_ns,
+                        closing: false,
+                        continued: false,
+                    })
+                }
+            } else if ev.token.raw >= CLIENT_TOKEN_BASE {
+                let fd_raw = (ev.token.raw - CLIENT_TOKEN_BASE).to_i32()
+                let now_secs = std.time.wall_ns() / 1000000000i64
+                handle_tcp_client(
+                    mut hub,
+                    mut clients,
+                    mut poll,
+                    fd_raw,
+                    ev.readable,
+                    ev.writable,
+                    now_ns,
+                    now_secs,
+                )
+            }
+        }
+
+        let drained: u64 = 0u64
+        loop {
+            if drained >= 256u64 {
+                break
+            }
+            let r = std.sync.Channel.try_recv(outgoing)
+            match r {
+                .Ok(msg) => {
+                    hub.on_outgoing(msg, now_ns)
+                    drained += 1u64
+                },
+                .Err(.Empty) => break,
+                .Err(.Closed) => {
+                    running = false
+                    break
+                },
+            }
+        }
+        hub.tick(now_ns)
+        if !hub.flush_deliver(incoming) {
+            running = false
+        }
+        // Reap clients whose HTTP request never completed.
+        let ckeys: Vec<i32> = Vec.with_capacity(clients.len())
+        let all_clients = clients.keys_view()
+        for i in 0..all_clients.len() {
+            ckeys.push(all_clients[i])
+        }
+        for i in 0..ckeys.len() {
+            let fd_raw = ckeys[i]
+            let expired = if clients.get_view(fd_raw) is .Some(cv) {
+                now_ns > cv.created_ns && now_ns - cv.created_ns > TCP_CLIENT_TIMEOUT_NS
+            } else {
+                false
+            }
+            if expired {
+                close_tcp_client(mut clients, mut poll, fd_raw)
+            }
+        }
+    }
+
+    // Teardown.
+    let ckeys: Vec<i32> = Vec.with_capacity(clients.len())
+    let all_clients = clients.keys_view()
+    for i in 0..all_clients.len() {
+        ckeys.push(all_clients[i])
+    }
+    for i in 0..ckeys.len() {
+        close_tcp_client(mut clients, mut poll, ckeys[i])
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    close_raw(listener_raw)
+    close_raw(udp_raw)
+    hub.close_all()
+    0u8
+}
+
+priv fn parse_bind(bind: str) -> Option<std.sys.SocketAddr> {
+    let direct: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse(bind)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(a) = direct else {
+        if bind.starts_with("localhost:") {
+            let p: u64 = std.num.parse_u64(bind[10u64..bind.len()]) ?? 0u64
+            if p > 0u64 && p <= 65535u64 {
+                return .Some(std.sys.SocketAddr.localhost(p.to_u16()))
+            }
+        }
+        return .None
+    }
+    .Some(a)
+}
+
+priv fn close_raw(raw: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn watch_fd(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw }
+    let ok = try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+    }
+    ok
+}
+
+priv fn close_tcp_client(mut clients: Map<i32, TcpClient>, mut poll: std.sys.Poller, fd_raw: i32) needs { std.sys.Poll, std.sys.Net } {
+    let _ = clients.remove(fd_raw)
+    std.sys.Poll.deregister(mut poll, fd_raw) ?? ()
+    close_raw(fd_raw)
+}
+
+priv fn tcp_read_once(fd_raw: i32, mut inbox: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd_raw)
+    let n_opt: Option<u64> = try {
+        .Some(std.sys.Net.recv_upto(f, mut inbox, TCP_RECV_CHUNK)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let _ = std.os.into_raw(move f)
+    let .Some(n) = n_opt else { return false }
+    n > 0u64
+}
+
+priv fn tcp_flush(fd_raw: i32, mut c: TcpClient) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd_raw)
+    let sent = loop (at: u64 = 0u64) {
+        if at >= c.outbox.len() {
+            break at
+        }
+        let n_opt: Option<u64> = try {
+            .Some(std.sys.Net.send_from(f, c.outbox, at)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(n) = n_opt else { break at }
+        if n == 0u64 {
+            break at
+        }
+        continue(at + n)
+    }
+    let _ = std.os.into_raw(move f)
+    if sent > 0u64 {
+        c.outbox.consume(sent)
+    }
+    c.outbox.len() == 0u64
+}
+
+priv fn handle_tcp_client(
+    mut hub: Hub,
+    mut clients: Map<i32, TcpClient>,
+    mut poll: std.sys.Poller,
+    fd_raw: i32,
+    readable: bool,
+    writable: bool,
+    now_ns: u64,
+    now_secs: i64,
+) needs { std.sys.Net, std.sys.Poll, xb_ossl.Ossl } {
+    let .Some(cval) = clients.remove(fd_raw) else { return }
+    let c = cval
+    if readable {
+        if !tcp_read_once(fd_raw, mut c.inbox) {
+            close_tcp_client(mut clients, mut poll, fd_raw)
+            return
+        }
+        if c.inbox.len() > 0u64 && c.inbox.byte(0u64) == 0x16u8 {
+            // TLS ClientHello on the plaintext signaling port: close fast.
+            close_tcp_client(mut clients, mut poll, fd_raw)
+            return
+        }
+        if c.inbox.len() > 16384u64 + 131072u64 + 512u64 {
+            close_tcp_client(mut clients, mut poll, fd_raw)
+            return
+        }
+        if !c.closing {
+            let he_opt = find_header_end(c.inbox.view_of())
+            if he_opt is .Some(header_end) {
+                let head_opt = parse_http_head(c.inbox.view_of(), header_end)
+                let .Some(head) = head_opt else {
+                    close_tcp_client(mut clients, mut poll, fd_raw)
+                    return
+                }
+                if head.expect_continue && !c.continued && c.inbox.len() == header_end {
+                    c.outbox.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+                    c.continued = true
+                }
+                let body_opt: Option<Vec<u8>> = if head.chunked {
+                    decode_chunked(c.inbox.view_range(header_end, c.inbox.len()))
+                } else if c.inbox.len() >= header_end + head.content_length {
+                    let b: Vec<u8> = Vec.with_capacity(head.content_length)
+                    if head.content_length > 0u64 {
+                        b.push_bytes(c.inbox.view_range(header_end, header_end + head.content_length))
+                    }
+                    .Some(b)
+                } else {
+                    .None
+                }
+                if body_opt is .Some(body) {
+                    let resp = handle_http_request(mut hub, head, body.view_of(), 0u32, now_ns, now_secs)
+                    let wire = format_http_response(resp)
+                    c.outbox.push_bytes(wire.view_of())
+                    c.closing = true
+                }
+            }
+        }
+    }
+    if writable || c.outbox.len() > 0u64 {
+        let empty = tcp_flush(fd_raw, mut c)
+        if empty && c.closing {
+            close_tcp_client(mut clients, mut poll, fd_raw)
+            return
+        }
+    }
+    if c.closing && c.outbox.len() == 0u64 {
+        close_tcp_client(mut clients, mut poll, fd_raw)
+        return
+    }
+    let interest = if c.outbox.len() > 0u64 {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    if !watch_fd(mut poll, fd_raw, CLIENT_TOKEN_BASE + fd_raw.to_u64(), interest) {
+        close_tcp_client(mut clients, mut poll, fd_raw)
+        return
+    }
+    clients.insert(fd_raw, move c)
+}

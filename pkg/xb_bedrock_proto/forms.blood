@@ -1,0 +1,168 @@
+/// Bedrock UI form builders and ModalFormResponse parsing.
+namespace xb_bedrock_proto
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+/// `{"type":"form","title":...,"content":...,"buttons":[{"text":...},...]}`
+pub fn simple_form_json(title: str, content: str, buttons: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(title.len() + content.len() + buttons.len() * 24u64 + 64u64)
+    out.push_str("{\"type\":\"form\",\"title\":")
+    push_json_str(mut out, title)
+    out.push_str(",\"content\":")
+    push_json_str(mut out, content)
+    out.push_str(",\"buttons\":[")
+    for i in 0..buttons.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str("{\"text\":")
+        push_json_str(mut out, buttons[i])
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+/// `{"type":"modal","title":...,"content":...,"button1":...,"button2":...}`
+pub fn modal_form_json(title: str, content: str, button1: str, button2: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(title.len() + content.len() + button1.len() + button2.len() + 96u64)
+    out.push_str("{\"type\":\"modal\",\"title\":")
+    push_json_str(mut out, title)
+    out.push_str(",\"content\":")
+    push_json_str(mut out, content)
+    out.push_str(",\"button1\":")
+    push_json_str(mut out, button1)
+    out.push_str(",\"button2\":")
+    push_json_str(mut out, button2)
+    out.push_byte(125u8)
+    out.into_str_lossy()
+}
+
+/// Custom form element JSON object.
+pub fn custom_label_json(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 48u64)
+    out.push_str("{\"type\":\"label\",\"text\":")
+    push_json_str(mut out, text)
+    out.push_byte(125u8)
+    out.into_str_lossy()
+}
+
+pub fn custom_input_json(text: str, placeholder: str, default_value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + placeholder.len() + default_value.len() + 96u64)
+    out.push_str("{\"type\":\"input\",\"text\":")
+    push_json_str(mut out, text)
+    out.push_str(",\"placeholder\":")
+    push_json_str(mut out, placeholder)
+    out.push_str(",\"default\":")
+    push_json_str(mut out, default_value)
+    out.push_byte(125u8)
+    out.into_str_lossy()
+}
+
+pub fn custom_toggle_json(text: str, default_value: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 64u64)
+    out.push_str("{\"type\":\"toggle\",\"text\":")
+    push_json_str(mut out, text)
+    out.push_str(",\"default\":")
+    out.push_str(if default_value { "true" } else { "false" })
+    out.push_byte(125u8)
+    out.into_str_lossy()
+}
+
+pub fn custom_slider_json(text: str, min: f32, max: f32, step: f32, default_value: f32) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 128u64)
+    out.push_str("{\"type\":\"slider\",\"text\":")
+    push_json_str(mut out, text)
+    out.push_str(",\"min\":")
+    let min_s = ""
+    std.text.push_f32_shortest(mut min_s, min)
+    out.push_str(min_s)
+    out.push_str(",\"max\":")
+    let max_s = ""
+    std.text.push_f32_shortest(mut max_s, max)
+    out.push_str(max_s)
+    out.push_str(",\"step\":")
+    let step_s = ""
+    std.text.push_f32_shortest(mut step_s, step)
+    out.push_str(step_s)
+    out.push_str(",\"default\":")
+    let def_s = ""
+    std.text.push_f32_shortest(mut def_s, default_value)
+    out.push_str(def_s)
+    out.push_byte(125u8)
+    out.into_str_lossy()
+}
+
+pub fn custom_step_slider_json(text: str, steps: [str], default_index: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + steps.len() * 16u64 + 96u64)
+    out.push_str("{\"type\":\"step_slider\",\"text\":")
+    push_json_str(mut out, text)
+    out.push_str(",\"steps\":[")
+    for i in 0..steps.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_json_str(mut out, steps[i])
+    }
+    out.push_str("],\"default\":")
+    let idx_s = ""
+    std.text.push_u64(mut idx_s, default_index)
+    out.push_str(idx_s)
+    out.push_byte(125u8)
+    out.into_str_lossy()
+}
+
+pub fn custom_dropdown_json(text: str, options: [str], default_index: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + options.len() * 16u64 + 96u64)
+    out.push_str("{\"type\":\"dropdown\",\"text\":")
+    push_json_str(mut out, text)
+    out.push_str(",\"options\":[")
+    for i in 0..options.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_json_str(mut out, options[i])
+    }
+    out.push_str("],\"default\":")
+    let idx_s2 = ""
+    std.text.push_u64(mut idx_s2, default_index)
+    out.push_str(idx_s2)
+    out.push_byte(125u8)
+    out.into_str_lossy()
+}
+
+/// Custom form from prebuilt element JSON objects.
+pub fn custom_form_json(title: str, elements: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(title.len() + elements.len() * 32u64 + 64u64)
+    out.push_str("{\"type\":\"custom_form\",\"title\":")
+    push_json_str(mut out, title)
+    out.push_str(",\"content\":[")
+    for i in 0..elements.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str(elements[i])
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+/// Decodes `ModalFormResponse` (`0x65`) -> `(form_id, response_json, cancel_reason)`.
+pub fn decode_modal_form_response(body: [u8]) -> Option<(u32, Option<str>, Option<u8>)> {
+    let r = Reader.new(body)
+    let form_id = r.read_var_u32()?
+    let response: Option<str> = if r.read_bool()? {
+        Option.Some(r.read_string(1048576u64)?)
+    } else {
+        Option.None
+    }
+    let cancel: Option<u8> = if r.read_bool()? {
+        Option.Some(r.read_u8()?)
+    } else {
+        Option.None
+    }
+    Option.Some((form_id, response, cancel))
+}

@@ -1,0 +1,783 @@
+/// NetherNet media hub: peer registry, ICE-lite STUN responder, DTLS media
+/// plane, SCTP/DataChannel dispatch and bounded core channel queues.
+namespace xb_bedrock_nethernet
+
+const MAX_PEERS: u64 = 256u64
+const PENDING_HANDSHAKE_NS: u64 = 8_000_000_000u64
+const IDLE_PEER_NS: u64 = 60_000_000_000u64
+const MAX_PENDING_SEGMENTS: u64 = 512u64
+const MAX_PENDING_SEGMENT_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+const MAX_DELIVER_QUEUE_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+const MAX_REMOTE_CANDIDATES: u64 = 32u64
+const RATE_GLOBAL_BURST: f64 = 400.0
+const RATE_GLOBAL_PER_SEC: f64 = 200.0
+const RATE_IP_BURST: f64 = 20.0
+const RATE_IP_PER_SEC: f64 = 10.0
+const MAX_RATE_IPS: u64 = 4096u64
+const JWKS_TTL_NS: u64 = 3600_000_000_000u64
+const JWKS_FAIL_COOLDOWN_NS: u64 = 30_000_000_000u64
+const OIDC_JWKS_HOST: str = "authorization.franchise.minecraft-services.net"
+const OIDC_JWKS_PATH: str = "/.well-known/keys"
+const OIDC_JWKS_LIMIT: u64 = 262144u64
+
+@derive(Copy)
+pub struct RateBucket {
+    pub tokens: f64,
+    pub last_ns: u64,
+}
+
+pub struct Peer {
+    pub conn_id: u64,
+    pub created_ns: u64,
+    pub last_activity_ns: u64,
+    pub remote_ufrag: str,
+    pub remote_pwd: str,
+    pub local_ufrag: str,
+    pub local_pwd: str,
+    pub remote_fingerprint: str,
+    pub dtls: u64,
+    pub dtls_done: bool,
+    pub fingerprint_checked: bool,
+    pub sctp: SctpAssoc,
+    pub peer_addr: Option<std.sys.SocketAddr>,
+    pub remote_candidates: Vec<std.sys.SocketAddr>,
+    pub reassembler: Reassembler,
+    pub strip_fe: Option<bool>,
+    pub pending_segments: Vec<Vec<u8>>,
+    pub pending_bytes: u64,
+    pub reliable_open: bool,
+    pub unreliable_open: bool,
+    pub closed: bool,
+}
+
+pub struct Hub {
+    pub udp_fd_raw: i32,
+    pub udp_port: u16,
+    pub server_guid: u64,
+    pub identity_key: u64,
+    pub online: bool,
+    pub allow_loopback: bool,
+    pub advertise_ips: Vec<str>,
+    pub peers: Map<u64, Peer>,
+    pub ufrag_to_conn: Map<str, u64>,
+    pub addr_to_conn: Map<std.sys.SocketAddr, u64>,
+    pub candidate_to_conn: Map<std.sys.SocketAddr, u64>,
+    pub rate_global_tokens: f64,
+    pub rate_global_last_ns: u64,
+    pub rate_ip: Map<u32, RateBucket>,
+    pub jwks: Option<JwksKeySet>,
+    pub jwks_fetched_ns: u64,
+    pub jwks_fail_ns: u64,
+    pub deliver_queue: Vec<Vec<u8>>,
+    pub deliver_bytes: u64,
+}
+
+pub fn Hub.new(
+    udp_fd_raw: i32,
+    udp_port: u16,
+    identity_key: u64,
+    online: bool,
+    allow_loopback: bool,
+    move advertise_ips: Vec<str>,
+    now_ns: u64,
+) -> Hub needs { xb_ossl.Ossl } {
+    let guid = random_u64() | 1u64
+    Hub {
+        udp_fd_raw: udp_fd_raw,
+        udp_port: udp_port,
+        server_guid: guid,
+        identity_key: identity_key,
+        online: online,
+        allow_loopback: allow_loopback,
+        advertise_ips: advertise_ips,
+        peers: Map.new(),
+        ufrag_to_conn: Map.new(),
+        addr_to_conn: Map.new(),
+        candidate_to_conn: Map.new(),
+        rate_global_tokens: RATE_GLOBAL_BURST,
+        rate_global_last_ns: now_ns,
+        rate_ip: Map.new(),
+        jwks: .None,
+        jwks_fetched_ns: 0u64,
+        jwks_fail_ns: 0u64,
+        deliver_queue: Vec.new(),
+        deliver_bytes: 0u64,
+    }
+}
+
+pub fn Hub.allow_rate(mut h: Hub, ip_key: u32, now_ns: u64) -> bool {
+    let elapsed = if now_ns > h.rate_global_last_ns { now_ns - h.rate_global_last_ns } else { 0u64 }
+    if elapsed > 0u64 {
+        let add = (elapsed.to_f64() / 1000000000.0) * RATE_GLOBAL_PER_SEC
+        h.rate_global_tokens = std.num.min(h.rate_global_tokens + add, RATE_GLOBAL_BURST)
+        h.rate_global_last_ns = now_ns
+    }
+    if h.rate_global_tokens < 1.0 {
+        return false
+    }
+    h.rate_global_tokens -= 1.0
+
+    if !h.rate_ip.contains(ip_key) {
+        if h.rate_ip.len() >= MAX_RATE_IPS {
+            h.rate_ip.clear()
+        }
+        h.rate_ip.insert(ip_key, RateBucket { tokens: RATE_IP_BURST, last_ns: now_ns })
+    }
+    let .Some(b) = h.rate_ip.remove(ip_key) else { return true }
+    let e2 = if now_ns > b.last_ns { now_ns - b.last_ns } else { 0u64 }
+    if e2 > 0u64 {
+        let add = (e2.to_f64() / 1000000000.0) * RATE_IP_PER_SEC
+        b.tokens = std.num.min(b.tokens + add, RATE_IP_BURST)
+        b.last_ns = now_ns
+    }
+    let ok = b.tokens >= 1.0
+    if ok {
+        b.tokens -= 1.0
+    }
+    h.rate_ip.insert(ip_key, move b)
+    ok
+}
+
+pub fn Hub.ensure_jwks(mut h: Hub, now_ns: u64) -> bool needs { xb_ossl.Ossl } {
+    if h.jwks is .Some(_) {
+        if now_ns >= h.jwks_fetched_ns && now_ns - h.jwks_fetched_ns < JWKS_TTL_NS {
+            return true
+        }
+    }
+    if h.jwks_fail_ns > 0u64 && now_ns >= h.jwks_fail_ns && now_ns - h.jwks_fail_ns < JWKS_FAIL_COOLDOWN_NS {
+        return h.jwks is .Some(_)
+    }
+    let body_opt = xb_ossl.https_get(OIDC_JWKS_HOST, OIDC_JWKS_PATH, OIDC_JWKS_LIMIT)
+    let .Some(body) = body_opt else {
+        h.jwks_fail_ns = now_ns
+        return h.jwks is .Some(_)
+    }
+    let ks_opt = parse_jwks(body.view_of())
+    let .Some(ks) = ks_opt else {
+        h.jwks_fail_ns = now_ns
+        return h.jwks is .Some(_)
+    }
+    h.jwks = .Some(ks)
+    h.jwks_fetched_ns = now_ns
+    h.jwks_fail_ns = 0u64
+    true
+}
+
+priv fn udp_send(raw_fd: i32, addr: std.sys.SocketAddr, data: [u8]) needs { std.sys.Net } {
+    let f = std.os.from_raw(raw_fd)
+    let _ = try {
+        std.sys.Net.send_to(f, addr, data)?
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    let _ = std.os.into_raw(move f)
+}
+
+priv fn flush_dtls(peer: Peer, raw_fd: i32) needs { std.sys.Net, xb_ossl.Ossl } {
+    let .Some(addr) = peer.peer_addr else { return }
+    loop {
+        let .Some(pkt) = xb_ossl.dtls_pull(peer.dtls) else { break }
+        udp_send(raw_fd, addr, pkt.view_of())
+    }
+}
+
+priv fn send_sctp_packets(peer: Peer, packets: Vec<Vec<u8>>, raw_fd: i32) needs { std.sys.Net, xb_ossl.Ossl } {
+    if peer.peer_addr is .None {
+        return
+    }
+    for i in 0..packets.len() {
+        if !xb_ossl.dtls_write(peer.dtls, packets[i].view_of()) {
+            break
+        }
+    }
+    flush_dtls(peer, raw_fd)
+}
+
+priv fn flush_dtls2(peer: Peer, raw_fd: i32) needs { std.sys.Net, xb_ossl.Ossl } {
+    flush_dtls(peer, raw_fd)
+}
+
+pub fn Hub.accept_offer(mut h: Hub, conn_id: u64, move offer: SdpOfferInfo, now_ns: u64, now_secs: i64) -> Option<str> needs { xb_ossl.Ossl } {
+    if h.peers.len() >= MAX_PEERS || h.peers.contains(conn_id) {
+        return .None
+    }
+    let local_ufrag = random_token(8u64)
+    let local_pwd = random_token(24u64)
+    if local_ufrag.len() == 0u64 || local_pwd.len() == 0u64 {
+        return .None
+    }
+    let dtls_server = !offer.offer_passive
+    let dtls = xb_ossl.dtls_new(dtls_server)
+    if dtls == 0u64 {
+        return .None
+    }
+    let fp_opt = xb_ossl.dtls_fingerprint(dtls)
+    let .Some(fp_bytes) = fp_opt else {
+        xb_ossl.dtls_free(dtls)
+        return .None
+    }
+    let fp_hex = hex_colon_upper(fp_bytes.view_of())
+    let answer = build_sdp_answer(
+        conn_id,
+        local_ufrag,
+        local_pwd,
+        fp_hex,
+        dtls_server,
+        h.advertise_ips,
+        h.udp_port,
+        offer.sctp_port,
+    )
+    let signed_opt = sign_sdp_answer_with_identity(h.identity_key, answer, now_secs)
+    let .Some(signed) = signed_opt else {
+        xb_ossl.dtls_free(dtls)
+        return .None
+    }
+    for i in 0..offer.candidates.len() {
+        h.candidate_to_conn.insert(offer.candidates[i], conn_id)
+    }
+    let peer = Peer {
+        conn_id: conn_id,
+        created_ns: now_ns,
+        last_activity_ns: now_ns,
+        remote_ufrag: offer.remote_ufrag.clone(),
+        remote_pwd: offer.remote_pwd.clone(),
+        local_ufrag: local_ufrag.clone(),
+        local_pwd: local_pwd,
+        remote_fingerprint: offer.remote_fingerprint.clone(),
+        dtls: dtls,
+        dtls_done: false,
+        fingerprint_checked: false,
+        sctp: SctpAssoc.new(),
+        peer_addr: .None,
+        remote_candidates: offer.candidates.clone(),
+        reassembler: Reassembler.new(),
+        strip_fe: .None,
+        pending_segments: Vec.new(),
+        pending_bytes: 0u64,
+        reliable_open: false,
+        unreliable_open: false,
+        closed: false,
+    }
+    h.peers.insert(conn_id, move peer)
+    h.ufrag_to_conn.insert(local_ufrag, conn_id)
+    .Some(signed)
+}
+
+pub fn Hub.add_candidate(mut h: Hub, conn_id: u64, candidate: std.sys.SocketAddr) -> bool {
+    let .Some(p) = h.peers.remove(conn_id) else { return false }
+    let peer = p
+    let ok = if peer.remote_candidates.len() < MAX_REMOTE_CANDIDATES {
+        peer.remote_candidates.push(candidate)
+        h.candidate_to_conn.insert(candidate, conn_id)
+        true
+    } else {
+        false
+    }
+    h.peers.insert(conn_id, move peer)
+    ok
+}
+
+pub fn Hub.queue_deliver(mut h: Hub, conn_id: u64, batch: [u8]) -> bool {
+    let add = 8u64 + batch.len()
+    if h.deliver_bytes + add > MAX_DELIVER_QUEUE_BYTES {
+        return false
+    }
+    let msg: Vec<u8> = Vec.with_capacity(add)
+    msg.push_u64_le(conn_id)
+    if batch.len() > 0u64 {
+        msg.push_bytes(batch)
+    }
+    h.deliver_bytes += msg.len()
+    h.deliver_queue.push(move msg)
+    true
+}
+
+pub fn Hub.flush_deliver(mut h: Hub, incoming: std.sync.Channel<Vec<u8>>) -> bool {
+    loop {
+        if h.deliver_queue.len() == 0u64 {
+            return true
+        }
+        let first_len = h.deliver_queue[0].len()
+        let copy = h.deliver_queue[0].clone()
+        let res = std.sync.Channel.try_send(incoming, move copy)
+        match res {
+            .Ok(()) => {
+                h.deliver_queue.drop_front(1u64)
+                if h.deliver_bytes >= first_len {
+                    h.deliver_bytes -= first_len
+                } else {
+                    h.deliver_bytes = 0u64
+                }
+            },
+            .Err(.Full { .. }) => return true,
+            .Err(.Closed { .. }) => return false,
+        }
+    }
+    true
+}
+
+priv fn queue_close(mut h: Hub, conn_id: u64) {
+    if h.deliver_bytes + 8u64 > MAX_DELIVER_QUEUE_BYTES {
+        return
+    }
+    let msg: Vec<u8> = Vec.with_capacity(8u64)
+    msg.push_u64_le(conn_id)
+    h.deliver_bytes += 8u64
+    h.deliver_queue.push(move msg)
+}
+
+priv fn release_removed(mut h: Hub, peer: Peer, notify: bool) needs { xb_ossl.Ossl } {
+    if peer.dtls != 0u64 {
+        xb_ossl.dtls_free(peer.dtls)
+    }
+    if h.ufrag_to_conn.lookup(peer.local_ufrag) is .Some(v) {
+        if v == peer.conn_id {
+            let _ = h.ufrag_to_conn.remove(peer.local_ufrag)
+        }
+    }
+    if peer.peer_addr is .Some(addr) {
+        if h.addr_to_conn.lookup(addr) is .Some(v) {
+            if v == peer.conn_id {
+                let _ = h.addr_to_conn.remove(addr)
+            }
+        }
+    }
+    for i in 0..peer.remote_candidates.len() {
+        let c = peer.remote_candidates[i]
+        if h.candidate_to_conn.lookup(c) is .Some(v) {
+            if v == peer.conn_id {
+                let _ = h.candidate_to_conn.remove(c)
+            }
+        }
+    }
+    if notify {
+        queue_close(mut h, peer.conn_id)
+    }
+}
+
+pub fn Hub.drop_peer(mut h: Hub, conn_id: u64, notify: bool) needs { xb_ossl.Ossl } {
+    let .Some(peer) = h.peers.remove(conn_id) else { return }
+    release_removed(mut h, peer, notify)
+}
+
+pub fn Hub.on_signal_error(mut h: Hub, conn_id: u64) needs { xb_ossl.Ossl } {
+    h.drop_peer(conn_id, false)
+}
+
+priv fn peer_missing_stage(peer: Peer) -> str {
+    if peer.peer_addr is .None {
+        return "stun"
+    }
+    if !peer.dtls_done {
+        return "dtls"
+    }
+    if !peer.sctp.established {
+        return "sctp"
+    }
+    if !peer.reliable_open {
+        return "dcep"
+    }
+    "none"
+}
+
+priv fn check_peer_fingerprint(mut peer: Peer) -> bool needs { xb_ossl.Ossl } {
+    let cert_opt = xb_ossl.dtls_peer_cert(peer.dtls)
+    if cert_opt is .None {
+        return false
+    }
+    let .Some(cert) = cert_opt else { return false }
+    let hash_opt = xb_ossl.sha256(cert.view_of())
+    if hash_opt is .None {
+        return false
+    }
+    let .Some(hash) = hash_opt else { return false }
+    let fp = hex_colon_upper(hash.view_of())
+    if fp == peer.remote_fingerprint {
+        peer.fingerprint_checked = true
+        return true
+    }
+    false
+}
+
+priv fn flush_pending(mut peer: Peer, now_ns: u64, raw_fd: i32) needs { std.sys.Net, xb_ossl.Ossl } {
+    if !peer.reliable_open {
+        return
+    }
+    let .Some(rs) = peer.sctp.reliable_stream else { return }
+    loop {
+        if peer.pending_segments.len() == 0u64 {
+            break
+        }
+        let seg = peer.pending_segments[0].clone()
+        let send_opt = peer.sctp.send_message(rs, PPID_BINARY, seg.view_of(), false, now_ns)
+        let .Some(packets) = send_opt else { break }
+        send_sctp_packets(peer, packets, raw_fd)
+        peer.pending_segments.drop_front(1u64)
+        if peer.pending_bytes >= seg.len() {
+            peer.pending_bytes -= seg.len()
+        } else {
+            peer.pending_bytes = 0u64
+        }
+    }
+}
+
+priv fn handle_channel_message(
+    mut h: Hub,
+    mut peer: Peer,
+    stream: u16,
+    ppid: u32,
+    data: [u8],
+    now_ns: u64,
+    raw_fd: i32,
+) needs { std.sys.Net, std.sys.Stdio, xb_ossl.Ossl } {
+    if ppid == PPID_DCEP {
+        if data.len() >= 1u64 && data[0] == 0x03u8 {
+            if data.len() < 12u64 {
+                std.sys.Stdio.eprintln("xb_bedrock_nethernet: DCEP open rejected conn_id=${peer.conn_id} reason=short")
+                peer.closed = true
+                return
+            }
+            let label_len = std.bytes.load_u16_be(data, 8u64).to_u64()
+            let proto_len = std.bytes.load_u16_be(data, 10u64).to_u64()
+            if 12u64 + label_len + proto_len > data.len() {
+                std.sys.Stdio.eprintln("xb_bedrock_nethernet: DCEP open rejected conn_id=${peer.conn_id} reason=length")
+                peer.closed = true
+                return
+            }
+            let label = std.text.from_utf8_lossy(data[12u64..12u64 + label_len])
+            let is_unreliable = contains_ignore_ascii_case(label, "UnreliableDataChannel")
+            let is_reliable = contains_ignore_ascii_case(label, "ReliableDataChannel")
+            if is_unreliable {
+                peer.sctp.unreliable_stream = .Some(stream)
+                peer.unreliable_open = true
+                std.sys.Stdio.eprintln("xb_bedrock_nethernet: DCEP channel open conn_id=${peer.conn_id} kind=unreliable stream=${stream}")
+            } else if is_reliable || peer.sctp.reliable_stream is .None {
+                peer.sctp.reliable_stream = .Some(stream)
+                peer.reliable_open = true
+                std.sys.Stdio.eprintln("xb_bedrock_nethernet: DCEP channel open conn_id=${peer.conn_id} kind=reliable stream=${stream}")
+            }
+            let ack: Vec<u8> = Vec.with_capacity(1u64)
+            ack.push(0x02u8)
+            let ack_pkts = peer.sctp.send_message(stream, PPID_DCEP, ack.view_of(), false, now_ns)
+            match ack_pkts {
+                .Some(packets) => send_sctp_packets(peer, packets, raw_fd),
+                .None => {},
+            }
+            flush_pending(mut peer, now_ns, raw_fd)
+        }
+        return
+    }
+    let is_unreliable_stream = match peer.sctp.unreliable_stream {
+        .Some(us) => us == stream,
+        .None => false,
+    }
+    if is_unreliable_stream {
+        if !h.queue_deliver(peer.conn_id, data) {
+            peer.closed = true
+        }
+        return
+    }
+    let is_reliable_stream = match peer.sctp.reliable_stream {
+        .Some(rs) => rs == stream,
+        .None => false,
+    }
+    if !is_reliable_stream {
+        std.sys.Stdio.eprintln("xb_bedrock_nethernet: DataChannel message dropped conn_id=${peer.conn_id} reason=unknown-stream stream=${stream} ppid=${ppid}")
+        return
+    }
+    match peer.reassembler.push(data) {
+        .Invalid => {
+            std.sys.Stdio.eprintln("xb_bedrock_nethernet: segment reassembly rejected conn_id=${peer.conn_id}")
+            peer.closed = true
+        },
+        .Incomplete => {},
+        .Complete { data: full } => {
+            let full_len = full.len()
+            let first_fe = full_len > 0u64 && full[0] == 0xFEu8
+            if peer.strip_fe is .None {
+                peer.strip_fe = .Some(!first_fe)
+            }
+            let strip = match peer.strip_fe {
+                .Some(v) => v,
+                .None => false,
+            }
+            let batch: Vec<u8> = if strip && !first_fe {
+                let with = Vec.with_capacity(full_len + 1u64)
+                with.push(0xFEu8)
+                with.push_bytes(full.view_of())
+                with
+            } else {
+                full
+            }
+            if !h.queue_deliver(peer.conn_id, batch.view_of()) {
+                peer.closed = true
+            }
+        },
+    }
+    peer.last_activity_ns = now_ns
+}
+
+priv fn process_sctp_events(
+    mut h: Hub,
+    mut peer: Peer,
+    events: Vec<SctpEvent>,
+    now_ns: u64,
+    raw_fd: i32,
+) needs { std.sys.Net, std.sys.Stdio, xb_ossl.Ossl } {
+    for i in 0..events.len() {
+        match events[i] {
+            .Packet { data } => {
+                if peer.peer_addr is .Some(_) {
+                    let _ = xb_ossl.dtls_write(peer.dtls, data.view_of())
+                    flush_dtls(peer, raw_fd)
+                }
+            },
+            .Established => {
+                std.sys.Stdio.eprintln("xb_bedrock_nethernet: SCTP established conn_id=${peer.conn_id}")
+            },
+            .Message { stream, ppid, data } => {
+                handle_channel_message(mut h, mut peer, stream, ppid, data.view_of(), now_ns, raw_fd)
+            },
+            .Closed => {
+                std.sys.Stdio.eprintln("xb_bedrock_nethernet: SCTP closed conn_id=${peer.conn_id}")
+                peer.closed = true
+            },
+        }
+    }
+}
+
+priv fn peer_read_app(mut h: Hub, mut peer: Peer, now_ns: u64, raw_fd: i32) needs { std.sys.Net, std.sys.Stdio, xb_ossl.Ossl } {
+    loop {
+        let .Some(app) = xb_ossl.dtls_read(peer.dtls) else { break }
+        let events = peer.sctp.on_packet(app.view_of(), now_ns)
+        process_sctp_events(mut h, mut peer, events, now_ns, raw_fd)
+        if peer.closed {
+            break
+        }
+    }
+}
+
+pub fn Hub.on_udp(mut h: Hub, datagram: [u8], src: std.sys.SocketAddr, now_ns: u64) needs { std.sys.Net, std.sys.Stdio, xb_ossl.Ossl } {
+    if datagram.len() == 0u64 {
+        return
+    }
+    if is_stun_binding_request(datagram) {
+        let .Some(req) = parse_stun_binding_request(datagram) else {
+            std.sys.Stdio.eprintln("xb_bedrock_nethernet: STUN request rejected stage=parse")
+            return
+        }
+        let .Some(uname) = req.username else {
+            std.sys.Stdio.eprintln("xb_bedrock_nethernet: STUN request rejected stage=username")
+            return
+        }
+        let pair: Option<std.text.Pair> = try {
+            .Some(std.text.split_once(uname, ":")?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        let .Some(p) = pair else {
+            std.sys.Stdio.eprintln("xb_bedrock_nethernet: STUN request rejected stage=username-format")
+            return
+        }
+        let local_ufrag = p.before.trim().clone()
+        let .Some(conn_id) = h.ufrag_to_conn.lookup(local_ufrag) else {
+            std.sys.Stdio.eprintln("xb_bedrock_nethernet: STUN request for unknown peer")
+            return
+        }
+        let .Some(peer_val) = h.peers.remove(conn_id) else { return }
+        let peer = peer_val
+        let pwd = peer.local_pwd.clone()
+        if !verify_stun_message_integrity(datagram, pwd) {
+            std.sys.Stdio.eprintln("xb_bedrock_nethernet: STUN integrity rejected conn_id=${conn_id}")
+            h.peers.insert(conn_id, move peer)
+            return
+        }
+        if peer.peer_addr is .Some(old) {
+            if old != src {
+                if h.addr_to_conn.lookup(old) is .Some(v) {
+                    if v == conn_id {
+                        let _ = h.addr_to_conn.remove(old)
+                    }
+                }
+            }
+        }
+        peer.peer_addr = .Some(src)
+        h.addr_to_conn.insert(src, conn_id)
+        let resp = encode_stun_binding_response(req.tx_id.view_of(), src, pwd)
+        udp_send(h.udp_fd_raw, src, resp.view_of())
+        flush_dtls(peer, h.udp_fd_raw)
+        h.peers.insert(conn_id, move peer)
+        return
+    }
+    if datagram[0] < 20u8 || datagram[0] > 63u8 {
+        return
+    }
+    let id_opt: Option<u64> = if h.addr_to_conn.lookup(src) is .Some(id) {
+        .Some(id)
+    } else {
+        .None
+    }
+    let target_id: Option<u64> = match id_opt {
+        .Some(id) => .Some(id),
+        .None => h.candidate_to_conn.lookup(src),
+    }
+    let .Some(conn_id) = target_id else {
+        if datagram[0] >= 20u8 && datagram[0] <= 23u8 {
+            std.sys.Stdio.eprintln("xb_bedrock_nethernet: DTLS record without mapped peer")
+        }
+        return
+    }
+    let .Some(peer_val) = h.peers.remove(conn_id) else { return }
+    let peer = peer_val
+    if peer.peer_addr is .Some(old) {
+        if old != src {
+            if h.addr_to_conn.lookup(old) is .Some(v) {
+                if v == conn_id {
+                    let _ = h.addr_to_conn.remove(old)
+                }
+            }
+        }
+    }
+    peer.peer_addr = .Some(src)
+    h.addr_to_conn.insert(src, conn_id)
+    peer.last_activity_ns = now_ns
+    if !xb_ossl.dtls_feed(peer.dtls, datagram) {
+        std.sys.Stdio.eprintln("xb_bedrock_nethernet: DTLS feed failed conn_id=${conn_id}")
+        release_removed(mut h, peer, true)
+        return
+    }
+    flush_dtls(peer, h.udp_fd_raw)
+    if xb_ossl.dtls_done(peer.dtls) && !peer.fingerprint_checked {
+        if !check_peer_fingerprint(mut peer) {
+            std.sys.Stdio.eprintln("xb_bedrock_nethernet: DTLS peer fingerprint mismatch conn_id=${conn_id}")
+            release_removed(mut h, peer, true)
+            return
+        }
+        peer.dtls_done = true
+    }
+    let raw_fd = h.udp_fd_raw
+    peer_read_app(mut h, mut peer, now_ns, raw_fd)
+    if peer.closed {
+        let abort_pkt = peer.sctp.build_abort_packet()
+        if abort_pkt.len() > 0u64 {
+            let _ = xb_ossl.dtls_write(peer.dtls, abort_pkt.view_of())
+            flush_dtls(peer, h.udp_fd_raw)
+        }
+        release_removed(mut h, peer, true)
+        return
+    }
+    flush_pending(mut peer, now_ns, h.udp_fd_raw)
+    h.peers.insert(conn_id, move peer)
+}
+
+pub fn Hub.tick(mut h: Hub, now_ns: u64) needs { std.sys.Net, std.sys.Stdio, xb_ossl.Ossl } {
+    let keys: Vec<u64> = Vec.with_capacity(h.peers.len())
+    let all = h.peers.keys_view()
+    for i in 0..all.len() {
+        keys.push(all[i])
+    }
+    for i in 0..keys.len() {
+        let id = keys[i]
+        let .Some(peer_val) = h.peers.remove(id) else { continue }
+        let peer = peer_val
+        let pending_expired = !peer.reliable_open && now_ns > peer.created_ns &&
+            now_ns - peer.created_ns > PENDING_HANDSHAKE_NS
+        let idle_expired = now_ns > peer.last_activity_ns && now_ns - peer.last_activity_ns > IDLE_PEER_NS
+        if pending_expired || idle_expired || peer.closed {
+            if pending_expired {
+                let stage = peer_missing_stage(peer)
+                std.sys.Stdio.eprintln("xb_bedrock_nethernet: handshake timeout conn_id=${id} missing=${stage}")
+            }
+            release_removed(mut h, peer, true)
+            continue
+        }
+        let _ = xb_ossl.dtls_tick(peer.dtls)
+        flush_dtls(peer, h.udp_fd_raw)
+        if xb_ossl.dtls_done(peer.dtls) && !peer.fingerprint_checked {
+            if !check_peer_fingerprint(mut peer) {
+                std.sys.Stdio.eprintln("xb_bedrock_nethernet: DTLS peer fingerprint mismatch conn_id=${id}")
+                release_removed(mut h, peer, true)
+                continue
+            }
+            peer.dtls_done = true
+        }
+        let packets = peer.sctp.tick(now_ns)
+        if packets.len() > 0u64 {
+            send_sctp_packets(peer, packets, h.udp_fd_raw)
+        }
+        if peer.sctp.closed {
+            std.sys.Stdio.eprintln("xb_bedrock_nethernet: SCTP closed conn_id=${id}")
+            release_removed(mut h, peer, true)
+            continue
+        }
+        flush_pending(mut peer, now_ns, h.udp_fd_raw)
+        h.peers.insert(id, move peer)
+    }
+}
+
+pub fn Hub.on_outgoing(mut h: Hub, msg: Vec<u8>, now_ns: u64) needs { std.sys.Net, xb_ossl.Ossl } {
+    if msg.len() < 8u64 {
+        return
+    }
+    let conn_id = std.bytes.load_u64_le(msg.view_of(), 0u64)
+    if msg.len() == 8u64 {
+        h.drop_peer(conn_id, false)
+        return
+    }
+    let .Some(peer_val) = h.peers.remove(conn_id) else { return }
+    let peer = peer_val
+    let payload = msg.view_range(8u64, msg.len())
+    let strip = match peer.strip_fe {
+        .Some(v) => v,
+        .None => false,
+    }
+    let wire: [u8] = if strip && payload.len() > 0u64 && payload[0] == 0xFEu8 {
+        payload[1u64..payload.len()]
+    } else {
+        payload
+    }
+    let segs_opt = segment_message(wire)
+    let .Some(segs) = segs_opt else {
+        release_removed(mut h, peer, true)
+        return
+    }
+    let total_seg_bytes = 0u64
+    for i in 0..segs.len() {
+        total_seg_bytes += segs[i].len()
+    }
+    if peer.pending_segments.len() + segs.len() > MAX_PENDING_SEGMENTS ||
+        peer.pending_bytes + total_seg_bytes > MAX_PENDING_SEGMENT_BYTES {
+        release_removed(mut h, peer, true)
+        return
+    }
+    for i in 0..segs.len() {
+        let seg = segs[i].clone()
+        peer.pending_bytes += seg.len()
+        peer.pending_segments.push(move seg)
+    }
+    flush_pending(mut peer, now_ns, h.udp_fd_raw)
+    if peer.closed {
+        release_removed(mut h, peer, true)
+        return
+    }
+    h.peers.insert(conn_id, move peer)
+}
+
+pub fn Hub.peer_count(h: Hub) -> u64 {
+    h.peers.len()
+}
+
+pub fn Hub.close_all(mut h: Hub) needs { xb_ossl.Ossl } {
+    let keys: Vec<u64> = Vec.with_capacity(h.peers.len())
+    let all = h.peers.keys_view()
+    for i in 0..all.len() {
+        keys.push(all[i])
+    }
+    for i in 0..keys.len() {
+        h.drop_peer(keys[i], false)
+    }
+    if h.identity_key != 0u64 {
+        xb_ossl.key_free(h.identity_key)
+        h.identity_key = 0u64
+    }
+}

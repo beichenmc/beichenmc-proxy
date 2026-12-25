@@ -1,0 +1,125 @@
+/// PlHide-style command blacklist/whitelist policy. Command execution blocking is
+/// enforced at the proxy play boundary (serverbound command packets); the Brigadier
+/// command graph itself is passed through unchanged.
+namespace xb_proxy_addons
+
+pub struct PlHideConfig {
+    pub enabled: bool
+    pub mode: str
+    pub commands: Vec<str>
+    pub bypass_permission: str
+}
+
+pub fn PlHideConfig.disabled() -> PlHideConfig {
+    PlHideConfig {
+        enabled: false,
+        mode: "blacklist",
+        commands: [],
+        bypass_permission: "beichen.plhide.bypass",
+    }
+}
+
+pub fn normalize_command(cmd: str) -> str {
+    let s = cmd.trim()
+    let no_slash = if s.starts_with("/") { s[1..s.len()].clone() } else { s.clone() }
+    let cut = no_slash.len()
+    let bytes = std.bytes.of_str(no_slash)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            cut = i
+            break
+        }
+    }
+    let lowered = std.text.ascii_lower_str(no_slash).clone()
+    lowered[0..cut].clone()
+}
+
+priv fn normalize_line(cmd: str) -> str {
+    let s = cmd.trim()
+    let no_slash = if s.starts_with("/") { s[1..s.len()].clone() } else { s.clone() }
+    std.text.ascii_lower_str(no_slash).clone()
+}
+
+priv fn strip_namespace(name: str) -> str {
+    let colon = name.find(":") catch {
+        std.NotFound { .. } => return name.clone()
+    }
+    name[colon + 1..name.len()].clone()
+}
+
+priv fn pattern_matches(pattern: str, cmd: str) -> bool {
+    let pat = std.text.ascii_lower_str(pattern.trim()).clone()
+    let p = if pat.starts_with("/") { pat[1..pat.len()].clone() } else { pat }
+    if p == "*" {
+        return true
+    }
+    if p.ends_with("*") {
+        return cmd.starts_with(p[0..p.len() - 1])
+    }
+    cmd == p
+}
+
+pub fn is_root_blocked(name: str, cfg: PlHideConfig, bypass: bool) -> bool {
+    if !cfg.enabled || bypass {
+        return false
+    }
+    let raw = std.text.ascii_lower_str(name.trim()).clone()
+    if raw.is_empty() {
+        return false
+    }
+    let stripped = strip_namespace(raw.clone())
+    let listed = false
+    for i in 0..cfg.commands.len() {
+        if pattern_matches(cfg.commands[i], raw) || pattern_matches(cfg.commands[i], stripped) {
+            listed = true
+            break
+        }
+    }
+    if cfg.mode == "whitelist" {
+        !listed
+    } else {
+        listed
+    }
+}
+
+pub fn is_command_blocked(line: str, cfg: PlHideConfig, bypass: bool) -> bool {
+    if !cfg.enabled || bypass {
+        return false
+    }
+    let cmd = normalize_command(line)
+    if cmd.is_empty() {
+        return false
+    }
+    let full = normalize_line(line)
+    let full_stripped = strip_namespace(full.clone())
+    let root_stripped = strip_namespace(cmd.clone())
+    let listed = false
+    for i in 0..cfg.commands.len() {
+        let pat = cfg.commands[i]
+        if pattern_matches(pat, cmd)
+            || pattern_matches(pat, root_stripped)
+            || pattern_matches(pat, full)
+            || pattern_matches(pat, full_stripped)
+        {
+            listed = true
+            break
+        }
+    }
+    if cfg.mode == "whitelist" {
+        !listed
+    } else {
+        listed
+    }
+}
+
+/// Returns the blocked root command names in stable order (for diagnostics/tests).
+pub fn blocked_roots(cfg: PlHideConfig, roots: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(roots.len())
+    for i in 0..roots.len() {
+        if is_command_blocked(roots[i], cfg, false) {
+            out.push(roots[i].clone())
+        }
+    }
+    out
+}

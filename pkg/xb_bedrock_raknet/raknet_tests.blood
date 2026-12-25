@@ -1,0 +1,291 @@
+/// Targeted RakNet codec, reliability, ordering and fragmentation edge tests.
+namespace xb_bedrock_raknet
+
+priv fn mk_frame(rel: Reliability, ridx: u32, ord: u32, split: Option<SplitInfo>, payload: Vec<u8>) -> Frame {
+    Frame {
+        reliability: rel,
+        reliable_index: ridx,
+        has_reliable: reliability_is_reliable(rel),
+        sequenced_index: 0u32,
+        has_sequenced: false,
+        ordered_index: ord,
+        has_ordered: reliability_is_ordered(rel),
+        order_channel: 0u8,
+        split: split,
+        payload: payload.clone(),
+    }
+}
+
+priv fn single_set(seq: u32, frame: Frame) -> Vec<u8> {
+    let frames: Vec<Frame> = Vec.with_capacity(1u64)
+    frames.push(frame.clone())
+    let wire = encode_frame_set(FrameSet { sequence_number: seq, frames: move frames })
+    return wire ?? []
+}
+
+test "raknet_frame_set_roundtrip_and_malformed_rejection" {
+    let payload: Vec<u8> = Vec.with_capacity(4u64)
+    payload.push_bytes([0xFEu8, 0x00u8, 0x01u8, 0x02u8])
+    let frames: Vec<Frame> = Vec.with_capacity(1u64)
+    frames.push(Frame {
+        reliability: .ReliableOrdered,
+        reliable_index: 7u32,
+        has_reliable: true,
+        sequenced_index: 0u32,
+        has_sequenced: false,
+        ordered_index: 3u32,
+        has_ordered: true,
+        order_channel: 0u8,
+        split: .Some(SplitInfo { count: 2u32, id: 9u16, index: 1u32 }),
+        payload: payload,
+    })
+    let wire: Vec<u8> = encode_frame_set(FrameSet { sequence_number: 42u32, frames: frames }) ?? Vec.new()
+    assert wire.len() > 4u64
+    let decoded = decode_frame_set(wire.view_of()) ?? FrameSet { sequence_number: 0u32, frames: Vec.new() }
+    assert decoded.sequence_number == 42u32
+    assert decoded.frames.len() == 1u64
+    let f = decoded.frames[0]
+    assert f.reliability is .ReliableOrdered
+    assert f.reliable_index == 7u32
+    assert f.ordered_index == 3u32
+    assert f.payload.len() == 4u64
+    assert f.payload[0] == 0xFEu8
+
+    // Truncated frame body is rejected rather than trapping.
+    let trunc = wire.view_of()
+    let short = copy_slice(trunc[0..(trunc.len() - 2u64)])
+    assert decode_frame_set(short.view_of()) is .None
+
+    // Oversized single frame payload is rejected by the encoder.
+    let big: Vec<u8> = Vec.with_capacity(MAX_FRAME_PAYLOAD_BYTES + 1u64)
+    for _ in 0..(MAX_FRAME_PAYLOAD_BYTES + 1u64) {
+        big.push(0u8)
+    }
+    let big_frames: Vec<Frame> = Vec.with_capacity(1u64)
+    big_frames.push(Frame {
+        reliability: .Reliable,
+        reliable_index: 1u32,
+        has_reliable: true,
+        sequenced_index: 0u32,
+        has_sequenced: false,
+        ordered_index: 0u32,
+        has_ordered: false,
+        order_channel: 0u8,
+        split: .None,
+        payload: big,
+    })
+    assert encode_frame_set(FrameSet { sequence_number: 1u32, frames: big_frames }) is .None
+}
+
+test "raknet_ack_nack_ranges_roundtrip" {
+    let seqs: Vec<u32> = Vec.with_capacity(5u64)
+    seqs.push(9u32)
+    seqs.push(1u32)
+    seqs.push(2u32)
+    seqs.push(3u32)
+    seqs.push(9u32)
+    let wire = encode_ack_or_nack(ID_ACK, mut seqs)
+    let ranges: Vec<SeqRange> = decode_ack_or_nack(wire.view_of()) ?? Vec.new()
+    assert ranges.len() == 2u64
+    assert ranges[0].start == 1u32 && ranges[0].end == 3u32
+    assert ranges[1].start == 9u32 && ranges[1].end == 9u32
+
+    let none_seqs: Vec<u32> = Vec.new()
+    let empty = encode_ack_or_nack(ID_NACK, mut none_seqs)
+    assert empty.len() == 3u64
+    let er: Vec<SeqRange> = decode_ack_or_nack(empty.view_of()) ?? Vec.new()
+    assert er.is_empty()
+}
+
+test "raknet_peer_orders_and_reassembles_bounded_splits" {
+    let addr = std.sys.SocketAddr.localhost(40000u16)
+    let p = Peer.new(addr, 1200u16, 0u64)
+    let packets: Vec<Vec<u8>> = Vec.new()
+    let events: Vec<RakEvent> = Vec.new()
+
+    // Complete handshake: ordered index 0 -> NewIncomingConnection.
+    let nic: Vec<u8> = Vec.with_capacity(1u64)
+    nic.push(ID_NEW_INCOMING_CONNECTION)
+    let nic_wire = single_set(0u32, mk_frame(.ReliableOrdered, 1u32, 0u32, .None, nic))
+    p.on_datagram(1u64, nic_wire.view_of(), 1u64, mut packets, mut events)
+    assert p.connected
+    assert events.len() == 1u64
+
+    // Send split 0 part 1 before part 0; both on ordered index 1.
+    let packets2: Vec<Vec<u8>> = Vec.new()
+    let events2: Vec<RakEvent> = Vec.new()
+    let part1: Vec<u8> = Vec.with_capacity(3u64)
+    part1.push_bytes([0xFEu8, 0x02u8, 0x03u8])
+    let w1 = single_set(1u32, mk_frame(.ReliableOrdered, 2u32, 1u32, .Some(SplitInfo { count: 2u32, id: 7u16, index: 1u32 }), part1))
+    p.on_datagram(1u64, w1.view_of(), 2u64, mut packets2, mut events2)
+    assert events2.is_empty()
+
+    let part0: Vec<u8> = Vec.with_capacity(3u64)
+    part0.push_bytes([0xFEu8, 0x00u8, 0x01u8])
+    let w0 = single_set(2u32, mk_frame(.ReliableOrdered, 3u32, 1u32, .Some(SplitInfo { count: 2u32, id: 7u16, index: 0u32 }), part0))
+    p.on_datagram(1u64, w0.view_of(), 3u64, mut packets2, mut events2)
+    assert events2.len() == 1u64
+    let ok = match events2[0] {
+        .Data { payload, .. } => payload.len() == 6u64 && payload[0] == 0xFEu8
+            && payload[3] == 0xFEu8 && payload[4] == 0x02u8,
+        _ => false,
+    }
+    assert ok
+
+    // Oversized split count is rejected and closes the peer (no unbounded allocation).
+    let p2_packets: Vec<Vec<u8>> = Vec.new()
+    let p2_events: Vec<RakEvent> = Vec.new()
+    let tiny: Vec<u8> = Vec.with_capacity(1u64)
+    tiny.push(0xFEu8)
+    let bad = single_set(3u32, mk_frame(.ReliableOrdered, 4u32, 1u32, .Some(SplitInfo { count: MAX_SPLIT_PARTS + 1u32, id: 8u16, index: 0u32 }), tiny))
+    p.on_datagram(1u64, bad.view_of(), 4u64, mut p2_packets, mut p2_events)
+    assert p.closed
+}
+
+test "raknet_peer_ignores_duplicate_reliable_and_acks" {
+    let addr = std.sys.SocketAddr.localhost(40001u16)
+    let p = Peer.new(addr, 1200u16, 0u64)
+    let packets: Vec<Vec<u8>> = Vec.new()
+    let events: Vec<RakEvent> = Vec.new()
+    let nic: Vec<u8> = Vec.with_capacity(1u64)
+    nic.push(ID_NEW_INCOMING_CONNECTION)
+    let nic_wire = single_set(0u32, mk_frame(.ReliableOrdered, 1u32, 0u32, .None, nic))
+    p.on_datagram(1u64, nic_wire.view_of(), 1u64, mut packets, mut events)
+
+    let data: Vec<u8> = Vec.with_capacity(2u64)
+    data.push_bytes([0xFEu8, 0xAAu8])
+    let w = single_set(1u32, mk_frame(.ReliableOrdered, 2u32, 1u32, .None, data))
+    let p1: Vec<Vec<u8>> = Vec.new()
+    let e1: Vec<RakEvent> = Vec.new()
+    p.on_datagram(1u64, w.view_of(), 2u64, mut p1, mut e1)
+    assert e1.len() == 1u64
+    // Duplicate reliable frame (same reliable index) must be dropped.
+    let p2: Vec<Vec<u8>> = Vec.new()
+    let e2: Vec<RakEvent> = Vec.new()
+    p.on_datagram(1u64, w.view_of(), 3u64, mut p2, mut e2)
+    assert e2.is_empty()
+    // The datagram itself is ACKed.
+    assert p2.len() >= 1u64
+}
+
+test "raknet_retransmit_uses_fresh_datagram_sequence" {
+    let addr = std.sys.SocketAddr.localhost(40002u16)
+    let p = Peer.new(addr, 1200u16, 0u64)
+    let payload: Vec<u8> = Vec.with_capacity(2u64)
+    payload.push_bytes([0xFEu8, 0x55u8])
+    let packets: Vec<Vec<u8>> = Vec.new()
+    p.queue_reliable(move payload, 0u64, mut packets)
+    assert packets.len() == 1u64
+    let orig_opt = decode_frame_set(packets[0].view_of())
+    let .Some(orig) = orig_opt else { assert false; return }
+    assert orig.sequence_number == 0u32
+    let orig_frame = orig.frames[0]
+
+    // NACK the original datagram: retransmission keeps the reliable/ordered
+    // indices and payload but allocates a fresh datagram sequence.
+    let nack_seqs: Vec<u32> = Vec.with_capacity(1u64)
+    nack_seqs.push(0u32)
+    let nack = encode_ack_or_nack(ID_NACK, mut nack_seqs)
+    let packets2: Vec<Vec<u8>> = Vec.new()
+    let events2: Vec<RakEvent> = Vec.new()
+    p.on_datagram(1u64, nack.view_of(), 1u64, mut packets2, mut events2)
+    assert packets2.len() == 1u64
+    let retx_opt = decode_frame_set(packets2[0].view_of())
+    let .Some(retx) = retx_opt else { assert false; return }
+    assert retx.sequence_number != orig.sequence_number
+    assert retx.frames.len() == 1u64
+    let rf = retx.frames[0]
+    assert rf.reliable_index == orig_frame.reliable_index
+    assert rf.ordered_index == orig_frame.ordered_index
+    assert rf.payload.len() == 2u64
+    assert rf.payload[0] == 0xFEu8 && rf.payload[1] == 0x55u8
+
+    // Tick-driven retransmission also picks a fresh datagram sequence.
+    let packets3: Vec<Vec<u8>> = Vec.new()
+    p.poll_tick(RETRANSMIT_RTO_MS + 1u64, mut packets3)
+    assert packets3.len() == 1u64
+    let tick_opt = decode_frame_set(packets3[0].view_of())
+    let .Some(tick) = tick_opt else { assert false; return }
+    assert tick.sequence_number != retx.sequence_number
+    assert tick.frames[0].reliable_index == orig_frame.reliable_index
+}
+
+test "raknet_reliable_window_bounds_in_flight_and_drains_on_ack" {
+    let addr = std.sys.SocketAddr.localhost(40003u16)
+    let p = Peer.new(addr, 1200u16, 0u64)
+    let packets: Vec<Vec<u8>> = Vec.new()
+    for i in 0..(MAX_IN_FLIGHT_DATAGRAMS + 8u64) {
+        let payload: Vec<u8> = Vec.with_capacity(3u64)
+        payload.push(0xFEu8)
+        payload.push(((i >> 8u64) & 0xFFu64).to_u8())
+        payload.push((i & 0xFFu64).to_u8())
+        p.queue_reliable(move payload, 0u64, mut packets)
+    }
+    assert packets.len() == MAX_IN_FLIGHT_DATAGRAMS
+    let seqs: Vec<u32> = Vec.with_capacity(MAX_IN_FLIGHT_DATAGRAMS)
+    for i in 0..packets.len() {
+        let fs_opt = decode_frame_set(packets[i].view_of())
+        let .Some(fs) = fs_opt else { assert false; return }
+        assert fs.sequence_number == i.to_u32()
+        assert fs.frames.len() == 1u64
+        assert fs.frames[0].ordered_index == i.to_u32()
+        assert fs.frames[0].reliable_index == i.to_u32()
+        seqs.push(fs.sequence_number)
+    }
+    let ack = encode_ack_or_nack(ID_ACK, mut seqs)
+    let packets2: Vec<Vec<u8>> = Vec.new()
+    let events2: Vec<RakEvent> = Vec.new()
+    p.on_datagram(1u64, ack.view_of(), 1u64, mut packets2, mut events2)
+    assert packets2.len() == 8u64
+    for i in 0..packets2.len() {
+        let fs_opt = decode_frame_set(packets2[i].view_of())
+        let .Some(fs) = fs_opt else { assert false; return }
+        let ord = MAX_IN_FLIGHT_DATAGRAMS + i
+        assert fs.sequence_number == ord.to_u32()
+        assert fs.frames.len() == 1u64
+        assert fs.frames[0].ordered_index == ord.to_u32()
+        assert fs.frames[0].reliable_index == ord.to_u32()
+        assert fs.frames[0].payload.len() == 3u64
+        assert fs.frames[0].payload[1] == ((ord >> 8u64) & 0xFFu64).to_u8()
+        assert fs.frames[0].payload[2] == (ord & 0xFFu64).to_u8()
+    }
+}
+
+test "raknet_split_retransmit_preserves_split_identity" {
+    let addr = std.sys.SocketAddr.localhost(40004u16)
+    let p = Peer.new(addr, 1200u16, 0u64)
+    let payload: Vec<u8> = Vec.with_capacity(3000u64)
+    for i in 0..3000u64 {
+        payload.push((i & 0xFFu64).to_u8())
+    }
+    let packets: Vec<Vec<u8>> = Vec.new()
+    p.queue_reliable(move payload, 0u64, mut packets)
+    assert packets.len() == 3u64
+    let part_opt = decode_frame_set(packets[1].view_of())
+    let .Some(part) = part_opt else { assert false; return }
+    let part_frame = part.frames[0]
+    let orig_sp_opt = part_frame.split
+    let .Some(orig_sp) = orig_sp_opt else { assert false; return }
+    assert orig_sp.count == 3u32
+    assert orig_sp.index == 1u32
+
+    let nack_seqs: Vec<u32> = Vec.with_capacity(1u64)
+    nack_seqs.push(part.sequence_number)
+    let nack = encode_ack_or_nack(ID_NACK, mut nack_seqs)
+    let packets2: Vec<Vec<u8>> = Vec.new()
+    let events2: Vec<RakEvent> = Vec.new()
+    p.on_datagram(1u64, nack.view_of(), 1u64, mut packets2, mut events2)
+    assert packets2.len() == 1u64
+    let retx_opt = decode_frame_set(packets2[0].view_of())
+    let .Some(retx) = retx_opt else { assert false; return }
+    assert retx.sequence_number != part.sequence_number
+    let rf = retx.frames[0]
+    assert rf.reliable_index == part_frame.reliable_index
+    assert rf.ordered_index == part_frame.ordered_index
+    let retx_sp_opt = rf.split
+    let .Some(retx_sp) = retx_sp_opt else { assert false; return }
+    assert retx_sp.count == orig_sp.count
+    assert retx_sp.id == orig_sp.id
+    assert retx_sp.index == orig_sp.index
+    assert rf.payload.len() == part_frame.payload.len()
+}

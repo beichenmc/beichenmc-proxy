@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.23"
+  BLOOD_INSTALLER_REF: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+  BLOOD_INSTALLER_SHA256: "efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3"
+  BLOOD_CPU: "generic"
+
+jobs:
+  check-test-build:
+    name: Blood 0.0.23 check, lint, test, EULA, release build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure Blood cache paths
+        run: |
+          echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood-cache" >> "$GITHUB_ENV"
+          echo "BLOOD_DB=$RUNNER_TEMP/blood-db" >> "$GITHUB_ENV"
+
+      - name: Install system prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang curl ca-certificates tar gzip python3 libssl-dev pkg-config
+
+      - name: Cache Blood ${{ env.BLOOD_VERSION }} toolchain
+        id: cache-blood
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
+            ~/.blood/bin
+            ~/.blood/default
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-22bc7b48
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.cache-blood.outputs.cache-hit != 'true'
+        run: |
+          installer="$(mktemp "$RUNNER_TEMP/blood-install.XXXXXX.sh")"
+          trap 'rm -f "$installer"' EXIT
+          curl -fsSL "https://github.com/anomalyco/blood/raw/${BLOOD_INSTALLER_REF}/tools/install/install.sh" -o "$installer"
+          echo "${BLOOD_INSTALLER_SHA256}  ${installer}" | sha256sum -c -
+          sh "$installer" --version "$BLOOD_VERSION"
+
+      - name: Add Blood to PATH and verify
+        run: |
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Cache Blood incremental store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.BLOOD_CACHE_DIR }}
+            ${{ env.BLOOD_DB }}
+          key: blood-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('**/package.blood', 'workspace.blood', 'package.lock') }}
+          restore-keys: |
+            blood-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Run Blood typecheck
+        run: blood check --all-errors
+
+      - name: Run Blood lint
+        run: blood lint pkg/ apps/
+
+      - name: Run Blood tests
+        run: blood test --all-reaching
+
+      - name: Build release binary (OpenSSL 3 shim link check)
+        run: |
+          blood build --release xbeichen_proxy.main -o "$RUNNER_TEMP/xbeichen_proxy"
+          ldd "$RUNNER_TEMP/xbeichen_proxy"
+          "$RUNNER_TEMP/xbeichen_proxy" --help
+
+      - name: Run EULA and source hygiene check
+        env:
+          GIT_AUTHOR_NAME: hensito701
+          GIT_AUTHOR_EMAIL: 252198132+hensito701@users.noreply.github.com
+          GIT_COMMITTER_NAME: hensito701
+          GIT_COMMITTER_EMAIL: 252198132+hensito701@users.noreply.github.com
+        run: ./tools/check-eula.sh

@@ -1,0 +1,291 @@
+/// Static role/permission resolver loaded from a bounded JSON file
+/// (`permissions.json`) with cycle-safe group inheritance and wildcard `*` support.
+namespace xb_proxy_addons
+
+pub struct PermissionStore {
+    pub enabled: bool
+    pub default_group: str
+    priv groups: Map<str, Vec<str>>
+    priv users: Map<str, Vec<str>>
+}
+
+pub fn PermissionStore.defaults() -> PermissionStore {
+    let groups: Map<str, Vec<str>> = Map.new()
+    let def: Vec<str> = Vec.with_capacity(8)
+    def.push("beichen.proxy.server")
+    def.push("beichen.proxy.hub")
+    def.push("beichen.proxy.glist")
+    def.push("beichen.proxy.skin")
+    def.push("beichen.proxy.list")
+    def.push("beichen.proxy.help")
+    groups.insert("default", move def)
+
+    let staff: Vec<str> = Vec.with_capacity(16)
+    staff.push("group:default")
+    staff.push("beichen.mod.notify")
+    staff.push("ab.notify.*")
+    staff.push("beichen.mod.tempban")
+    staff.push("beichen.mod.ban")
+    staff.push("beichen.mod.ipban")
+    staff.push("beichen.mod.unban")
+    staff.push("beichen.mod.pardon")
+    staff.push("beichen.mod.tempmute")
+    staff.push("beichen.mod.mute")
+    staff.push("beichen.mod.unmute")
+    staff.push("beichen.mod.warn")
+    staff.push("beichen.mod.kick")
+    staff.push("beichen.mod.check")
+    staff.push("beichen.mod.history")
+    staff.push("beichen.proxy.kick")
+    groups.insert("staff", move staff)
+
+    let admin: Vec<str> = Vec.with_capacity(1)
+    admin.push("*")
+    groups.insert("admin", move admin)
+    PermissionStore {
+        enabled: true,
+        default_group: "default",
+        groups: move groups,
+        users: Map.new(),
+    }
+}
+
+pub fn PermissionStore.new(enabled: bool, default_group: str) -> PermissionStore {
+    let s = PermissionStore.defaults()
+    s.enabled = enabled
+    if !default_group.is_empty() {
+        s.default_group = default_group.clone()
+    }
+    s
+}
+
+pub fn PermissionStore.add_group(mut s: PermissionStore, group: str, perms: Vec<str>) {
+    s.groups.insert(std.text.ascii_lower_str(group), perms.clone())
+}
+
+pub fn PermissionStore.add_user(mut s: PermissionStore, user: str, perms: Vec<str>) {
+    let key = std.text.ascii_lower_str(user)
+    let existing: Vec<str> = s.users.lookup(key.clone()) ?? []
+    for i in 0..perms.len() {
+        existing.push(perms[i].clone())
+    }
+    s.users.insert(key, move existing)
+}
+
+priv fn perm_matches(node: str, perm: str) -> bool {
+    if node == "*" || node == perm {
+        return true
+    }
+    if node.ends_with("*") && node.len() > 1 && perm.starts_with(node[0..node.len() - 1]) {
+        return true
+    }
+    false
+}
+
+priv fn contains_str(items: Vec<str>, target: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the user's effective groups including transitive `group:` inheritance
+/// (cycle-safe, bounded to 64 groups).
+pub fn PermissionStore.user_groups(s: PermissionStore, user: str) -> Vec<str> {
+    let key = std.text.ascii_lower_str(user)
+    let out: Vec<str> = Vec.with_capacity(8)
+    let def_key = std.text.ascii_lower_str(s.default_group)
+    out.push(def_key)
+    if s.users.get_view(key) is .Some(entries) {
+        for i in 0..entries.len() {
+            let e = entries[i]
+            if e.starts_with("group:") {
+                let g = std.text.ascii_lower_str(e[6..e.len()].trim())
+                if g.len() > 0 && !contains_str(out, g) && out.len() < 64 {
+                    out.push(g)
+                }
+            }
+        }
+    }
+    // Breadth-first expansion of `group:` entries declared inside groups.
+    let head = 0u64
+    while head < out.len() && out.len() < 64 {
+        let gname = out[head].clone()
+        head += 1
+        if s.groups.get_view(gname) is .Some(perms) {
+            for i in 0..perms.len() {
+                let e = perms[i]
+                if e.starts_with("group:") {
+                    let parent = std.text.ascii_lower_str(e[6..e.len()].trim())
+                    if parent.len() > 0 && !contains_str(out, parent) && out.len() < 64 {
+                        out.push(parent)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn PermissionStore.has_permission(s: PermissionStore, user: str, perm: str) -> bool {
+    if !s.enabled {
+        return true
+    }
+    let key = std.text.ascii_lower_str(user)
+    if s.users.get_view(key) is .Some(entries) {
+        for i in 0..entries.len() {
+            let e = entries[i]
+            if !e.starts_with("group:") && perm_matches(e, perm) {
+                return true
+            }
+        }
+    }
+    let groups = s.user_groups(user)
+    for g in 0..groups.len() {
+        if s.groups.get_view(groups[g]) is .Some(perms) {
+            for i in 0..perms.len() {
+                let e = perms[i]
+                if !e.starts_with("group:") && perm_matches(e, perm) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Permission check for proxy commands supporting:
+/// - `beichen.proxy.<cmd>` (with aliases normalized)
+/// - `beichen.mod.<cmd>` and `ab.<cmd>.*` for moderation commands
+/// - `beichen.proxy.admin`
+pub fn PermissionStore.has_command_permission(s: PermissionStore, user: str, cmd: str) -> bool {
+    let raw = std.text.ascii_lower_str(cmd.trim())
+    let canon = canonical_command_name(raw)
+    if is_mod_command(canon) && !s.enabled {
+        // Fail closed on moderation commands when permissions are not configured.
+        return false
+    }
+    if s.has_permission(user, "beichen.proxy.admin") {
+        return true
+    }
+    if s.has_permission(user, "beichen.proxy.$canon") {
+        return true
+    }
+    if raw != canon && s.has_permission(user, "beichen.proxy.$raw") {
+        return true
+    }
+    if is_mod_command(canon) {
+        if s.has_permission(user, "beichen.mod.$canon") {
+            return true
+        }
+        if raw != canon && s.has_permission(user, "beichen.mod.$raw") {
+            return true
+        }
+        if s.has_permission(user, "ab.$canon.*") {
+            return true
+        }
+        if raw != canon && s.has_permission(user, "ab.$raw.*") {
+            return true
+        }
+    }
+    false
+}
+
+/// Permission check for staff-only moderation notifications.
+/// Fails closed when permissions are disabled so regular players never receive
+/// moderation notices.
+pub fn PermissionStore.has_notify_permission(s: PermissionStore, user: str, notify_perm: str) -> bool {
+    if !s.enabled || notify_perm.is_empty() {
+        return false
+    }
+    if s.has_permission(user, notify_perm) {
+        return true
+    }
+    if s.has_permission(user, "beichen.mod.notify") {
+        return true
+    }
+    if s.has_permission(user, "ab.notify.*") {
+        return true
+    }
+    if s.has_permission(user, "beichen.proxy.admin") {
+        return true
+    }
+    false
+}
+
+/// Parses a permissions JSON document:
+/// `{"default_group":"default","groups":{"admin":["*"]},"users":{"Alice":["perm"]}}`.
+/// Malformed or oversized input yields the safe defaults (never grants wildcard).
+pub fn PermissionStore.from_json(enabled: bool, text: str) -> PermissionStore {
+    let store = PermissionStore.new(enabled, "default")
+    if text.len() == 0 || text.len() > 1_048_576 {
+        return store
+    }
+    let p = std.json.Pull.new(std.bytes.of_str(text).view_of())
+    let _: Option<()> = try {
+        p.enter_object()?
+        loop {
+            let key_opt = p.next_field_key()?
+            let .Some(key) = key_opt else { break }
+            let key_str = std.text.from_utf8_slice(key) ?? ""
+            if key_str == "default_group" {
+                let v = p.read_str()?
+                if v.len() > 0 && v.len() <= 64 {
+                    store.default_group = v
+                }
+            } else if key_str == "groups" {
+                p.enter_object()?
+                loop {
+                    let gk = p.next_field_key()?
+                    let .Some(gkey) = gk else { break }
+                    let gname = std.text.ascii_lower_str(std.text.from_utf8_slice(gkey) ?? "")
+                    p.enter_array()?
+                    let perms: Vec<str> = Vec.with_capacity(8)
+                    loop {
+                        let kind = p.next_elem_kind()?
+                        if kind is .None {
+                            break
+                        }
+                        let item = p.read_str()?
+                        if item.len() <= 256 {
+                            perms.push(item)
+                        }
+                    }
+                    if gname.len() <= 64 {
+                        store.groups.insert(gname, move perms)
+                    }
+                }
+            } else if key_str == "users" {
+                p.enter_object()?
+                loop {
+                    let uk = p.next_field_key()?
+                    let .Some(ukey) = uk else { break }
+                    let uname = std.text.from_utf8_slice(ukey) ?? ""
+                    p.enter_array()?
+                    let perms: Vec<str> = Vec.with_capacity(8)
+                    loop {
+                        let kind = p.next_elem_kind()?
+                        if kind is .None {
+                            break
+                        }
+                        let item = p.read_str()?
+                        if item.len() <= 256 {
+                            perms.push(item)
+                        }
+                    }
+                    if uname.len() <= 64 {
+                        store.add_user(uname, perms)
+                    }
+                }
+            } else {
+                p.skip_value()?
+            }
+        }
+        .Some(())
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    store
+}

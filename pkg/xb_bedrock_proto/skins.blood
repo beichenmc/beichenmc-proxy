@@ -1,0 +1,203 @@
+/// Bedrock skin payloads for PlayerSkin (`0x5D`) and PlayerList (`0x3F`).
+namespace xb_bedrock_proto
+
+pub struct Skin {
+    pub skin_id: str,
+    pub play_fab_id: str,
+    pub resource_patch: str,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub data: Vec<u8>,
+    pub cape_id: str,
+    pub cape_width: u32,
+    pub cape_height: u32,
+    pub cape_data: Vec<u8>,
+    pub geometry_data: str,
+    pub geometry_version: str,
+    pub animation_data: str,
+    pub arm_size: str,
+    pub skin_color: str,
+    pub premium: bool,
+    pub persona: bool,
+    pub cape_on_classic: bool,
+}
+
+pub fn Skin.default_wide() -> Skin {
+    let rgba: Vec<u8> = Vec.with_capacity(64u64 * 64u64 * 4u64)
+    for _ in 0..(64u64 * 64u64 * 4u64) {
+        rgba.push(0xFFu8)
+    }
+    Skin {
+        skin_id: "Standard_Steve",
+        play_fab_id: "",
+        resource_patch: "{\"geometry\":{\"default\":\"geometry.humanoid.custom\"}}",
+        image_width: 64u32,
+        image_height: 64u32,
+        data: rgba,
+        cape_id: "",
+        cape_width: 0u32,
+        cape_height: 0u32,
+        cape_data: [],
+        geometry_data: "{}",
+        geometry_version: "0.0.0",
+        animation_data: "",
+        arm_size: "wide",
+        skin_color: "",
+        premium: false,
+        persona: false,
+        cape_on_classic: false,
+    }
+}
+
+pub fn Skin.empty() -> Skin {
+    Skin {
+        skin_id: "Standard_Steve",
+        play_fab_id: "",
+        resource_patch: "{\"geometry\":{\"default\":\"geometry.humanoid.custom\"}}",
+        image_width: 0u32,
+        image_height: 0u32,
+        data: [],
+        cape_id: "",
+        cape_width: 0u32,
+        cape_height: 0u32,
+        cape_data: [],
+        geometry_data: "{}",
+        geometry_version: "0.0.0",
+        animation_data: "",
+        arm_size: "wide",
+        skin_color: "",
+        premium: false,
+        persona: false,
+        cape_on_classic: false,
+    }
+}
+
+fn push_skin_944(mut out: std.bytes.Bytes, skin: Skin) {
+    push_string(mut out, skin.skin_id)
+    push_string(mut out, skin.play_fab_id)
+    push_string(mut out, skin.resource_patch)
+    push_u32_le(mut out, skin.image_width)
+    push_u32_le(mut out, skin.image_height)
+    push_bytes(mut out, skin.data)
+    push_u32_le(mut out, 0u32) // animations count
+    push_u32_le(mut out, skin.cape_width)
+    push_u32_le(mut out, skin.cape_height)
+    push_bytes(mut out, skin.cape_data)
+    push_string(mut out, skin.geometry_data)
+    push_string(mut out, skin.geometry_version)
+    push_string(mut out, skin.animation_data)
+    push_string(mut out, skin.cape_id)
+    push_string(mut out, skin.skin_id)
+    push_string(mut out, skin.arm_size)
+    push_string(mut out, skin.skin_color)
+    push_u32_le(mut out, 0u32) // persona pieces
+    push_u32_le(mut out, 0u32) // piece tint colours
+    out.push_byte(if skin.premium { 1u8 } else { 0u8 })
+    out.push_byte(if skin.persona { 1u8 } else { 0u8 })
+    out.push_byte(if skin.cape_on_classic { 1u8 } else { 0u8 })
+    out.push_byte(1u8) // primary user
+    out.push_byte(0u8) // overriding appearance
+}
+
+fn push_skin_2225(mut out: std.bytes.Bytes, skin: Skin) {
+    let use_skin = skin.image_width != 0u32 && skin.image_height != 0u32
+        && (skin.image_width.to_u64() * skin.image_height.to_u64() * 4u64) == skin.data.len()
+    let fallback = Skin.default_wide()
+    let img_w = if use_skin { skin.image_width } else { fallback.image_width }
+    let img_h = if use_skin { skin.image_height } else { fallback.image_height }
+    let cape_ok = skin.cape_width != 0u32 && skin.cape_height != 0u32
+        && (skin.cape_width.to_u64() * skin.cape_height.to_u64() * 4u64) == skin.cape_data.len()
+    let cape_w = if cape_ok { skin.cape_width } else { 0u32 }
+    let cape_h = if cape_ok { skin.cape_height } else { 0u32 }
+    let skin_id = if !use_skin {
+        "Standard_Steve"
+    } else if skin.skin_id.is_empty() {
+        "Standard_Steve"
+    } else {
+        skin.skin_id
+    }
+    let geom_ver = if !use_skin {
+        "0.0.0"
+    } else if skin.geometry_version.is_empty() {
+        "0.0.0"
+    } else {
+        skin.geometry_version
+    }
+    push_string(mut out, skin_id)
+    if use_skin {
+        push_string(mut out, skin.resource_patch)
+    } else {
+        push_string(mut out, fallback.resource_patch)
+    }
+    push_u32_le(mut out, img_w)
+    push_u32_le(mut out, img_h)
+    if use_skin {
+        push_bytes(mut out, skin.data)
+    } else {
+        push_bytes(mut out, fallback.data)
+    }
+    push_var_u32(mut out, 0u32) // animations count
+    push_u32_le(mut out, cape_w)
+    push_u32_le(mut out, cape_h)
+    if cape_ok {
+        push_bytes(mut out, skin.cape_data)
+    } else {
+        let empty: [u8; 0] = []
+        push_bytes(mut out, empty)
+    }
+    if use_skin {
+        push_string(mut out, skin.geometry_data)
+    } else {
+        push_string(mut out, fallback.geometry_data)
+    }
+    push_string(mut out, geom_ver)
+    if use_skin {
+        push_string(mut out, skin.animation_data)
+    } else {
+        push_string(mut out, fallback.animation_data)
+    }
+    if cape_ok && skin.cape_id.len() > 0u64 {
+        push_string(mut out, skin.cape_id)
+    } else {
+        push_string(mut out, "")
+    }
+    push_string(mut out, skin_id) // full_id
+    let arm = if use_skin { skin.arm_size } else { fallback.arm_size }
+    let slim = arm == "slim" || arm == "Slim"
+    out.push_byte(if slim { 0u8 } else { 1u8 }) // arm size byte
+    out.push_byte(0xFFu8) // skin colour BEARGB = 0xFFFFFFFF
+    out.push_byte(0xFFu8)
+    out.push_byte(0xFFu8)
+    out.push_byte(0xFFu8)
+    push_var_u32(mut out, 0u32) // persona pieces
+    push_var_u32(mut out, 0u32) // piece tint colours
+    let premium = if use_skin { skin.premium } else { fallback.premium }
+    out.push_byte(if premium { 1u8 } else { 0u8 })
+    out.push_byte(0u8) // persona_skin must be false when persona_pieces == 0
+    out.push_byte(if cape_ok && skin.cape_on_classic { 1u8 } else { 0u8 })
+    out.push_byte(1u8) // primary_user
+    out.push_byte(0u8) // override_appearance
+    push_string(mut out, "true") // trusted
+    push_string(mut out, "") // profile_hash
+}
+
+/// Encodes `PlayerSkin` (`0x5D`).
+pub fn player_skin(protocol: u32, uuid: [u8], skin: Skin) -> Vec<u8> {
+    let out = packet_with_id(PKT_PLAYER_SKIN)
+    if uuid.len() >= 16u64 {
+        out.push_bytes(uuid[0..16])
+    } else {
+        push_uuid_nil(mut out)
+    }
+    if is_modern_2225(protocol) {
+        push_skin_2225(mut out, skin)
+        push_string(mut out, "") // new_skin_name
+        push_string(mut out, "") // old_skin_name
+    } else {
+        push_skin_944(mut out, skin)
+        push_string(mut out, "")
+        push_string(mut out, "")
+        out.push_byte(1u8) // trusted_skin
+    }
+    finish_packet(move out)
+}

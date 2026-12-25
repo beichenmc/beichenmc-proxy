@@ -1,0 +1,119 @@
+/// Limbo / bot-challenge gate state: per-IP verification cache with TTL, challenge
+/// deadlines, and a bounded set of parked players awaiting backend recovery.
+namespace xb_proxy_addons
+
+pub struct LimboConfig {
+    pub enabled: bool
+    pub reconnect_on_backend_drop: bool
+    pub verify_timeout_secs: u64
+    pub verify_cache_ttl_secs: u64
+    pub reconnect_max_wait_secs: u64
+    pub brand: str
+}
+
+pub fn LimboConfig.disabled() -> LimboConfig {
+    LimboConfig {
+        enabled: false,
+        reconnect_on_backend_drop: false,
+        verify_timeout_secs: 60,
+        verify_cache_ttl_secs: 3600,
+        reconnect_max_wait_secs: 180,
+        brand: "XBeichen Proxy",
+    }
+}
+
+pub struct LimboGate {
+    pub cfg: LimboConfig
+    priv verified: Map<str, u64>
+    priv challenges: Map<str, u64>
+    priv parked: Map<str, u64>
+}
+
+pub fn LimboGate.new(cfg: LimboConfig) -> LimboGate {
+    LimboGate {
+        cfg: cfg.clone(),
+        verified: Map.new(),
+        challenges: Map.new(),
+        parked: Map.new(),
+    }
+}
+
+pub fn LimboGate.mark_verified(mut g: LimboGate, ip: str, now_ms: u64) {
+    if g.verified.len() > 65536 {
+        g.verified.clear()
+    }
+    g.verified.insert(ip.clone(), now_ms)
+}
+
+pub fn LimboGate.is_verified(g: LimboGate, ip: str, now_ms: u64) -> bool {
+    if !g.cfg.enabled {
+        return true
+    }
+    let seen = g.verified.lookup(ip) ?? 0
+    if seen == 0 {
+        return false
+    }
+    let ttl = g.cfg.verify_cache_ttl_secs * 1000
+    now_ms >= seen && now_ms - seen <= ttl
+}
+
+pub fn LimboGate.begin_challenge(mut g: LimboGate, ip: str, now_ms: u64) {
+    if g.challenges.len() > 16384 {
+        g.challenges.clear()
+    }
+    g.challenges.insert(ip.clone(), now_ms)
+}
+
+pub fn LimboGate.challenge_active(g: LimboGate, ip: str, now_ms: u64) -> bool {
+    let started = g.challenges.lookup(ip) ?? 0
+    if started == 0 {
+        return false
+    }
+    let limit = g.cfg.verify_timeout_secs * 1000
+    now_ms >= started && now_ms - started <= limit
+}
+
+pub fn LimboGate.clear_challenge(mut g: LimboGate, ip: str) {
+    let _ = g.challenges.remove(ip.clone())
+}
+
+/// Parks a player whose backend dropped while `reconnect-on-backend-drop` is active.
+pub fn LimboGate.park(mut g: LimboGate, player: str, now_ms: u64) -> bool {
+    if !g.cfg.enabled || !g.cfg.reconnect_on_backend_drop {
+        return false
+    }
+    if g.parked.len() > 4096 {
+        g.parked.clear()
+    }
+    g.parked.insert(player.clone(), now_ms)
+    true
+}
+
+pub fn LimboGate.unpark(mut g: LimboGate, player: str) {
+    let _ = g.parked.remove(player.clone())
+}
+
+pub fn LimboGate.parked_count(g: LimboGate) -> u64 {
+    g.parked.len()
+}
+
+pub fn LimboGate.expire(mut g: LimboGate, now_ms: u64) {
+    let max_wait = g.cfg.reconnect_max_wait_secs * 1000
+    let all = g.parked.keys_view()
+    let keys: Vec<str> = Vec.with_capacity(all.len())
+    for i in 0..all.len() {
+        let k = all[i].clone()
+        let v = g.parked.lookup(k.clone()) ?? 0
+        if now_ms >= v && now_ms - v > max_wait {
+            keys.push(k)
+        }
+    }
+    for i in 0..keys.len() {
+        let _ = g.parked.remove(keys[i].clone())
+    }
+}
+
+/// Human-readable restart message used when a backend is unreachable.
+pub fn restart_message(brand: str) -> str {
+    "{\"text\":\"$brand: backend is restarting, please reconnect shortly.\"}"
+}

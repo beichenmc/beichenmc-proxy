@@ -1,0 +1,423 @@
+/// Java 26.4 `LevelChunkWithLight` sections -> Bedrock v9 `LevelChunk` payload.
+namespace xb_geyser
+
+pub struct EncodedChunk {
+    pub sub_chunk_count: u32
+    pub payload: Vec<u8>
+    pub cached: CachedChunk
+}
+
+pub struct ChunkBlockEntity {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub bedrock_id: str
+    pub nbt: Vec<u8>
+}
+
+pub struct ChunkSection {
+    pub sub_y: i8
+    pub blocks: Vec<u32>
+    pub has_water: bool
+    pub water_blocks: Vec<u32>
+    pub biomes: Vec<u32>
+}
+
+fn decode_paletted_container(mut r: R, entries: u64, max_indirect: u8) -> Option<Vec<i32>> {
+    let bpe = r.u8()?
+    if bpe == 0u8 {
+        let val = r.var_i32()?
+        let out: Vec<i32> = Vec.with_capacity(entries)
+        for _ in 0..entries {
+            out.push(val)
+        }
+        return .Some(out)
+    }
+    if bpe > 32u8 {
+        return .None
+    }
+    let palette: Vec<i32> = Vec.new()
+    let use_palette = bpe <= max_indirect
+    if use_palette {
+        let plen = r.var_i32()?
+        if plen < 0 || plen > 4096 {
+            return .None
+        }
+        for _ in 0..plen.to_u64() {
+            palette.push(r.var_i32()?)
+        }
+    }
+    let eff_bpe = bpe.to_u64()
+    let entries_per_long = 64u64 / eff_bpe
+    let long_count = (entries + entries_per_long - 1u64) / entries_per_long
+    let mask: u64 = if eff_bpe == 64u64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << eff_bpe) - 1u64 }
+    let out: Vec<i32> = Vec.with_capacity(entries)
+    for _ in 0..long_count {
+        let word = r.u64_be()?
+        for slot in 0..entries_per_long {
+            if out.len() >= entries {
+                break
+            }
+            let raw = ((word >> (slot * eff_bpe)) & mask).to_i32()
+            if use_palette {
+                let idx = raw.to_u64()
+                if idx < palette.len() {
+                    out.push(palette[idx])
+                } else {
+                    out.push(0)
+                }
+            } else {
+                out.push(raw)
+            }
+        }
+    }
+    .Some(out)
+}
+
+pub fn encode_paletted_storage(mut out: std.bytes.Bytes, blocks: [u32]) {
+    let palette: Vec<u32> = Vec.with_capacity(16u64)
+    let index_map: Map<u32, u32> = Map.new()
+    let indices: Vec<u32> = Vec.with_capacity(blocks.len())
+    for i in 0..blocks.len() {
+        let rid = blocks[i]
+        let existing = index_map.lookup(rid)
+        let idx = match existing {
+            .Some(v) => v,
+            .None => {
+                let next = palette.len().to_u32()
+                palette.push(rid)
+                index_map.insert(rid, next)
+                next
+            },
+        }
+        indices.push(idx)
+    }
+    if palette.len() <= 1u64 {
+        out.push_byte(0x01u8)
+        let single = if palette.len() == 1u64 { palette[0].to_i32() } else { 0i32 }
+        xb_bedrock_proto.push_var_i32(mut out, single)
+        return
+    }
+    let plen = palette.len()
+    let bpb: u8 = if plen == 2u64 {
+        1u8
+    } else if plen <= 4u64 {
+        2u8
+    } else if plen <= 8u64 {
+        3u8
+    } else if plen <= 16u64 {
+        4u8
+    } else if plen <= 32u64 {
+        5u8
+    } else if plen <= 64u64 {
+        6u8
+    } else if plen <= 256u64 {
+        8u8
+    } else {
+        16u8
+    }
+    out.push_byte((bpb << 1u8) | 1u8)
+    let blocks_per_word = 32u64 / bpb.to_u64()
+    let word_count = (indices.len() + blocks_per_word - 1u64) / blocks_per_word
+    let bpb_u64 = bpb.to_u64()
+    for w in 0..word_count {
+        let word: u32 = 0u32
+        let base = w * blocks_per_word
+        for slot in 0..blocks_per_word {
+            let idx = base + slot
+            if idx >= indices.len() {
+                break
+            }
+            let pal_idx = indices[idx]
+            word |= pal_idx << (slot * bpb_u64).to_u32()
+        }
+        out.push_u32_le(word)
+    }
+    xb_bedrock_proto.push_var_i32(mut out, palette.len().to_i32())
+    for i in 0..palette.len() {
+        xb_bedrock_proto.push_var_i32(mut out, palette[i].to_i32())
+    }
+}
+
+/// Parse raw Java chunk section bytes into mapped sections and block entities.
+fn parse_java_sections(
+    sections_bytes: [u8],
+    m: Mapping,
+    section_count: u64,
+    min_section_y: i8,
+    block_entities: Vec<ChunkBlockEntity>,
+) -> Option<(Vec<ChunkSection>, u32, u32, u32)> {
+    let r = R.new(sections_bytes)
+    let air_opt = m.block_runtime_id(0u64)
+    let .Some(air) = air_opt else { return .None }
+    let default_biome_opt = m.biome_id(0u64)
+    let .Some(default_biome) = default_biome_opt else { return .None }
+    let water_rid = water_runtime_id()
+    let sections: Vec<ChunkSection> = Vec.with_capacity(section_count)
+    for idx in 0..section_count {
+        let sub_y_i64 = min_section_y.to_i64() + idx.to_i64()
+        let sub_y = (sub_y_i64 & 0xFFi64).to_i8()
+        if r.remaining() == 0u64 {
+            let blocks: Vec<u32> = Vec.with_capacity(4096u64)
+            let biomes: Vec<u32> = Vec.with_capacity(4096u64)
+            for _ in 0..4096u64 {
+                blocks.push(air)
+                biomes.push(default_biome)
+            }
+            sections.push(ChunkSection {
+                sub_y: sub_y,
+                blocks: blocks,
+                has_water: false,
+                water_blocks: Vec.new(),
+                biomes: biomes,
+            })
+            continue
+        }
+        let _non_empty = r.i16_be()?
+        let _fluid = r.i16_be()?
+        let java_blocks = decode_paletted_container(mut r, 4096u64, 8u8)?
+        let java_biomes = decode_paletted_container(mut r, 4096u64, 8u8)?
+        if java_blocks.len() < 4096u64 || java_biomes.len() < 4096u64 {
+            return .None
+        }
+        let blocks: Vec<u32> = Vec.with_capacity(4096u64)
+        let water_blocks: Vec<u32> = Vec.new()
+        let biomes: Vec<u32> = Vec.with_capacity(4096u64)
+        let has_water = false
+        for _ in 0..4096u64 {
+            blocks.push(air)
+            biomes.push(default_biome)
+        }
+        for y in 0..16u64 {
+            let y_yzx = y << 8u64
+            for z in 0..16u64 {
+                let yz_yzx = y_yzx | (z << 4u64)
+                let z_xzy = z << 4u64
+                for x in 0..16u64 {
+                    let java_idx = yz_yzx | x
+                    let bedrock_idx = (x << 8u64) | z_xzy | y
+                    let js = java_blocks[java_idx]
+                    if js >= 0 {
+                        let js_u = js.to_u64()
+                        let rid_opt = m.block_runtime_id(js_u)
+                        let .Some(rid) = rid_opt else { return .None }
+                        blocks[bedrock_idx] = rid
+                        let wl_opt = m.is_waterlogged(js_u)
+                        let .Some(wl) = wl_opt else { return .None }
+                        if wl {
+                            if !has_water {
+                                for _ in 0..4096u64 {
+                                    water_blocks.push(air)
+                                }
+                                has_water = true
+                            }
+                            water_blocks[bedrock_idx] = water_rid
+                        }
+                    } else {
+                        blocks[bedrock_idx] = air
+                    }
+                    let jb = java_biomes[java_idx]
+                    if jb >= 0 {
+                        let bid_opt = m.biome_id(jb.to_u64())
+                        let .Some(bid) = bid_opt else { return .None }
+                        biomes[bedrock_idx] = bid
+                    }
+                }
+            }
+        }
+        sections.push(ChunkSection {
+            sub_y: sub_y,
+            blocks: blocks,
+            has_water: has_water,
+            water_blocks: water_blocks,
+            biomes: biomes,
+        })
+    }
+    .Some((sections, air, water_rid, default_biome))
+}
+
+fn build_cached_chunk(
+    move sections: Vec<ChunkSection>,
+    air: u32,
+    water_rid: u32,
+    section_count: u64,
+    min_section_y: i8,
+    move block_entities: Vec<ChunkBlockEntity>,
+) -> CachedChunk {
+    let cached_sections: Vec<CachedSection> = Vec.with_capacity(sections.len())
+    for i in 0..sections.len() {
+        let s = sections[i]
+        let all_air = !s.has_water
+        if all_air {
+            for j in 0..s.blocks.len() {
+                if s.blocks[j] != air {
+                    all_air = false
+                    break
+                }
+            }
+        }
+        let water_count = 0u32
+        if s.has_water {
+            for j in 0..s.water_blocks.len() {
+                if s.water_blocks[j] == water_rid {
+                    water_count += 1u32
+                }
+            }
+        }
+        if all_air {
+            cached_sections.push(CachedSection {
+                sub_y: s.sub_y,
+                all_air: true,
+                blocks: Vec.new(),
+                has_water: false,
+                water_blocks: Vec.new(),
+                water_count: 0u32,
+            })
+        } else {
+            cached_sections.push(CachedSection {
+                sub_y: s.sub_y,
+                all_air: false,
+                blocks: s.blocks.clone(),
+                has_water: s.has_water && water_count > 0u32,
+                water_blocks: s.water_blocks.clone(),
+                water_count: water_count,
+            })
+        }
+    }
+    CachedChunk {
+        min_section_y: min_section_y,
+        section_count: section_count,
+        air_rid: air,
+        water_rid: water_rid,
+        sections: cached_sections,
+        block_entities: block_entities,
+    }
+}
+
+fn encode_biome_and_be_payload(
+    sections: Vec<ChunkSection>,
+    section_count: u64,
+    default_biome: u32,
+    block_entities: Vec<ChunkBlockEntity>,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(
+        sections.len() * 512u64 + section_count * 16u64 + block_entities.len() * 64u64 + 32u64,
+    )
+    let biome_sections = if section_count == 0u64 { 1u64 } else { section_count }
+    for i in 0..biome_sections {
+        if i < sections.len() {
+            let s = sections[i]
+            encode_paletted_storage(mut out, s.biomes.view_of())
+        } else {
+            out.push_byte(0x01u8)
+            xb_bedrock_proto.push_var_i32(mut out, default_biome.to_i32())
+        }
+    }
+    out.push_byte(0u8) // border blocks count = 0
+    for i in 0..block_entities.len() {
+        let be = block_entities[i]
+        if be.nbt.len() > 0u64 {
+            out.push_bytes(be.nbt.view_of())
+        } else {
+            let nbt = bedrock_block_entity_nbt(be.bedrock_id, be.x, be.y, be.z)
+            out.push_bytes(nbt.view_of())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Translate raw Java chunk section bytes into a BDS sub-chunk-request-mode
+/// `LevelChunk` payload (biomes + border byte + real block entities) plus the
+/// bounded per-session section cache.
+pub fn translate_java_chunk(
+    sections_bytes: [u8],
+    m: Mapping,
+    section_count: u64,
+    min_section_y: i8,
+    move block_entities: Vec<ChunkBlockEntity>,
+) -> Option<EncodedChunk> {
+    let parsed_opt = parse_java_sections(sections_bytes, m, section_count, min_section_y, block_entities)
+    let .Some((sections, air, water_rid, default_biome)) = parsed_opt else { return .None }
+    let payload = encode_biome_and_be_payload(
+        sections, section_count, default_biome, block_entities,
+    )
+    let cached = build_cached_chunk(
+        move sections, air, water_rid, section_count, min_section_y, move block_entities,
+    )
+    .Some(EncodedChunk {
+        sub_chunk_count: 0u32,
+        payload: payload,
+        cached: cached,
+    })
+}
+
+/// Legacy 944 full-inline chunk payload (v9 subchunks + biomes + block entities).
+pub fn translate_java_chunk_inline(
+    sections_bytes: [u8],
+    m: Mapping,
+    section_count: u64,
+    min_section_y: i8,
+    move block_entities: Vec<ChunkBlockEntity>,
+) -> Option<EncodedChunk> {
+    let parsed_opt = parse_java_sections(sections_bytes, m, section_count, min_section_y, block_entities)
+    let .Some((sections, air, water_rid, default_biome)) = parsed_opt else { return .None }
+    let non_empty = sections.len()
+    while non_empty > 0u64 {
+        let s = sections[non_empty - 1u64]
+        let all_air = !s.has_water
+        if all_air {
+            for i in 0..s.blocks.len() {
+                if s.blocks[i] != air {
+                    all_air = false
+                    break
+                }
+            }
+        }
+        if all_air {
+            non_empty -= 1u64
+        } else {
+            break
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(
+        non_empty * 512u64 + section_count * 16u64 + block_entities.len() * 64u64 + 32u64,
+    )
+    for i in 0..non_empty {
+        let s = sections[i]
+        out.push_byte(9u8)
+        out.push_byte(if s.has_water { 2u8 } else { 1u8 })
+        out.push_byte(s.sub_y.to_u8())
+        encode_paletted_storage(mut out, s.blocks.view_of())
+        if s.has_water {
+            encode_paletted_storage(mut out, s.water_blocks.view_of())
+        }
+    }
+    let biome_sections = if section_count == 0u64 { 1u64 } else { section_count }
+    for i in 0..biome_sections {
+        if i < sections.len() {
+            let s = sections[i]
+            encode_paletted_storage(mut out, s.biomes.view_of())
+        } else {
+            out.push_byte(0x01u8)
+            xb_bedrock_proto.push_var_i32(mut out, default_biome.to_i32())
+        }
+    }
+    out.push_byte(0u8) // border blocks count = 0
+    for i in 0..block_entities.len() {
+        let be = block_entities[i]
+        if be.nbt.len() > 0u64 {
+            out.push_bytes(be.nbt.view_of())
+        } else {
+            let nbt = bedrock_block_entity_nbt(be.bedrock_id, be.x, be.y, be.z)
+            out.push_bytes(nbt.view_of())
+        }
+    }
+    let cached = build_cached_chunk(
+        move sections, air, water_rid, section_count, min_section_y, move block_entities,
+    )
+    .Some(EncodedChunk {
+        sub_chunk_count: non_empty.to_u32(),
+        payload: std.bytes.Bytes.into_vec(move out),
+        cached: cached,
+    })
+}

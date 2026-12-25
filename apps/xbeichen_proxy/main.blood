@@ -1,0 +1,87 @@
+/// XBeichen Proxy binary entrypoint: loads configuration, then runs the Java
+/// proxy and the Bedrock Geyser bridge concurrently.
+namespace xbeichen_proxy
+
+fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == flag {
+            return true
+        }
+    }
+    false
+}
+
+fn without_flag(args: Vec<str>, flag: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        if args[i] != flag {
+            out.push(args[i].clone())
+        }
+    }
+    out
+}
+
+fn run_proxy_only(cfg: xb_proxy_core.Config) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, xb_ossl.Ossl } {
+    xb_proxy_core.serve(cfg)
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.os.Libc, xb_ossl.Ossl } {
+    if has_flag(args, "--help") || has_flag(args, "-h") {
+        let _ = xb_proxy_core.load_config(args)
+        return 0u8
+    }
+    let check_only = has_flag(args, "--check-config")
+    let parse_args = if check_only { without_flag(args, "--check-config") } else { args }
+    let cfg_opt = xb_proxy_core.load_config(parse_args)
+    let .Some(cfg) = cfg_opt else {
+        return 1u8
+    }
+    if check_only {
+        let msg = "Config OK: bind=${cfg.bind} backend=${cfg.backend} forwarding=${cfg.forwarding_mode} via=${cfg.via_min_protocol}-${cfg.via_max_protocol} geyser=${cfg.bedrock_enabled}\n"
+        let _ = try {
+            std.sys.Stdio.write_out(msg)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to write config status to stdout")
+            },
+        }
+        return 0u8
+    }
+    if !cfg.bedrock_enabled {
+        return run_proxy_only(cfg)
+    }
+    let gcfg = xb_geyser.Config {
+        backend: cfg.backend.clone(),
+        secret: cfg.secret.clone(),
+        data_dir: cfg.data_dir.clone(),
+        bedrock_bind: cfg.bedrock_bind.clone(),
+        bedrock_online: cfg.bedrock_online,
+        bedrock_transport: cfg.bedrock_transport.clone(),
+        bedrock_username_prefix: cfg.bedrock_username_prefix.clone(),
+        bedrock_replace_spaces: cfg.bedrock_replace_spaces.clone(),
+        bedrock_enabled: cfg.bedrock_enabled,
+        backend_protocol: cfg.via_default_backend_protocol,
+    }
+    scope {
+        let t_proxy = fork {
+            xb_proxy_core.serve(cfg)
+        }
+        let t_geyser = fork {
+            let rc = xb_geyser.serve(gcfg)
+            if rc != 0u8 {
+                std.os.exit(rc)
+            }
+            rc
+        }
+        let r_proxy = std.tasks.Task.join_ok(move t_proxy)
+        std.tasks.Task.cancel(move t_geyser)
+        r_proxy
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, xb_ossl.Ossl } {
+        let args = std.os.args()
+        run(args)
+    }
+}

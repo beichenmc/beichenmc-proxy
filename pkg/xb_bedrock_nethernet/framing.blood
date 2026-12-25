@@ -1,0 +1,93 @@
+/// NetherNet `ReliableDataChannel` message segmentation and reassembly.
+///
+/// Each segment is `[u8 segments_remaining][chunk]` where a chunk is at most
+/// 10,000 bytes and `segments_remaining == 0` marks the final segment.  A
+/// complete message is limited to 256 segments (2,560,000 bytes).
+namespace xb_bedrock_nethernet
+
+pub const MAX_SEGMENT_BYTES: u64 = 10000u64
+pub const MAX_SEGMENTS: u64 = 256u64
+pub const MAX_MESSAGE_BYTES: u64 = 2560000u64
+
+pub enum PushOutcome {
+    Incomplete
+    Complete { data: Vec<u8> }
+    Invalid
+}
+
+pub fn segment_message(payload: [u8]) -> Option<Vec<Vec<u8>>> {
+    let n = payload.len()
+    if n > MAX_MESSAGE_BYTES {
+        return .None
+    }
+    let out: Vec<Vec<u8>> = Vec.new()
+    if n == 0u64 {
+        let one: Vec<u8> = Vec.with_capacity(1u64)
+        one.push(0u8)
+        out.push(move one)
+        return .Some(out)
+    }
+    let total = (n + MAX_SEGMENT_BYTES - 1u64) / MAX_SEGMENT_BYTES
+    let idx: u64 = 0u64
+    loop {
+        if idx >= total {
+            break
+        }
+        let start = idx * MAX_SEGMENT_BYTES
+        let end = std.num.min(start + MAX_SEGMENT_BYTES, n)
+        let rem = (total - 1u64 - idx).to_u8()
+        let seg = Vec.with_capacity(1u64 + (end - start))
+        seg.push(rem)
+        if end > start {
+            seg.push_bytes(payload[start..end])
+        }
+        out.push(move seg)
+        idx += 1u64
+    }
+    .Some(out)
+}
+
+pub struct Reassembler {
+    buf: Vec<u8>,
+    expected_rem: Option<u8>,
+}
+
+pub fn Reassembler.new() -> Reassembler {
+    Reassembler {
+        buf: Vec.new(),
+        expected_rem: .None,
+    }
+}
+
+pub fn Reassembler.reset(mut r: Reassembler) {
+    r.buf.clear()
+    r.expected_rem = .None
+}
+
+pub fn Reassembler.push(mut r: Reassembler, segment: [u8]) -> PushOutcome {
+    if segment.len() == 0u64 {
+        return .Invalid
+    }
+    let rem = segment[0]
+    if r.expected_rem is .Some(prev) {
+        if prev != rem {
+            r.reset()
+            return .Invalid
+        }
+    }
+    let body_len = segment.len() - 1u64
+    if body_len > MAX_SEGMENT_BYTES || r.buf.len() + body_len > MAX_MESSAGE_BYTES {
+        r.reset()
+        return .Invalid
+    }
+    if body_len > 0u64 {
+        r.buf.push_bytes(segment[1u64..segment.len()])
+    }
+    if rem == 0u8 {
+        r.expected_rem = .None
+        let full = std.mem.take(mut r.buf)
+        return .Complete { data: full }
+    }
+    r.expected_rem = .Some(rem - 1u8)
+    .Incomplete
+}

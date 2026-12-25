@@ -1,0 +1,447 @@
+/// Proxy console / in-chat command dispatcher. Pure decision logic: the reactor
+/// applies `stop`, `kick`, `switch`, `broadcast`, `refresh_skin`, staff-only
+/// moderation notifications (`staff_notify_perm`/`staff_notify_msg`), and
+/// structured moderation actions (`mod_action`).
+namespace xb_proxy_addons
+
+pub struct CommandContext {
+    pub sender: str
+    pub is_console: bool
+    pub current_server: str
+    pub servers: Vec<str>
+    pub players: Vec<str>
+    pub via_min: u32
+    pub via_max: u32
+}
+
+pub struct CommandResult {
+    pub handled: bool
+    pub reply: Vec<str>
+    pub stop: bool
+    pub kick_target: str
+    pub kick_reason: str
+    pub switch_target: str
+    pub broadcast: str
+    pub refresh_skin: bool
+    pub staff_notify_perm: str
+    pub staff_notify_msg: str
+    pub notify_target: str
+    pub notify_target_msg: str
+    pub mod_action: str
+    pub mod_target: str
+    pub mod_duration_ms: i64
+    pub mod_reason: str
+}
+
+pub fn CommandResult.none() -> CommandResult {
+    CommandResult {
+        handled: false,
+        reply: [],
+        stop: false,
+        kick_target: "",
+        kick_reason: "",
+        switch_target: "",
+        broadcast: "",
+        refresh_skin: false,
+        staff_notify_perm: "",
+        staff_notify_msg: "",
+        notify_target: "",
+        notify_target_msg: "",
+        mod_action: "",
+        mod_target: "",
+        mod_duration_ms: 0i64,
+        mod_reason: "",
+    }
+}
+
+pub fn CommandResult.handled(move reply: Vec<str>) -> CommandResult {
+    CommandResult {
+        handled: true,
+        reply: reply,
+        stop: false,
+        kick_target: "",
+        kick_reason: "",
+        switch_target: "",
+        broadcast: "",
+        refresh_skin: false,
+        staff_notify_perm: "",
+        staff_notify_msg: "",
+        notify_target: "",
+        notify_target_msg: "",
+        mod_action: "",
+        mod_target: "",
+        mod_duration_ms: 0i64,
+        mod_reason: "",
+    }
+}
+
+pub fn proxy_command_names() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(28)
+    out.push("help")
+    out.push("list")
+    out.push("glist")
+    out.push("server")
+    out.push("hub")
+    out.push("lobby")
+    out.push("send")
+    out.push("kick")
+    out.push("ban")
+    out.push("tempban")
+    out.push("ipban")
+    out.push("unban")
+    out.push("pardon")
+    out.push("mute")
+    out.push("tempmute")
+    out.push("unmute")
+    out.push("warn")
+    out.push("check")
+    out.push("history")
+    out.push("alert")
+    out.push("stop")
+    out.push("end")
+    out.push("shutdown")
+    out.push("skin")
+    out.push("viaver")
+    out
+}
+
+pub fn is_proxy_command(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name.trim())
+    let names = proxy_command_names()
+    for i in 0..names.len() {
+        if names[i] == n {
+            return true
+        }
+    }
+    false
+}
+
+priv fn split_words(line: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(8)
+    let parts = line.split(" ")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn join_from(words: Vec<str>, start: u64) -> str {
+    let out = ""
+    for i in start..words.len() {
+        if out.len() > 0 {
+            out.push(" ")
+        }
+        out.push(words[i].clone())
+    }
+    out
+}
+
+pub fn dispatch(line: str, ctx: CommandContext) -> CommandResult {
+    let raw = line.trim()
+    if raw.is_empty() {
+        return CommandResult.none()
+    }
+    let no_slash = if raw.starts_with("/") { raw[1..raw.len()].trim() } else { raw }
+    let words = split_words(no_slash)
+    if words.len() == 0 {
+        return CommandResult.none()
+    }
+    let root = std.text.ascii_lower_str(words[0])
+    let replies: Vec<str> = Vec.with_capacity(2)
+
+    if root == "help" {
+        replies.push("Proxy commands: /help /list /server <name> /hub /send <player> <msg> /alert <msg> /skin /viaver /stop")
+        replies.push("Moderation commands: /ban /tempban /ipban /unban /pardon /mute /tempmute /unmute /warn /kick /check /history")
+        return CommandResult.handled(move replies)
+    }
+    if root == "list" || root == "glist" {
+        let text = "Players online (${ctx.players.len()}):"
+        for i in 0..ctx.players.len() {
+            if i > 0 {
+                text.push(", ")
+            }
+            text.push(ctx.players[i].clone())
+        }
+        replies.push(text)
+        return CommandResult.handled(move replies)
+    }
+    if root == "server" {
+        if words.len() < 2 {
+            let text = "Available servers:"
+            for i in 0..ctx.servers.len() {
+                if i > 0 {
+                    text.push(", ")
+                }
+                text.push(ctx.servers[i].clone())
+            }
+            replies.push(text)
+            return CommandResult.handled(move replies)
+        }
+        let target = std.text.ascii_lower_str(words[1])
+        let found = false
+        for i in 0..ctx.servers.len() {
+            if std.text.ascii_lower_str(ctx.servers[i]) == target {
+                found = true
+                break
+            }
+        }
+        if !found {
+            replies.push("Unknown server: $target")
+            return CommandResult.handled(move replies)
+        }
+        if target == std.text.ascii_lower_str(ctx.current_server) {
+            replies.push("You are already connected to $target.")
+            return CommandResult.handled(move replies)
+        }
+        let res = CommandResult.handled(move replies)
+        res.switch_target = target
+        res.reply.push("Sending you to ${res.switch_target}...")
+        return res
+    }
+    if root == "hub" || root == "lobby" {
+        let target = "lobby"
+        if ctx.servers.len() > 0 {
+            target = ctx.servers[0].clone()
+        }
+        let res = CommandResult.handled(move replies)
+        res.switch_target = target.clone()
+        res.reply.push("Sending you to $target...")
+        return res
+    }
+    if root == "send" {
+        if words.len() < 3 {
+            replies.push("Usage: /send <player> <message>")
+            return CommandResult.handled(move replies)
+        }
+        let target = words[1].clone()
+        let msg = join_from(words, 2)
+        let res = CommandResult.handled(move replies)
+        res.notify_target = target.clone()
+        res.notify_target_msg = "[${ctx.sender}] $msg"
+        res.reply.push("Sent to $target.")
+        return res
+    }
+    if root == "kick" {
+        if words.len() < 2 {
+            replies.push("Usage: /kick <player> [reason]")
+            return CommandResult.handled(move replies)
+        }
+        let target = words[1].clone()
+        let reason = if words.len() > 2 { join_from(words, 2) } else { "Kicked by an operator." }
+        let res = CommandResult.handled(move replies)
+        res.kick_target = target.clone()
+        res.kick_reason = reason.clone()
+        res.mod_action = "kick"
+        res.mod_target = target.clone()
+        res.mod_reason = reason.clone()
+        res.staff_notify_perm = notify_perm_for("kick")
+        res.staff_notify_msg = format_staff_notify("kick", ctx.sender, target, 0i64, reason)
+        res.reply.push("Kicked $target.")
+        return res
+    }
+    if root == "ban" {
+        if words.len() < 2 {
+            replies.push("Usage: /ban <player> [reason]")
+            return CommandResult.handled(move replies)
+        }
+        let target = words[1].clone()
+        let reason = if words.len() > 2 { join_from(words, 2) } else { "Banned by an operator." }
+        let res = CommandResult.handled(move replies)
+        res.kick_target = target.clone()
+        res.kick_reason = "You are permanently banned from this proxy. Reason: $reason"
+        res.mod_action = "ban"
+        res.mod_target = target.clone()
+        res.mod_reason = reason.clone()
+        res.staff_notify_perm = notify_perm_for("ban")
+        res.staff_notify_msg = format_staff_notify("ban", ctx.sender, target, 0i64, reason)
+        res.reply.push("Banned $target.")
+        return res
+    }
+    if root == "tempban" {
+        if words.len() < 3 {
+            replies.push("Usage: /tempban <player> <duration> [reason]")
+            return CommandResult.handled(move replies)
+        }
+        let target = words[1].clone()
+        let dur_opt = parse_duration_ms(words[2])
+        let .Some(dur_ms) = dur_opt else {
+            replies.push("Invalid duration `${words[2]}` (examples: 30s, 10m, 2h, 7d, 1d12h).")
+            return CommandResult.handled(move replies)
+        }
+        let dur_text = format_duration_ms(dur_ms)
+        let reason = if words.len() > 3 { join_from(words, 3) } else { "Temporarily banned by an operator." }
+        let res = CommandResult.handled(move replies)
+        res.kick_target = target.clone()
+        res.kick_reason = "You are temporarily banned from this proxy. Reason: $reason (Remaining: $dur_text)"
+        res.mod_action = "tempban"
+        res.mod_target = target.clone()
+        res.mod_duration_ms = dur_ms
+        res.mod_reason = reason.clone()
+        res.staff_notify_perm = notify_perm_for("tempban")
+        res.staff_notify_msg = format_staff_notify("tempban", ctx.sender, target, dur_ms, reason)
+        res.reply.push("Tempbanned $target for $dur_text.")
+        return res
+    }
+    if root == "ipban" {
+        if words.len() < 2 {
+            replies.push("Usage: /ipban <player|ip> [reason]")
+            return CommandResult.handled(move replies)
+        }
+        let target = words[1].clone()
+        let reason = if words.len() > 2 { join_from(words, 2) } else { "IP banned by an operator." }
+        let res = CommandResult.handled(move replies)
+        res.kick_target = target.clone()
+        res.kick_reason = "Your IP address is banned from this proxy. Reason: $reason (Duration: permanent)"
+        res.mod_action = "ipban"
+        res.mod_target = target.clone()
+        res.mod_reason = reason.clone()
+        res.staff_notify_perm = notify_perm_for("ipban")
+        res.staff_notify_msg = format_staff_notify("ipban", ctx.sender, target, 0i64, reason)
+        res.reply.push("IP-banned $target.")
+        return res
+    }
+    if root == "unban" || root == "pardon" {
+        if words.len() < 2 {
+            replies.push("Usage: /$root <player|ip>")
+            return CommandResult.handled(move replies)
+        }
+        let target = words[1].clone()
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "unban"
+        res.mod_target = target.clone()
+        res.staff_notify_perm = notify_perm_for("unban")
+        res.staff_notify_msg = format_staff_notify("unban", ctx.sender, target, 0i64, "")
+        res.reply.push("Unbanned $target.")
+        return res
+    }
+    if root == "mute" {
+        if words.len() < 2 {
+            replies.push("Usage: /mute <player> [reason]")
+            return CommandResult.handled(move replies)
+        }
+        let target = words[1].clone()
+        let reason = if words.len() > 2 { join_from(words, 2) } else { "Muted by an operator." }
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "mute"
+        res.mod_target = target.clone()
+        res.mod_reason = reason.clone()
+        res.notify_target = target.clone()
+        res.notify_target_msg = "You are permanently muted. Reason: $reason"
+        res.staff_notify_perm = notify_perm_for("mute")
+        res.staff_notify_msg = format_staff_notify("mute", ctx.sender, target, 0i64, reason)
+        res.reply.push("Muted $target.")
+        return res
+    }
+    if root == "tempmute" {
+        if words.len() < 3 {
+            replies.push("Usage: /tempmute <player> <duration> [reason]")
+            return CommandResult.handled(move replies)
+        }
+        let target = words[1].clone()
+        let dur_opt = parse_duration_ms(words[2])
+        let .Some(dur_ms) = dur_opt else {
+            replies.push("Invalid duration `${words[2]}` (examples: 30s, 10m, 2h, 7d, 1d12h).")
+            return CommandResult.handled(move replies)
+        }
+        let dur_text = format_duration_ms(dur_ms)
+        let reason = if words.len() > 3 { join_from(words, 3) } else { "Temporarily muted by an operator." }
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "tempmute"
+        res.mod_target = target.clone()
+        res.mod_duration_ms = dur_ms
+        res.mod_reason = reason.clone()
+        res.notify_target = target.clone()
+        res.notify_target_msg = "You are muted for $dur_text. Reason: $reason"
+        res.staff_notify_perm = notify_perm_for("tempmute")
+        res.staff_notify_msg = format_staff_notify("tempmute", ctx.sender, target, dur_ms, reason)
+        res.reply.push("Tempmuted $target for $dur_text.")
+        return res
+    }
+    if root == "unmute" {
+        if words.len() < 2 {
+            replies.push("Usage: /unmute <player>")
+            return CommandResult.handled(move replies)
+        }
+        let target = words[1].clone()
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "unmute"
+        res.mod_target = target.clone()
+        res.notify_target = target.clone()
+        res.notify_target_msg = "You have been unmuted."
+        res.staff_notify_perm = notify_perm_for("unmute")
+        res.staff_notify_msg = format_staff_notify("unmute", ctx.sender, target, 0i64, "")
+        res.reply.push("Unmuted $target.")
+        return res
+    }
+    if root == "warn" {
+        if words.len() < 3 {
+            replies.push("Usage: /warn <player> <reason>")
+            return CommandResult.handled(move replies)
+        }
+        let target = words[1].clone()
+        let reason = join_from(words, 2)
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "warn"
+        res.mod_target = target.clone()
+        res.mod_reason = reason.clone()
+        res.notify_target = target.clone()
+        res.notify_target_msg = "You have been warned by ${ctx.sender}: $reason"
+        res.staff_notify_perm = notify_perm_for("warn")
+        res.staff_notify_msg = format_staff_notify("warn", ctx.sender, target, 0i64, reason)
+        res.reply.push("Warned $target.")
+        return res
+    }
+    if root == "check" {
+        if words.len() < 2 {
+            replies.push("Usage: /check <player|ip>")
+            return CommandResult.handled(move replies)
+        }
+        let target = words[1].clone()
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "check"
+        res.mod_target = target
+        return res
+    }
+    if root == "history" {
+        if words.len() < 2 {
+            replies.push("Usage: /history <player|ip>")
+            return CommandResult.handled(move replies)
+        }
+        let target = words[1].clone()
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "history"
+        res.mod_target = target
+        return res
+    }
+    if root == "alert" {
+        if words.len() < 2 {
+            replies.push("Usage: /alert <message>")
+            return CommandResult.handled(move replies)
+        }
+        let msg = join_from(words, 1)
+        let res = CommandResult.handled(move replies)
+        res.broadcast = msg
+        res.reply.push("Broadcast sent.")
+        return res
+    }
+    if root == "stop" || root == "end" || root == "shutdown" {
+        let res = CommandResult.handled(move replies)
+        res.stop = true
+        res.reply.push("Stopping proxy...")
+        return res
+    }
+    if root == "skin" {
+        let res = CommandResult.handled(move replies)
+        res.refresh_skin = true
+        res.reply.push("Skin refresh requested.")
+        return res
+    }
+    if root == "viaver" {
+        replies.push("Proxy protocol window: ${ctx.via_min}..=${ctx.via_max}")
+        return CommandResult.handled(move replies)
+    }
+    CommandResult.none()
+}

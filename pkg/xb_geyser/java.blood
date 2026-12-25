@@ -1,0 +1,2224 @@
+/// Java Edition protocol 778/779 backend client: TCP connect, Velocity Modern
+/// login, Configuration phase, frame I/O and serverbound packet builders.
+namespace xb_geyser
+
+pub const JAVA_PROTOCOL: i32 = 778
+
+pub const JAVA_HANDSHAKE_SB: i32 = 0
+pub const LOGIN_CB_DISCONNECT: i32 = 0
+pub const LOGIN_CB_KEY: i32 = 1
+pub const LOGIN_CB_FINISHED: i32 = 2
+pub const LOGIN_CB_SETUP_COMPRESSION: i32 = 3
+pub const LOGIN_CB_CUSTOM_QUERY: i32 = 4
+pub const LOGIN_CB_COOKIE_REQUEST: i32 = 5
+pub const LOGIN_CB_APPLY_OPTIONS: i32 = 6
+pub const LOGIN_SB_HELLO: i32 = 0
+pub const LOGIN_SB_CUSTOM_QUERY_ANSWER: i32 = 2
+pub const LOGIN_SB_LOGIN_ACKNOWLEDGED: i32 = 3
+pub const LOGIN_SB_COOKIE_RESPONSE: i32 = 4
+pub const LOGIN_SB_OPTIONS_APPLIED: i32 = 5
+
+pub const CONFIG_CB_COOKIE_REQUEST: i32 = 0
+pub const CONFIG_CB_DISCONNECT: i32 = 2
+pub const CONFIG_CB_FINISH_CONFIGURATION: i32 = 3
+pub const CONFIG_CB_KEEP_ALIVE: i32 = 4
+pub const CONFIG_CB_PING: i32 = 5
+pub const CONFIG_CB_SELECT_KNOWN_PACKS: i32 = 15
+pub const CONFIG_SB_CLIENT_INFORMATION: i32 = 0
+pub const CONFIG_SB_COOKIE_RESPONSE: i32 = 1
+pub const CONFIG_SB_FINISH_CONFIGURATION: i32 = 3
+pub const CONFIG_SB_KEEP_ALIVE: i32 = 4
+pub const CONFIG_SB_PONG: i32 = 5
+pub const CONFIG_SB_SELECT_KNOWN_PACKS: i32 = 7
+
+pub const PLAY_CB_ADD_ENTITY: i32 = 1
+pub const PLAY_CB_ADD_ENTITY_MOTION: i32 = 2
+pub const PLAY_CB_BLOCK_UPDATE: i32 = 9
+pub const PLAY_CB_CHUNK_BATCH_FINISHED: i32 = 12
+pub const PLAY_CB_CHUNK_BATCH_START: i32 = 13
+pub const PLAY_CB_CONTAINER_CLOSE: i32 = 18
+pub const PLAY_CB_CONTAINER_SET_CONTENT: i32 = 19
+pub const PLAY_CB_CONTAINER_SET_DATA: i32 = 20
+pub const PLAY_CB_CONTAINER_SET_SLOT: i32 = 21
+pub const PLAY_CB_DAMAGE_EVENT: i32 = 26
+pub const PLAY_CB_DISCONNECT: i32 = 33
+pub const PLAY_CB_DISGUISED_CHAT: i32 = 34
+pub const PLAY_CB_ENTITY_EVENT: i32 = 35
+pub const PLAY_CB_ENTITY_POSITION_SYNC: i32 = 36
+pub const PLAY_CB_GAME_EVENT: i32 = 40
+pub const PLAY_CB_HURT_ANIMATION: i32 = 44
+pub const PLAY_CB_KEEP_ALIVE: i32 = 46
+pub const PLAY_CB_LEVEL_CHUNK_WITH_LIGHT: i32 = 47
+pub const PLAY_CB_LEVEL_EVENT: i32 = 48
+pub const PLAY_CB_LOGIN: i32 = 51
+pub const PLAY_CB_MOVE_ENTITY_POS: i32 = 55
+pub const PLAY_CB_MOVE_ENTITY_POS_ROT: i32 = 56
+pub const PLAY_CB_MOVE_ENTITY_ROT: i32 = 58
+pub const PLAY_CB_OPEN_SCREEN: i32 = 61
+pub const PLAY_CB_PLAYER_ABILITIES: i32 = 66
+pub const PLAY_CB_PLAYER_CHAT: i32 = 67
+pub const PLAY_CB_PLAYER_INFO_REMOVE: i32 = 71
+pub const PLAY_CB_PLAYER_INFO_UPDATE: i32 = 72
+pub const PLAY_CB_PLAYER_POSITION: i32 = 74
+pub const PLAY_CB_REMOVE_ENTITIES: i32 = 79
+pub const PLAY_CB_REMOVE_MOB_EFFECT: i32 = 80
+pub const PLAY_CB_RESPAWN: i32 = 85
+pub const PLAY_CB_ROTATE_HEAD: i32 = 86
+pub const PLAY_CB_SECTION_BLOCKS_UPDATE: i32 = 87
+pub const PLAY_CB_SET_CURSOR_ITEM: i32 = 99
+pub const PLAY_CB_SET_ENTITY_DATA: i32 = 102
+pub const PLAY_CB_SET_ENTITY_MOTION: i32 = 104
+pub const PLAY_CB_SET_EQUIPMENT: i32 = 105
+pub const PLAY_CB_SET_HEALTH: i32 = 107
+pub const PLAY_CB_SET_HELD_SLOT: i32 = 108
+pub const PLAY_CB_SET_PASSENGERS: i32 = 110
+pub const PLAY_CB_SET_PLAYER_INVENTORY: i32 = 111
+pub const PLAY_CB_SET_TIME: i32 = 116
+pub const PLAY_CB_SYSTEM_CHAT: i32 = 125
+pub const PLAY_CB_TAKE_ITEM_ENTITY: i32 = 128
+pub const PLAY_CB_TELEPORT_ENTITY: i32 = 129
+pub const PLAY_CB_UPDATE_ATTRIBUTES: i32 = 135
+pub const PLAY_CB_UPDATE_MOB_EFFECT: i32 = 136
+
+pub const PLAY_SB_ACCEPT_TELEPORTATION: i32 = 0
+pub const PLAY_SB_ATTACK: i32 = 1
+pub const PLAY_SB_CHAT_COMMAND: i32 = 7
+pub const PLAY_SB_CHAT: i32 = 9
+pub const PLAY_SB_CHUNK_BATCH_RECEIVED: i32 = 11
+pub const PLAY_SB_CLIENT_COMMAND: i32 = 12
+pub const PLAY_SB_CLIENT_TICK_END: i32 = 13
+pub const PLAY_SB_CLIENT_INFORMATION: i32 = 14
+pub const PLAY_SB_CONTAINER_BUTTON_CLICK: i32 = 17
+pub const PLAY_SB_CONTAINER_CLICK: i32 = 18
+pub const PLAY_SB_CONTAINER_CLOSE: i32 = 19
+pub const PLAY_SB_INTERACT: i32 = 26
+pub const PLAY_SB_KEEP_ALIVE: i32 = 28
+pub const PLAY_SB_MOVE_PLAYER_POS_ROT: i32 = 31
+pub const PLAY_SB_PLAYER_ABILITIES: i32 = 40
+pub const PLAY_SB_PLAYER_ACTION: i32 = 41
+pub const PLAY_SB_PLAYER_COMMAND: i32 = 42
+pub const PLAY_SB_PLAYER_INPUT: i32 = 43
+pub const PLAY_SB_PLAYER_LOADED: i32 = 44
+pub const PLAY_SB_PLACE_RECIPE: i32 = 39
+pub const PLAY_SB_PUNCH: i32 = 46
+pub const PLAY_SB_RENAME_ITEM: i32 = 49
+pub const PLAY_SB_SELECT_TRADE: i32 = 52
+pub const PLAY_SB_SET_BEACON: i32 = 53
+pub const PLAY_SB_SET_CARRIED_ITEM: i32 = 54
+pub const PLAY_SB_SET_CREATIVE_MODE_SLOT: i32 = 57
+pub const PLAY_SB_USE_ITEM_ON: i32 = 66
+pub const PLAY_SB_USE_ITEM: i32 = 67
+
+pub struct JavaConn {
+    pub raw_fd: i32
+    pub inbox: std.bytes.Bytes
+    pub threshold: i32
+    pub closed: bool
+    pub unique_id: i32
+    pub java_uuid: Vec<u8>
+    pub java_name: str
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub dimension: i32
+    pub dimension_name: str
+    pub gamemode: i32
+    pub chunk_radius: i32
+    pub on_ground: bool
+    pub tick: u64
+}
+
+@derive(Copy)
+pub enum JavaRead {
+    Data { n: u64 }
+    Blocked
+    Closed
+}
+
+fn parse_backend(backend: str) -> Option<(std.sys.SocketAddr, str, u16)> {
+    let parts = backend.trim().split(":")
+    if parts.len() < 2u64 {
+        return .None
+    }
+    let host = parts[0].clone()
+    let port_str = parts[parts.len() - 1u64].clone()
+    let port_u64 = try {
+        std.num.parse_u64(port_str)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if port_u64 > 65535u64 {
+        return .None
+    }
+    let port = port_u64.to_u16()
+    let addr_opt: Option<std.sys.SocketAddr> = if host == "localhost" {
+        .Some(std.sys.SocketAddr.localhost(port))
+    } else {
+        try {
+            .Some(std.sys.SocketAddr.parse(backend.trim())?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+    }
+    let .Some(addr) = addr_opt else { return .None }
+    .Some((addr, host, port))
+}
+
+fn send_all_raw(raw: i32, data: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let attempts: u64 = 0u64
+    loop {
+        let f = std.os.from_raw(raw)
+        let res: u8 = try {
+            std.sys.Net.send(f, data)?
+            0u8
+        } catch {
+            err => match err.kind {
+                .WouldBlock => 1u8,
+                _ => 2u8,
+            },
+        }
+        let _ = std.os.into_raw(move f)
+        if res == 0u8 {
+            return true
+        }
+        if res == 2u8 {
+            return false
+        }
+        attempts += 1u64
+        if attempts > 200u64 {
+            return false
+        }
+        std.time.sleep(std.time.millis(1))
+    }
+}
+
+fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move f)
+}
+
+pub fn JavaConn.send_packet(mut j: JavaConn, id: i32, body: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if j.closed {
+        return false
+    }
+    let payload = std.bytes.Bytes.with_capacity(64u64 + body.len())
+    xb_proxy_core.write_varint(mut payload, id)
+    if body.len() > 0u64 {
+        payload.push_bytes(body)
+    }
+    let frame_opt = xb_proxy_core.encode_frame(payload.view_of(), j.threshold)
+    let .Some(frame) = frame_opt else { return false }
+    send_all_raw(j.raw_fd, frame.view_of())
+}
+
+fn inbox_has_frame(inbox: std.bytes.Bytes) -> bool {
+    let view = inbox.view_of()
+    if view.len() == 0u64 {
+        return false
+    }
+    match xb_proxy_core.var_read(view, 0u64) {
+        .Value { v, next } => {
+            if next > 3u64 {
+                return true
+            }
+            let len = v.to_u64()
+            if len == 0u64 || len > xb_proxy_core.MAX_FRAME_LEN {
+                return true
+            }
+            next + len <= view.len()
+        },
+        .Invalid => true,
+        .NeedMore => false,
+    }
+}
+
+pub fn JavaConn.read_some(mut j: JavaConn) -> JavaRead needs { std.sys.Net } {
+    if j.closed {
+        return .Closed
+    }
+    if inbox_has_frame(j.inbox) {
+        return .Data { n: 0u64 }
+    }
+    let f = std.os.from_raw(j.raw_fd)
+    let res: JavaRead = try {
+        let n = std.sys.Net.recv_upto(f, mut j.inbox, 16384u64)?
+        if n == 0u64 { .Closed } else { .Data { n: n } }
+    } catch {
+        err => match err.kind {
+            .WouldBlock => .Blocked,
+            _ => .Closed,
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    match res {
+        .Closed => {
+            j.closed = true
+            .Closed
+        },
+        .Data { n } => .Data { n: n },
+        .Blocked => .Blocked,
+    }
+}
+
+pub fn JavaConn.next_packet(mut j: JavaConn) -> Option<Vec<u8>> {
+    let frame_opt = xb_proxy_core.take_frame(mut j.inbox, j.threshold)
+    let .Some(payload) = frame_opt else { return .None }
+    if payload.is_empty() {
+        j.closed = true
+        return .None
+    }
+    .Some(payload)
+}
+
+fn wait_packet(mut j: JavaConn, timeout_ms: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() / 1_000_000u64 + timeout_ms
+    loop {
+        let pkt_opt = j.next_packet()
+        match pkt_opt {
+            .Some(p) => return .Some(p),
+            .None => {},
+        }
+        if j.closed {
+            return .None
+        }
+        match j.read_some() {
+            .Data { n: _ } => continue,
+            .Closed => return .None,
+            .Blocked => {
+                if std.sys.Clock.now() / 1_000_000u64 >= deadline {
+                    return .None
+                }
+                std.time.sleep(std.time.millis(1))
+            },
+        }
+    }
+}
+
+fn read_fixed(mut r: R, n: u64) -> Option<Vec<u8>> {
+    let raw = r.fixed(n)?
+    let out: Vec<u8> = Vec.with_capacity(n)
+    out.push_bytes(raw)
+    .Some(out)
+}
+
+fn push_uuid16(mut out: std.bytes.Bytes, uuid: [u8]) {
+    if uuid.len() >= 16u64 {
+        out.push_bytes(uuid[0..16])
+    } else {
+        for _ in 0..16u64 {
+            out.push_byte(0u8)
+        }
+    }
+}
+
+fn build_handshake(host: str, port: u16, protocol: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64 + host.len())
+    let proto = if protocol <= 0 { JAVA_PROTOCOL } else { protocol }
+    xb_proxy_core.write_varint(mut out, proto)
+    xb_proxy_core.write_string(mut out, host)
+    xb_proxy_core.write_u16_be(mut out, port)
+    xb_proxy_core.write_varint(mut out, 2)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn build_hello(name: str, uuid: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(48u64 + name.len())
+    xb_proxy_core.write_string(mut out, name)
+    push_uuid16(mut out, uuid)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn build_client_information(language: str, view_distance: i8) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64 + language.len())
+    xb_proxy_core.write_string(mut out, language)
+    out.push_byte(view_distance.to_u8())
+    xb_proxy_core.write_varint(mut out, 0) // chat mode full
+    out.push_byte(1u8) // chat colors
+    out.push_byte(0x7Fu8) // model parts
+    xb_proxy_core.write_varint(mut out, 1) // main hand right
+    out.push_byte(0u8) // text filtering
+    out.push_byte(1u8) // allow listing
+    xb_proxy_core.write_varint(mut out, 0) // particle status
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn connect_fail(mut j: JavaConn, reason: str) -> Option<JavaConn> needs { std.sys.Net, std.sys.Stdio } {
+    j.close()
+    std.sys.Stdio.eprintln("xb_geyser: ${reason}")
+    .None
+}
+
+fn decode_login_finished(body: [u8]) -> Option<(Vec<u8>, str, u8)> {
+    let r = R.new(body)
+    let uuid = read_fixed(mut r, 16u64)?
+    let name = r.str(16u64)?
+    let prop_count = r.var_i32()?
+    if prop_count < 0 || prop_count > 16 {
+        return .None
+    }
+    for _ in 0..prop_count.to_u64() {
+        let _ = r.str(64u64)?
+        let _ = r.str(32767u64)?
+        let has_sig = r.bool()?
+        if has_sig {
+            let _ = r.str(1024u64)?
+        }
+    }
+    let _session_id = read_fixed(mut r, 16u64)?
+    let options = r.u8()?
+    if r.remaining() != 0u64 {
+        return .None
+    }
+    .Some((uuid, name, options))
+}
+
+fn select_known_packs_reply(body: [u8]) -> Option<Vec<u8>> {
+    let r = R.new(body)
+    let count = r.var_i32()?
+    if count < 0 || count > 64 {
+        return .None
+    }
+    let packs = std.bytes.Bytes.with_capacity(64u64)
+    for _ in 0..count.to_u64() {
+        let ns = r.str(32767u64)?
+        let id = r.str(32767u64)?
+        let ver = r.str(32767u64)?
+        xb_proxy_core.write_string(mut packs, ns)
+        xb_proxy_core.write_string(mut packs, id)
+        xb_proxy_core.write_string(mut packs, ver)
+    }
+    if r.remaining() != 0u64 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(8u64 + packs.len())
+    xb_proxy_core.write_varint(mut out, count)
+    out.push_bytes(packs.view_of())
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Connect to the Java 778 backend and complete Login + Configuration.
+fn vec_of(xs: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(xs.len())
+    out.push_bytes(xs)
+    out
+}
+
+pub fn connect(
+    backend: str,
+    secret: str,
+    java_name: str,
+    java_uuid: [u8],
+    language: str,
+    client_ip: str,
+) -> Option<JavaConn> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, xb_ossl.Ossl } {
+    connect_with_protocol(backend, secret, java_name, java_uuid, language, client_ip, JAVA_PROTOCOL.cast_unsigned())
+}
+
+pub fn connect_with_protocol(
+    backend: str,
+    secret: str,
+    java_name: str,
+    java_uuid: [u8],
+    language: str,
+    client_ip: str,
+    backend_protocol: u32,
+) -> Option<JavaConn> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, xb_ossl.Ossl } {
+    let parsed_opt = parse_backend(backend)
+    let .Some((addr, host, port)) = parsed_opt else {
+        std.sys.Stdio.eprintln("xb_geyser: invalid Java backend address")
+        return .None
+    }
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(addr, .None)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(fd) = fd_opt else {
+        std.sys.Stdio.eprintln("xb_geyser: Java backend connect failed")
+        return .None
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move fd)
+        std.sys.Stdio.eprintln("xb_geyser: Java backend socket setup failed")
+        return .None
+    }
+    let raw = std.os.into_raw(move fd)
+    let j = JavaConn {
+        raw_fd: raw,
+        inbox: std.bytes.Bytes.with_capacity(4096u64),
+        threshold: -1,
+        closed: false,
+        unique_id: 0,
+        java_uuid: vec_of(java_uuid),
+        java_name: java_name.clone(),
+        x: 0.0f64, y: 64.0f64, z: 0.0f64,
+        yaw: 0.0f32, pitch: 0.0f32,
+        dimension: 0, dimension_name: "minecraft:overworld",
+        gamemode: 0, chunk_radius: 8, on_ground: true, tick: 0u64,
+    }
+
+    let hs = build_handshake(host, port, backend_protocol.cast_signed())
+    if !j.send_packet(JAVA_HANDSHAKE_SB, hs.view_of()) {
+        return connect_fail(mut j, "Java backend handshake write failed")
+    }
+    let hello = build_hello(java_name, java_uuid)
+    if !j.send_packet(LOGIN_SB_HELLO, hello.view_of()) {
+        return connect_fail(mut j, "Java backend login hello write failed")
+    }
+
+    let pending_compression: Option<i32> = .None
+    let compression_active = false
+    let login_done = false
+    let login_deadline = std.sys.Clock.now() / 1_000_000u64 + 30_000u64
+    while !login_done {
+        let now = std.sys.Clock.now() / 1_000_000u64
+        if now >= login_deadline {
+            return connect_fail(mut j, "Java backend login timed out")
+        }
+        let wait_ms = if login_deadline - now > 10_000u64 { 10_000u64 } else { login_deadline - now }
+        let pkt_opt = wait_packet(mut j, wait_ms)
+        let .Some(pkt) = pkt_opt else {
+            if j.closed {
+                return connect_fail(mut j, "Java backend closed during login")
+            }
+            return connect_fail(mut j, "Java backend login timed out")
+        }
+        let pid_opt = xb_proxy_core.packet_id_of(pkt.view_of())
+        let .Some((pid, bstart)) = pid_opt else {
+            return connect_fail(mut j, "invalid login packet from Java backend")
+        }
+        let body = pkt.view_range(bstart, pkt.len())
+        if pid == LOGIN_CB_DISCONNECT {
+            return connect_fail(mut j, "Java backend rejected login")
+        } else if pid == LOGIN_CB_SETUP_COMPRESSION {
+            let r = R.new(body)
+            let t_opt = r.var_i32()
+            let .Some(t) = t_opt else {
+                return connect_fail(mut j, "invalid login compression packet")
+            }
+            if r.remaining() != 0u64 {
+                return connect_fail(mut j, "invalid login compression packet")
+            }
+            pending_compression = if t >= 0 { .Some(t) } else { .None }
+        } else if pid == LOGIN_CB_APPLY_OPTIONS {
+            let r = R.new(body)
+            let opt = r.u8()
+            let .Some(options) = opt else {
+                return connect_fail(mut j, "invalid login options packet")
+            }
+            if r.remaining() != 0u64 {
+                return connect_fail(mut j, "invalid login options packet")
+            }
+            if (options & 1u8) != 0u8 {
+                return connect_fail(mut j, "Java backend requested encryption")
+            }
+            if !j.send_packet(LOGIN_SB_OPTIONS_APPLIED, []) {
+                return connect_fail(mut j, "Java backend login options write failed")
+            }
+            if (options & 2u8) != 0u8 && !compression_active {
+                match pending_compression {
+                    .Some(t) => {
+                        j.threshold = t
+                        pending_compression = .None
+                        compression_active = true
+                    },
+                    .None => return connect_fail(mut j, "Java backend enabled compression without threshold"),
+                }
+            }
+        } else if pid == LOGIN_CB_CUSTOM_QUERY {
+            let r = R.new(body)
+            let msg_id_opt = r.var_i32()
+            let chan_opt = r.str(32767u64)
+            let .Some(msg_id) = msg_id_opt else {
+                return connect_fail(mut j, "invalid login query packet")
+            }
+            let .Some(channel) = chan_opt else {
+                return connect_fail(mut j, "invalid login query packet")
+            }
+            let ans = std.bytes.Bytes.with_capacity(64u64)
+            xb_proxy_core.write_varint(mut ans, msg_id)
+            let payload_opt: Option<Vec<u8>> = .None
+            if channel == "velocity:player_info" && !secret.is_empty() {
+                let req_ver: u8 = if r.remaining() > 0u64 {
+                    match r.u8() {
+                        .Some(v) => v,
+                        .None => 4u8,
+                    }
+                } else {
+                    4u8
+                }
+                let no_props: Vec<xb_proxy_core.ProfileProperty> = Vec.new()
+                payload_opt = xb_proxy_core.velocity_payload_with_properties(
+                    secret,
+                    req_ver,
+                    client_ip,
+                    j.java_name,
+                    j.java_uuid.view_of(),
+                    no_props.view_of(),
+                )
+            }
+            match payload_opt {
+                .Some(fwd) => {
+                    ans.push_byte(1u8)
+                    ans.push_bytes(fwd.view_of())
+                },
+                .None => ans.push_byte(0u8),
+            }
+            if !j.send_packet(LOGIN_SB_CUSTOM_QUERY_ANSWER, ans.view_of()) {
+                return connect_fail(mut j, "Java backend login query write failed")
+            }
+        } else if pid == LOGIN_CB_COOKIE_REQUEST {
+            let r = R.new(body)
+            let key_opt = r.str(32767u64)
+            let .Some(key) = key_opt else {
+                return connect_fail(mut j, "invalid login cookie packet")
+            }
+            if r.remaining() != 0u64 {
+                return connect_fail(mut j, "invalid login cookie packet")
+            }
+            let ans = std.bytes.Bytes.with_capacity(16u64 + key.len())
+            xb_proxy_core.write_string(mut ans, key)
+            ans.push_byte(0u8)
+            if !j.send_packet(LOGIN_SB_COOKIE_RESPONSE, ans.view_of()) {
+                return connect_fail(mut j, "Java backend login cookie write failed")
+            }
+        } else if pid == LOGIN_CB_FINISHED {
+            let fin_opt = decode_login_finished(body)
+            let .Some((uuid, name, options)) = fin_opt else {
+                return connect_fail(mut j, "invalid login finished packet")
+            }
+            j.java_uuid = uuid
+            if !name.is_empty() {
+                j.java_name = name
+            }
+            if (options & 1u8) != 0u8 {
+                return connect_fail(mut j, "Java backend requested encryption")
+            }
+            if !j.send_packet(LOGIN_SB_LOGIN_ACKNOWLEDGED, []) {
+                return connect_fail(mut j, "Java backend login acknowledgement write failed")
+            }
+            if (options & 2u8) != 0u8 {
+                if !compression_active {
+                    match pending_compression {
+                        .Some(t) => {
+                            j.threshold = t
+                            pending_compression = .None
+                            compression_active = true
+                        },
+                        .None => return connect_fail(mut j, "Java backend enabled compression without threshold"),
+                    }
+                }
+            } else if !compression_active {
+                match pending_compression {
+                    .Some(_) => return connect_fail(mut j, "Java backend staged compression without enabling it"),
+                    .None => {},
+                }
+            }
+            login_done = true
+        } else if pid == LOGIN_CB_KEY {
+            return connect_fail(mut j, "Java backend requested encryption")
+        } else {
+            return connect_fail(mut j, "unexpected login packet from Java backend")
+        }
+    }
+
+    let ci = build_client_information(language, 8i8)
+    if !j.send_packet(CONFIG_SB_CLIENT_INFORMATION, ci.view_of()) {
+        return connect_fail(mut j, "Java backend configuration write failed")
+    }
+
+    let config_done = false
+    let config_deadline = std.sys.Clock.now() / 1_000_000u64 + 60_000u64
+    while !config_done {
+        let now = std.sys.Clock.now() / 1_000_000u64
+        if now >= config_deadline {
+            return connect_fail(mut j, "Java backend configuration timed out")
+        }
+        let wait_ms = if config_deadline - now > 10_000u64 { 10_000u64 } else { config_deadline - now }
+        let pkt_opt = wait_packet(mut j, wait_ms)
+        let .Some(pkt) = pkt_opt else {
+            if j.closed {
+                return connect_fail(mut j, "Java backend closed during configuration")
+            }
+            return connect_fail(mut j, "Java backend configuration timed out")
+        }
+        let pid_opt = xb_proxy_core.packet_id_of(pkt.view_of())
+        let .Some((pid, bstart)) = pid_opt else {
+            return connect_fail(mut j, "invalid configuration packet from Java backend")
+        }
+        let body = pkt.view_range(bstart, pkt.len())
+        if pid == CONFIG_CB_DISCONNECT {
+            return connect_fail(mut j, "Java backend disconnected during configuration")
+        } else if pid == CONFIG_CB_KEEP_ALIVE {
+            if !j.send_packet(CONFIG_SB_KEEP_ALIVE, body) {
+                return connect_fail(mut j, "Java backend configuration keepalive write failed")
+            }
+        } else if pid == CONFIG_CB_PING {
+            if !j.send_packet(CONFIG_SB_PONG, body) {
+                return connect_fail(mut j, "Java backend configuration pong write failed")
+            }
+        } else if pid == CONFIG_CB_SELECT_KNOWN_PACKS {
+            let reply_opt = select_known_packs_reply(body)
+            let .Some(reply) = reply_opt else {
+                return connect_fail(mut j, "invalid configuration known packs packet")
+            }
+            if !j.send_packet(CONFIG_SB_SELECT_KNOWN_PACKS, reply.view_of()) {
+                return connect_fail(mut j, "Java backend configuration known packs write failed")
+            }
+        } else if pid == CONFIG_CB_COOKIE_REQUEST {
+            let r = R.new(body)
+            let key_opt = r.str(32767u64)
+            let .Some(key) = key_opt else {
+                return connect_fail(mut j, "invalid configuration cookie packet")
+            }
+            if r.remaining() != 0u64 {
+                return connect_fail(mut j, "invalid configuration cookie packet")
+            }
+            let ans = std.bytes.Bytes.with_capacity(16u64 + key.len())
+            xb_proxy_core.write_string(mut ans, key)
+            ans.push_byte(0u8)
+            if !j.send_packet(CONFIG_SB_COOKIE_RESPONSE, ans.view_of()) {
+                return connect_fail(mut j, "Java backend configuration cookie write failed")
+            }
+        } else if pid == CONFIG_CB_FINISH_CONFIGURATION {
+            if !j.send_packet(CONFIG_SB_FINISH_CONFIGURATION, []) {
+                return connect_fail(mut j, "Java backend configuration finish write failed")
+            }
+            config_done = true
+        }
+    }
+    .Some(j)
+}
+
+pub fn JavaConn.close(mut j: JavaConn) needs { std.sys.Net } {
+    j.closed = true
+    if j.raw_fd >= 0 {
+        close_raw_fd(j.raw_fd)
+        j.raw_fd = -1
+    }
+}
+
+// ---- Clientbound packet decoders ----
+
+pub struct JavaLogin {
+    pub player_id: i32
+    pub chunk_radius: i32
+    pub dimension_type: i32
+    pub dimension_name: str
+    pub game_type: i32
+}
+
+pub fn decode_login_packet(body: [u8]) -> Option<JavaLogin> {
+    let r = R.new(body)
+    let player_id = r.i32_be()?
+    let _hardcore = r.bool()?
+    let lc = r.var_i32()?
+    if lc < 0 || lc > 64 {
+        return .None
+    }
+    for _ in 0..lc.to_u64() {
+        let _ = r.str(32767u64)?
+    }
+    let _max_players = r.var_i32()?
+    let chunk_radius = r.var_i32()?
+    let _sim = r.var_i32()?
+    let _reduced = r.bool()?
+    let _show_death = r.bool()?
+    let _limited = r.bool()?
+    let dimension_type = r.var_i32()?
+    let dimension_name = r.str(32767u64)?
+    let game_type = r.var_i32()?
+    let _prev = r.var_i32()?
+    let _flat = r.bool()?
+    let has_death = r.bool()?
+    if has_death {
+        let _ = r.str(32767u64)?
+        let _ = r.i64_be()?
+    }
+    let _portal = r.var_i32()?
+    let _sea = r.var_i32()?
+    let _online_mode = r.bool()?
+    let _enforces_secure_chat = r.bool()?
+    .Some(JavaLogin {
+        player_id: player_id,
+        chunk_radius: chunk_radius,
+        dimension_type: dimension_type,
+        dimension_name: dimension_name,
+        game_type: game_type,
+    })
+}
+
+@derive(Copy)
+pub struct JavaPosition {
+    pub teleport_id: i32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub dx: f64
+    pub dy: f64
+    pub dz: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub relatives: i32
+}
+
+pub fn decode_player_position(body: [u8]) -> Option<JavaPosition> {
+    let r = R.new(body)
+    let teleport_id = r.var_i32()?
+    let x = r.f64_be()?
+    let y = r.f64_be()?
+    let z = r.f64_be()?
+    let dx = r.f64_be()?
+    let dy = r.f64_be()?
+    let dz = r.f64_be()?
+    let yaw = r.f32_be()?
+    let pitch = r.f32_be()?
+    let relatives = r.i32_be()?
+    .Some(JavaPosition {
+        teleport_id: teleport_id,
+        x: x, y: y, z: z,
+        dx: dx, dy: dy, dz: dz,
+        yaw: yaw, pitch: pitch, relatives: relatives,
+    })
+}
+
+pub struct PlayerInfo {
+    pub uuid: Vec<u8>
+    pub name: str
+}
+
+pub fn decode_player_info_update(body: [u8]) -> Option<Vec<PlayerInfo>> {
+    let r = R.new(body)
+    let mask = r.u8()?
+    let count = r.var_i32()?
+    if count < 0 || count > 512 || count.to_u64() > r.remaining() / 16u64 {
+        return .None
+    }
+    let out: Vec<PlayerInfo> = Vec.with_capacity(count.to_u64())
+    for _ in 0..count.to_u64() {
+        let uuid = read_fixed(mut r, 16u64)?
+        let name = ""
+        if (mask & 1u8) != 0u8 {
+            name = r.str(16u64)?
+            let pc = r.var_i32()?
+            if pc < 0 || pc > 64 {
+                return .None
+            }
+            for _ in 0..pc.to_u64() {
+                let _ = r.str(32767u64)?
+                let _ = r.str(32767u64)?
+                let has_sig = r.bool()?
+                if has_sig {
+                    let _ = r.str(32767u64)?
+                }
+            }
+        }
+        if (mask & 2u8) != 0u8 {
+            let has_chat = r.bool()?
+            if has_chat {
+                let _ = r.skip(16u64 + 8u64)?
+                let _ = r.bytes(512u64)?
+                let _ = r.bytes(4096u64)?
+            }
+        }
+        if (mask & 4u8) != 0u8 {
+            let _ = r.var_i32()?
+        }
+        if (mask & 8u8) != 0u8 {
+            let _ = r.bool()?
+        }
+        if (mask & 16u8) != 0u8 {
+            let _ = r.var_i32()?
+        }
+        if (mask & 32u8) != 0u8 {
+            let has_dn = r.bool()?
+            if has_dn {
+                java_skip_network_nbt(mut r)?
+            }
+        }
+        if (mask & 64u8) != 0u8 {
+            let _ = r.var_i32()?
+        }
+        if (mask & 128u8) != 0u8 {
+            let _ = r.bool()?
+        }
+        if !name.is_empty() {
+            out.push(PlayerInfo { uuid: uuid, name: name })
+        }
+    }
+    .Some(out)
+}
+
+pub struct AddEntityInfo {
+    pub id: i32
+    pub uuid: Vec<u8>
+    pub entity_type: i32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+fn skip_lp_vec3(mut r: R) -> Option<()> {
+    let lowest = r.u8()?
+    if lowest == 0u8 {
+        return .Some(())
+    }
+    let _middle = r.u8()?
+    let _highest = r.u32_be()?
+    if (lowest & 4u8) == 4u8 {
+        let _extra = r.var_i32()?
+    }
+    .Some(())
+}
+
+pub fn decode_add_entity(body: [u8]) -> Option<AddEntityInfo> {
+    let r = R.new(body)
+    let id = r.var_i32()?
+    let uuid = read_fixed(mut r, 16u64)?
+    let entity_type = r.var_i32()?
+    let x = r.f64_be()?
+    let y = r.f64_be()?
+    let z = r.f64_be()?
+    skip_lp_vec3(mut r)?
+    let _x_rot = r.u8()?
+    let _y_rot = r.u8()?
+    let _y_head_rot = r.u8()?
+    let _data = r.var_i32()?
+    .Some(AddEntityInfo {
+        id: id, uuid: uuid, entity_type: entity_type, x: x, y: y, z: z,
+    })
+}
+
+pub fn decode_take_item_entity(body: [u8]) -> Option<(i32, i32)> {
+    let r = R.new(body)
+    let item_id = r.var_i32()?
+    let taker_id = r.var_i32()?
+    .Some((item_id, taker_id))
+}
+
+@derive(Copy)
+pub struct JavaBlockChange {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub state: i32
+}
+
+pub fn decode_section_blocks_update(body: [u8]) -> Option<Vec<JavaBlockChange>> {
+    let r = R.new(body)
+    let sec_packed = r.i64_be()?
+    let count = r.var_i32()?
+    if count < 0 || count > 4096 || count.to_u64() > r.remaining() {
+        return .None
+    }
+    let sx = (sec_packed >> 42).to_i32()
+    let sy = ((sec_packed << 44) >> 44).to_i32()
+    let sz = ((sec_packed << 22) >> 42).to_i32()
+    let ox = sx << 4
+    let oy = sy << 4
+    let oz = sz << 4
+    let out: Vec<JavaBlockChange> = Vec.with_capacity(count.to_u64())
+    for _ in 0..count.to_u64() {
+        let raw = r.var_u64()?
+        let state = (raw >> 12u64).to_i32()
+        let lx = ((raw >> 8u64) & 0xFu64).to_i32()
+        let lz = ((raw >> 4u64) & 0xFu64).to_i32()
+        let ly = (raw & 0xFu64).to_i32()
+        out.push(JavaBlockChange {
+            x: ox + lx,
+            y: oy + ly,
+            z: oz + lz,
+            state: state,
+        })
+    }
+    .Some(out)
+}
+
+pub fn decode_remove_entities(body: [u8]) -> Option<Vec<i32>> {
+    let r = R.new(body)
+    let count = r.var_i32()?
+    if count < 0 || count > 1024 || count.to_u64() > r.remaining() {
+        return .None
+    }
+    let out: Vec<i32> = Vec.with_capacity(count.to_u64())
+    for _ in 0..count.to_u64() {
+        out.push(r.var_i32()?)
+    }
+    .Some(out)
+}
+
+pub fn decode_system_chat(body: [u8]) -> Option<(str, bool)> {
+    let r = R.new(body)
+    let text = java_read_text_component(mut r)?
+    let overlay = r.bool()?
+    .Some((text, overlay))
+}
+
+fn skip_chat_decoration(mut r: R) -> Option<()> {
+    let _key = r.str(32767u64)?
+    let pcount = r.var_i32()?
+    if pcount < 0 || pcount > 1024 {
+        return .None
+    }
+    for _ in 0..pcount.to_u64() {
+        let _p = r.var_i32()?
+    }
+    java_skip_network_nbt(mut r)
+}
+
+fn read_chat_bound_sender(mut r: R) -> Option<str> {
+    let holder_id = r.var_i32()?
+    if holder_id < 0 {
+        return .None
+    }
+    if holder_id == 0 {
+        skip_chat_decoration(mut r)?
+        skip_chat_decoration(mut r)?
+    }
+    let sender = java_read_text_component(mut r)?
+    if r.bool()? {
+        let _target = java_read_text_component(mut r)?
+    }
+    .Some(sender)
+}
+
+pub fn decode_disguised_chat(body: [u8]) -> Option<(str, str)> {
+    let r = R.new(body)
+    let message = java_read_text_component(mut r)?
+    let sender = read_chat_bound_sender(mut r)?
+    .Some((sender, message))
+}
+
+pub fn decode_player_chat(body: [u8]) -> Option<(str, str)> {
+    let r = R.new(body)
+    let _global_index = r.var_i32()?
+    r.skip(16u64)? // sender UUID
+    let _index = r.var_i32()?
+    if r.bool()? {
+        r.skip(256u64)? // signature bytes
+    }
+    let plain_body = r.str(256u64)?
+    let _timestamp = r.i64_be()?
+    let _salt = r.i64_be()?
+    let last_seen_count = r.var_i32()?
+    if last_seen_count < 0 || last_seen_count > 20 {
+        return .None
+    }
+    for _ in 0..last_seen_count.to_u64() {
+        let packed_id = r.var_i32()?
+        if packed_id < 0 {
+            return .None
+        }
+        if packed_id == 0 {
+            r.skip(256u64)?
+        }
+    }
+    let message = plain_body
+    if r.bool()? {
+        message = java_read_text_component(mut r)?
+    }
+    let filter_type = r.var_i32()?
+    if filter_type < 0 || filter_type > 2 {
+        return .None
+    }
+    if filter_type == 2 {
+        let longs = r.var_i32()?
+        if longs < 0 || longs > 4096 || (longs.to_u64() * 8u64) > r.remaining() {
+            return .None
+        }
+        r.skip(longs.to_u64() * 8u64)?
+    }
+    let sender = read_chat_bound_sender(mut r)?
+    .Some((sender, message))
+}
+
+pub fn decode_set_health(body: [u8]) -> Option<(f32, i32, f32)> {
+    let r = R.new(body)
+    let health = r.f32_be()?
+    let food = r.var_i32()?
+    let sat = r.f32_be()?
+    .Some((health, food, sat))
+}
+
+pub fn decode_keep_alive(body: [u8]) -> Option<i64> {
+    let r = R.new(body)
+    r.i64_be()
+}
+
+pub fn decode_game_event(body: [u8]) -> Option<(u8, f32)> {
+    let r = R.new(body)
+    let ev = r.u8()?
+    let param = r.f32_be()?
+    .Some((ev, param))
+}
+
+// ---- Serverbound packet builders ----
+
+pub fn build_move_pos_rot(
+    x: f64, y: f64, z: f64, yaw: f32, pitch: f32, on_ground: bool, hcoll: bool,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    out.push_u64_be(std.f64.to_bits(x))
+    out.push_u64_be(std.f64.to_bits(y))
+    out.push_u64_be(std.f64.to_bits(z))
+    out.push_u32_be(std.f32.to_bits(yaw))
+    out.push_u32_be(std.f32.to_bits(pitch))
+    let flags: u8 = 0u8
+    if on_ground { flags |= 1u8 }
+    if hcoll { flags |= 2u8 }
+    out.push_byte(flags)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_player_action(action: i32, x: i32, y: i32, z: i32, direction: u8, sequence: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    xb_proxy_core.write_varint(mut out, action)
+    push_block_pos(mut out, x, y, z)
+    out.push_byte(direction)
+    xb_proxy_core.write_varint(mut out, sequence)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn push_block_pos(mut out: std.bytes.Bytes, x: i32, y: i32, z: i32) {
+    let xv = (x.cast_unsigned() & 0x03FF_FFFFu32).to_u64()
+    let zv = (z.cast_unsigned() & 0x03FF_FFFFu32).to_u64()
+    let yv = (y.cast_unsigned() & 0xFFFu32).to_u64()
+    let packed: u64 = (xv << 38u64) | (zv << 12u64) | yv
+    out.push_u64_be(packed)
+}
+
+pub fn build_player_command(entity_id: i32, action: i32, data: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    xb_proxy_core.write_varint(mut out, entity_id)
+    xb_proxy_core.write_varint(mut out, action)
+    xb_proxy_core.write_varint(mut out, data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_player_input(
+    forward: bool, backward: bool, left: bool, right: bool,
+    jump: bool, shift: bool, sprint: bool,
+) -> Vec<u8> {
+    let f: u8 = 0u8
+    if forward { f |= 1u8 }
+    if backward { f |= 2u8 }
+    if left { f |= 4u8 }
+    if right { f |= 8u8 }
+    if jump { f |= 16u8 }
+    if shift { f |= 32u8 }
+    if sprint { f |= 64u8 }
+    let out: Vec<u8> = Vec.with_capacity(1u64)
+    out.push(f)
+    out
+}
+
+pub fn build_chat(message: str, now_ms: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64 + message.len())
+    xb_proxy_core.write_string(mut out, message)
+    out.push_u64_be(now_ms.cast_unsigned())
+    out.push_u64_be(0u64) // salt
+    out.push_byte(0u8) // no signature
+    xb_proxy_core.write_varint(mut out, 0) // last seen offset
+    for _ in 0..3u64 {
+        out.push_byte(0u8)
+    }
+    out.push_byte(0u8) // checksum
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_chat_command(cmd: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64 + cmd.len())
+    xb_proxy_core.write_string(mut out, cmd)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_attack(entity_id: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    xb_proxy_core.write_varint(mut out, entity_id)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_interact(entity_id: i32, hand: i32, secondary: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    xb_proxy_core.write_varint(mut out, entity_id)
+    xb_proxy_core.write_varint(mut out, hand)
+    // LpVec3 zero encodes as a single 0 byte (no scale/data follows).
+    out.push_byte(0u8)
+    out.push_byte(if secondary { 1u8 } else { 0u8 })
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_use_item_on(
+    x: i32, y: i32, z: i32, face: u8,
+    cx: f32, cy: f32, cz: f32, sequence: i32,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    xb_proxy_core.write_varint(mut out, 0) // hand main
+    push_block_pos(mut out, x, y, z)
+    xb_proxy_core.write_varint(mut out, face.to_i32())
+    out.push_u32_be(std.f32.to_bits(cx))
+    out.push_u32_be(std.f32.to_bits(cy))
+    out.push_u32_be(std.f32.to_bits(cz))
+    out.push_byte(0u8) // inside
+    out.push_byte(0u8) // world border hit
+    xb_proxy_core.write_varint(mut out, sequence)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_use_item(sequence: i32, yaw: f32, pitch: f32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    xb_proxy_core.write_varint(mut out, 0) // hand
+    xb_proxy_core.write_varint(mut out, sequence)
+    out.push_u32_be(std.f32.to_bits(yaw))
+    out.push_u32_be(std.f32.to_bits(pitch))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_player_abilities(flying: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(1u64)
+    out.push(if flying { 2u8 } else { 0u8 })
+    out
+}
+
+pub fn build_container_close(window_id: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    xb_proxy_core.write_varint(mut out, window_id)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_accept_teleportation(
+    teleport_id: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    y_rot: f32,
+    x_rot: f32,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40u64)
+    xb_proxy_core.write_varint(mut out, teleport_id)
+    out.push_u64_be(std.f64.to_bits(x))
+    out.push_u64_be(std.f64.to_bits(y))
+    out.push_u64_be(std.f64.to_bits(z))
+    out.push_u32_be(std.f32.to_bits(y_rot))
+    out.push_u32_be(std.f32.to_bits(x_rot))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_client_command(action: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    xb_proxy_core.write_varint(mut out, action)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_set_carried_item(slot: i16) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4u64)
+    out.push_u16_be(slot.to_u16())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_chunk_batch_received(desired: f32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4u64)
+    out.push_u32_be(std.f32.to_bits(desired))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_keep_alive(id: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    out.push_u64_be(id.cast_unsigned())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- Inventory / equipment / respawn / entity movement decoders ----
+
+@derive(Copy)
+pub struct JavaItemStack {
+    pub item_id: i32
+    pub count: i32
+}
+
+pub fn JavaItemStack.empty() -> JavaItemStack {
+    JavaItemStack { item_id: 0, count: 0 }
+}
+
+fn java_nbt_read_str(mut r: R, max_len: u64) -> Option<str> {
+    let len = r.u16_be()?.to_u64()
+    if len > max_len || len > r.remaining() {
+        return .None
+    }
+    let raw = r.fixed(len)?
+    let s_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match s_opt {
+        .Some(s) => .Some(s),
+        .None => .Some(""),
+    }
+}
+
+fn java_nbt_skip_utf(mut r: R) -> Option<()> {
+    let len = r.u16_be()?.to_u64()
+    if len > r.remaining() {
+        return .None
+    }
+    r.skip(len)
+}
+
+fn java_nbt_skip_payload(mut r: R, tag: u8, depth: u64) -> Option<()> {
+    if depth > 64u64 {
+        return .None
+    }
+    if tag == 0u8 {
+        return .Some(())
+    }
+    if tag == 1u8 {
+        return r.skip(1u64)
+    }
+    if tag == 2u8 {
+        return r.skip(2u64)
+    }
+    if tag == 3u8 || tag == 5u8 {
+        return r.skip(4u64)
+    }
+    if tag == 4u8 || tag == 6u8 {
+        return r.skip(8u64)
+    }
+    if tag == 7u8 || tag == 11u8 || tag == 12u8 {
+        let len = r.i32_be()?
+        if len < 0 {
+            return .None
+        }
+        let n = len.to_u64()
+        let width: u64 = if tag == 7u8 { 1u64 } else if tag == 11u8 { 4u64 } else { 8u64 }
+        if n > 16_777_216u64 / width {
+            return .None
+        }
+        return r.skip(n * width)
+    }
+    if tag == 8u8 {
+        return java_nbt_skip_utf(mut r)
+    }
+    if tag == 9u8 {
+        let elem = r.u8()?
+        let count = r.i32_be()?
+        if count < 0 || count.to_u64() > 65_536u64 {
+            return .None
+        }
+        for _ in 0..count.to_u64() {
+            java_nbt_skip_payload(mut r, elem, depth + 1u64)?
+        }
+        return .Some(())
+    }
+    if tag == 10u8 {
+        loop {
+            let t = r.u8()?
+            if t == 0u8 {
+                break
+            }
+            java_nbt_skip_utf(mut r)?
+            java_nbt_skip_payload(mut r, t, depth + 1u64)?
+        }
+        return .Some(())
+    }
+    .None
+}
+
+/// Skip one rootless Java network NBT tag (`TAG_*` id followed by payload).
+pub fn java_skip_network_nbt(mut r: R) -> Option<()> {
+    let tag = r.u8()?
+    java_nbt_skip_payload(mut r, tag, 0u64)
+}
+
+fn java_nbt_text_payload(mut r: R, tag: u8, depth: u64, mut out: str) -> Option<()> {
+    if depth > 64u64 {
+        return .None
+    }
+    if tag == 8u8 {
+        let s = java_nbt_read_str(mut r, 65_535u64)?
+        if !s.is_empty() {
+            out.push(s)
+        }
+        return .Some(())
+    }
+    if tag == 9u8 {
+        let elem = r.u8()?
+        let count = r.i32_be()?
+        if count < 0 || count.to_u64() > 65_536u64 {
+            return .None
+        }
+        for _ in 0..count.to_u64() {
+            java_nbt_text_payload(mut r, elem, depth + 1u64, mut out)?
+        }
+        return .Some(())
+    }
+    if tag == 10u8 {
+        loop {
+            let t = r.u8()?
+            if t == 0u8 {
+                break
+            }
+            let name = java_nbt_read_str(mut r, 65_535u64)?
+            if t == 8u8 && (name == "text" || name == "translate" || name == "fallback") {
+                let s = java_nbt_read_str(mut r, 65_535u64)?
+                if !s.is_empty() {
+                    out.push(s)
+                }
+            } else if t == 9u8 && name == "extra" {
+                java_nbt_text_payload(mut r, t, depth + 1u64, mut out)?
+            } else {
+                java_nbt_skip_payload(mut r, t, depth + 1u64)?
+            }
+        }
+        return .Some(())
+    }
+    java_nbt_skip_payload(mut r, tag, depth + 1u64)
+}
+
+/// Read one rootless Java network NBT text component into plain display text.
+pub fn java_read_text_component(mut r: R) -> Option<str> {
+    let tag = r.u8()?
+    let out: str = ""
+    java_nbt_text_payload(mut r, tag, 0u64, mut out)?
+    .Some(out)
+}
+
+fn decode_java_potion_effect(mut r: R, depth: u64) -> Option<()> {
+    if depth > 8u64 {
+        return .None
+    }
+    let _amp = r.var_i32()?
+    let _dur = r.var_i32()?
+    let _amb = r.bool()?
+    let _show_p = r.bool()?
+    let _show_i = r.bool()?
+    if r.bool()? {
+        decode_java_potion_effect(mut r, depth + 1u64)?
+    }
+    .Some(())
+}
+
+fn decode_java_potion_contents(mut r: R) -> Option<()> {
+    if r.bool()? {
+        let pid = r.var_i32()?
+        if pid < 0 {
+            return .None
+        }
+    }
+    if r.bool()? {
+        let _ = r.i32_be()?
+    }
+    let ne = r.var_i32()?
+    if ne < 0 || ne > 1024 {
+        return .None
+    }
+    for _ in 0..ne.to_u64() {
+        let eid = r.var_i32()?
+        if eid < 0 {
+            return .None
+        }
+        decode_java_potion_effect(mut r, 0u64)?
+    }
+    if r.bool()? {
+        let _ = r.str(32767u64)?
+    }
+    .Some(())
+}
+
+fn decode_java_firework_explosion(mut r: R) -> Option<()> {
+    let shape = r.var_i32()?
+    if shape < 0 || shape > 4 {
+        return .None
+    }
+    let nc = r.var_i32()?
+    if nc < 0 || nc > 65_536 {
+        return .None
+    }
+    for _ in 0..nc.to_u64() {
+        let _ = r.i32_be()?
+    }
+    let nf = r.var_i32()?
+    if nf < 0 || nf > 65_536 {
+        return .None
+    }
+    for _ in 0..nf.to_u64() {
+        let _ = r.i32_be()?
+    }
+    let _trail = r.bool()?
+    let _twinkle = r.bool()?
+    .Some(())
+}
+
+/// Decode the 1.21.9+ `ResolvableProfile` wire payload (used by item `profile`
+/// components and entity metadata serializer 41).
+pub fn decode_java_resolvable_profile(mut r: R) -> Option<()> {
+    let kind = r.var_i32()?
+    if kind == 1i32 {
+        let _ = r.fixed(16u64)?
+        let _ = r.str(32767u64)?
+    } else if kind == 0i32 {
+        if r.bool()? {
+            let _ = r.str(32767u64)?
+        }
+        if r.bool()? {
+            let _ = r.fixed(16u64)?
+        }
+    } else {
+        return .None
+    }
+    let np = r.var_i32()?
+    if np < 0 || np > 64 {
+        return .None
+    }
+    for _ in 0..np.to_u64() {
+        let _ = r.str(32767u64)?
+        let _ = r.str(32767u64)?
+        if r.bool()? {
+            let _ = r.str(32767u64)?
+        }
+    }
+    if r.bool()? {
+        let _ = r.str(32767u64)?
+    }
+    if r.bool()? {
+        let _ = r.str(32767u64)?
+    }
+    if r.bool()? {
+        let _ = r.str(32767u64)?
+    }
+    if r.bool()? {
+        let _ = r.var_i32()?
+    }
+    .Some(())
+}
+
+fn decode_java_component_payload(mut r: R, cid: i32) -> Option<()> {
+    if cid == 0i32 || cid == 50i32 {
+        return java_skip_network_nbt(mut r)
+    }
+    if cid == 1i32 || cid == 2i32 || cid == 3i32 || cid == 12i32
+        || cid == 19i32 || cid == 42i32 || cid == 47i32 || cid == 49i32
+        || cid == 51i32 || cid == 66i32 {
+        let v = r.var_i32()?
+        if v < 0 {
+            return .None
+        }
+        return .Some(())
+    }
+    if cid == 4i32 || cid == 20i32 || cid == 34i32 {
+        return .Some(())
+    }
+    if cid == 10i32 || cid == 35i32 || cid == 74i32 {
+        let _ = r.str(32767u64)?
+        return .Some(())
+    }
+    if cid == 55i32 {
+        let _ = r.f32_be()?
+        return .Some(())
+    }
+    if cid == 56i32 {
+        let n = r.var_i32()?
+        if n < 0 || n > 256 {
+            return .None
+        }
+        for _ in 0..n.to_u64() {
+            let eid = r.var_i32()?
+            let _dur = r.var_i32()?
+            if eid < 0 {
+                return .None
+            }
+        }
+        return .Some(())
+    }
+    if cid == 59i32 {
+        let mat = r.var_i32()?
+        let pat = r.var_i32()?
+        if mat <= 0 || pat <= 0 {
+            return .None
+        }
+        return .Some(())
+    }
+    if cid == 67i32 {
+        let h = r.var_i32()?
+        if h <= 0 {
+            return .None
+        }
+        return .Some(())
+    }
+    if cid == 16i32 {
+        let n = r.var_i32()?
+        if n < 0 || n > 4096 {
+            return .None
+        }
+        for _ in 0..n.to_u64() {
+            let attr = r.var_i32()?
+            if attr < 0 {
+                return .None
+            }
+            let _id = r.str(32767u64)?
+            let _amount = r.f64_be()?
+            let op = r.var_i32()?
+            let slot = r.var_i32()?
+            if op < 0 || op > 2 || slot < 0 || slot > 10 {
+                return .None
+            }
+            let display = r.var_i32()?
+            if display == 2i32 {
+                java_skip_network_nbt(mut r)?
+            } else if display != 0i32 && display != 1i32 {
+                return .None
+            }
+        }
+        return .Some(())
+    }
+    if cid == 6i32 || cid == 9i32 {
+        return java_skip_network_nbt(mut r)
+    }
+    if cid == 11i32 {
+        let n = r.var_i32()?
+        if n < 0 || n > 256 {
+            return .None
+        }
+        for _ in 0..n.to_u64() {
+            java_skip_network_nbt(mut r)?
+        }
+        return .Some(())
+    }
+    if cid == 13i32 || cid == 46i32 {
+        let n = r.var_i32()?
+        if n < 0 || n > 256 {
+            return .None
+        }
+        for _ in 0..n.to_u64() {
+            let eid = r.var_i32()?
+            let lvl = r.var_i32()?
+            if eid < 0 || lvl <= 0 {
+                return .None
+            }
+        }
+        return .Some(())
+    }
+    if cid == 17i32 {
+        let nf = r.var_i32()?
+        if nf < 0 || nf > 65_536 {
+            return .None
+        }
+        for _ in 0..nf.to_u64() {
+            let _ = r.f32_be()?
+        }
+        let nb = r.var_i32()?
+        if nb < 0 || nb > 65_536 || nb.to_u64() > r.remaining() {
+            return .None
+        }
+        let _ = r.skip(nb.to_u64())?
+        let ns = r.var_i32()?
+        if ns < 0 || ns > 65_536 {
+            return .None
+        }
+        for _ in 0..ns.to_u64() {
+            let _ = r.str(32767u64)?
+        }
+        let nc = r.var_i32()?
+        if nc < 0 || nc > 65_536 {
+            return .None
+        }
+        let bytes = nc.to_u64() * 4u64
+        if bytes > r.remaining() {
+            return .None
+        }
+        let _ = r.skip(bytes)?
+        return .Some(())
+    }
+    if cid == 21i32 {
+        let _ = r.bool()?
+        return .Some(())
+    }
+    if cid == 48i32 {
+        let _ = r.i32_be()?
+        return .Some(())
+    }
+    if cid == 54i32 {
+        return decode_java_potion_contents(mut r)
+    }
+    if cid == 57i32 {
+        let n = r.var_i32()?
+        if n < 0 || n > 256 {
+            return .None
+        }
+        for _ in 0..n.to_u64() {
+            let _ = r.str(32767u64)?
+            if r.bool()? {
+                let _ = r.str(32767u64)?
+            }
+        }
+        return .Some(())
+    }
+    if cid == 58i32 {
+        let _ = r.str(32767u64)?
+        if r.bool()? {
+            let _ = r.str(32767u64)?
+        }
+        let _ = r.str(32767u64)?
+        let _ = r.var_i32()?
+        let n = r.var_i32()?
+        if n < 0 || n > 256 {
+            return .None
+        }
+        for _ in 0..n.to_u64() {
+            java_skip_network_nbt(mut r)?
+            if r.bool()? {
+                java_skip_network_nbt(mut r)?
+            }
+        }
+        let _ = r.bool()?
+        return .Some(())
+    }
+    if cid == 61i32 || cid == 63i32 {
+        let _ = r.var_i32()?
+        return java_skip_network_nbt(mut r)
+    }
+    if cid == 70i32 {
+        if r.bool()? {
+            let _ = r.str(32767u64)?
+            let _ = r.i64_be()?
+        }
+        let _ = r.bool()?
+        return .Some(())
+    }
+    if cid == 71i32 {
+        return decode_java_firework_explosion(mut r)
+    }
+    if cid == 72i32 {
+        let _ = r.var_i32()?
+        let n = r.var_i32()?
+        if n < 0 || n > 256 {
+            return .None
+        }
+        for _ in 0..n.to_u64() {
+            decode_java_firework_explosion(mut r)?
+        }
+        return .Some(())
+    }
+    if cid == 73i32 {
+        return decode_java_resolvable_profile(mut r)
+    }
+    if cid == 75i32 {
+        let n = r.var_i32()?
+        if n < 0 || n > 256 {
+            return .None
+        }
+        for _ in 0..n.to_u64() {
+            let h = r.var_i32()?
+            if h == 0i32 {
+                let _ = r.str(32767u64)?
+                let _ = r.str(32767u64)?
+            } else if h < 0i32 {
+                return .None
+            }
+            let _ = r.var_i32()?
+        }
+        return .Some(())
+    }
+    if cid == 76i32 {
+        let _ = r.var_i32()?
+        return .Some(())
+    }
+    if cid == 77i32 {
+        let n = r.var_i32()?
+        if n < 0 || n > 256 {
+            return .None
+        }
+        for _ in 0..n.to_u64() {
+            let _ = r.var_i32()?
+        }
+        return .Some(())
+    }
+    if cid == 79i32 {
+        let n = r.var_i32()?
+        if n < 0 || n > 1024 {
+            return .None
+        }
+        for _ in 0..n.to_u64() {
+            let _ = r.str(32767u64)?
+            let _ = r.str(32767u64)?
+        }
+        return .Some(())
+    }
+    .None
+}
+
+/// Decode one Java 26.4 optional `Slot`, including the real 778 data-component
+/// patch. Unknown added component codecs fail closed instead of guessing lengths.
+pub fn decode_java_slot(mut r: R) -> Option<JavaItemStack> {
+    let count = r.var_i32()?
+    if count <= 0 {
+        return .Some(JavaItemStack.empty())
+    }
+    if count > 99 {
+        return .None
+    }
+    let item_id = r.var_i32()?
+    if item_id <= 0 || item_id > 65_535 {
+        return .None
+    }
+    let added = r.var_i32()?
+    let removed = r.var_i32()?
+    if added < 0 || removed < 0 {
+        return .None
+    }
+    let total = added.to_u64() + removed.to_u64()
+    if total > 256u64 || total > r.remaining() {
+        return .None
+    }
+    for _ in 0..added.to_u64() {
+        let cid = r.var_i32()?
+        if cid < 0 {
+            return .None
+        }
+        decode_java_component_payload(mut r, cid)?
+    }
+    for _ in 0..removed.to_u64() {
+        let cid = r.var_i32()?
+        if cid < 0 || cid > 1023 {
+            return .None
+        }
+    }
+    .Some(JavaItemStack { item_id: item_id, count: count })
+}
+
+pub struct JavaSetContent {
+    pub container_id: i32
+    pub state_id: i32
+    pub items: Vec<JavaItemStack>
+    pub carried: JavaItemStack
+}
+
+pub fn decode_container_set_content(body: [u8]) -> Option<JavaSetContent> {
+    let r = R.new(body)
+    let container_id = r.var_i32()?
+    let state_id = r.var_i32()?
+    let count = r.var_i32()?
+    if count < 0 || count > 128 || count.to_u64() + 1u64 > r.remaining() {
+        return .None
+    }
+    let items: Vec<JavaItemStack> = Vec.with_capacity(count.to_u64())
+    for _ in 0..count.to_u64() {
+        items.push(decode_java_slot(mut r)?)
+    }
+    let carried = decode_java_slot(mut r)?
+    .Some(JavaSetContent {
+        container_id: container_id,
+        state_id: state_id,
+        items: items,
+        carried: carried,
+    })
+}
+
+pub struct JavaSetSlot {
+    pub container_id: i32
+    pub state_id: i32
+    pub slot: i16
+    pub item: JavaItemStack
+}
+
+pub fn decode_container_set_slot(body: [u8]) -> Option<JavaSetSlot> {
+    let r = R.new(body)
+    let container_id = r.var_i32()?
+    let state_id = r.var_i32()?
+    let slot = r.i16_be()?
+    let item = decode_java_slot(mut r)?
+    .Some(JavaSetSlot {
+        container_id: container_id,
+        state_id: state_id,
+        slot: slot,
+        item: item,
+    })
+}
+
+pub fn decode_container_set_data(body: [u8]) -> Option<(i32, i16, i16)> {
+    let r = R.new(body)
+    let container_id = r.var_i32()?
+    let prop = r.i16_be()?
+    let value = r.i16_be()?
+    .Some((container_id, prop, value))
+}
+
+pub fn decode_container_close(body: [u8]) -> Option<i32> {
+    let r = R.new(body)
+    r.var_i32()
+}
+
+pub fn decode_open_screen(body: [u8]) -> Option<(i32, i32)> {
+    let r = R.new(body)
+    let container_id = r.var_i32()?
+    let menu_type = r.var_i32()?
+    let _title = java_read_text_component(mut r)?
+    .Some((container_id, menu_type))
+}
+
+pub fn decode_set_cursor_item(body: [u8]) -> Option<JavaItemStack> {
+    let r = R.new(body)
+    decode_java_slot(mut r)
+}
+
+pub fn decode_set_player_inventory(body: [u8]) -> Option<(i32, JavaItemStack)> {
+    let r = R.new(body)
+    let slot = r.var_i32()?
+    let item = decode_java_slot(mut r)?
+    .Some((slot, item))
+}
+
+pub fn decode_set_held_slot(body: [u8]) -> Option<i32> {
+    let r = R.new(body)
+    r.var_i32()
+}
+
+pub struct JavaEquipment {
+    pub slot: u8
+    pub item: JavaItemStack
+}
+
+pub fn decode_set_equipment(body: [u8]) -> Option<(i32, Vec<JavaEquipment>)> {
+    let r = R.new(body)
+    let entity = r.var_i32()?
+    let out: Vec<JavaEquipment> = Vec.with_capacity(8u64)
+    let done = false
+    while !done {
+        let b = r.u8()?
+        let slot = b & 0x7Fu8
+        if slot > 7u8 {
+            return .None
+        }
+        let item = decode_java_slot(mut r)?
+        out.push(JavaEquipment { slot: slot, item: item })
+        if (b & 0x80u8) == 0u8 {
+            done = true
+        }
+    }
+    .Some((entity, out))
+}
+
+pub struct JavaRespawn {
+    pub dimension_type: i32
+    pub dimension: str
+    pub game_type: i32
+    pub data_to_keep: u8
+}
+
+pub fn decode_respawn_packet(body: [u8]) -> Option<JavaRespawn> {
+    let r = R.new(body)
+    let dimension_type = r.var_i32()?
+    let dimension = r.str(32767u64)?
+    let game_type = r.var_i32()?
+    let _previous = r.var_i32()?
+    let _flat = r.bool()?
+    if r.bool()? {
+        let _death_dim = r.str(32767u64)?
+        let _death_pos = r.u64_be()?
+    }
+    let _portal_cooldown = r.var_i32()?
+    let _sea_level = r.var_i32()?
+    let data_to_keep = r.u8()?
+    .Some(JavaRespawn {
+        dimension_type: dimension_type,
+        dimension: dimension,
+        game_type: game_type,
+        data_to_keep: data_to_keep,
+    })
+}
+
+pub fn decode_hurt_animation(body: [u8]) -> Option<i32> {
+    let r = R.new(body)
+    let entity_id = r.var_i32()?
+    let _yaw = r.f32_be()?
+    .Some(entity_id)
+}
+
+pub fn decode_damage_event_entity(body: [u8]) -> Option<i32> {
+    let r = R.new(body)
+    let entity = r.var_i32()?
+    let _source_type = r.var_i32()?
+    let _cause = r.var_i32()?
+    let _direct = r.var_i32()?
+    if r.bool()? {
+        let _ = r.f64_be()?
+        let _ = r.f64_be()?
+        let _ = r.f64_be()?
+    }
+    .Some(entity)
+}
+
+fn angle_to_degrees(b: u8) -> f32 {
+    b.to_i8().to_f32() * (360.0f32 / 256.0f32)
+}
+
+fn decode_vec_delta_sum(mut r: R, step_count: i32) -> Option<(f32, f32, f32)> {
+    if step_count <= 0 {
+        let xa = r.i16_be()?.to_i32()
+        let ya = r.i16_be()?.to_i32()
+        let za = r.i16_be()?.to_i32()
+        return .Some((xa.to_f32() / 4096.0f32, ya.to_f32() / 4096.0f32, za.to_f32() / 4096.0f32))
+    }
+    if step_count.to_u64() > r.remaining() / 7u64 {
+        return .None
+    }
+    let _start_immediately = r.bool()?
+    let sx: i32 = 0i32
+    let sy: i32 = 0i32
+    let sz: i32 = 0i32
+    for _ in 0..step_count.to_u64() {
+        let _ticks = r.var_i32()?
+        sx += r.i16_be()?.to_i32()
+        sy += r.i16_be()?.to_i32()
+        sz += r.i16_be()?.to_i32()
+    }
+    .Some((sx.to_f32() / 4096.0f32, sy.to_f32() / 4096.0f32, sz.to_f32() / 4096.0f32))
+}
+
+@derive(Copy)
+pub struct JavaMoveEntity {
+    pub entity_id: i32
+    pub dx: f32
+    pub dy: f32
+    pub dz: f32
+    pub yaw: f32
+    pub pitch: f32
+    pub has_rotation: bool
+    pub on_ground: bool
+}
+
+pub fn decode_move_entity_pos(body: [u8]) -> Option<JavaMoveEntity> {
+    let r = R.new(body)
+    let entity_id = r.var_i32()?
+    let props = r.var_i32()?
+    let on_ground = (props & 1) != 0
+    let step_count = (props.cast_unsigned() >> 1u32).cast_signed()
+    let (dx, dy, dz) = decode_vec_delta_sum(mut r, step_count)?
+    .Some(JavaMoveEntity {
+        entity_id: entity_id, dx: dx, dy: dy, dz: dz,
+        yaw: 0.0f32, pitch: 0.0f32, has_rotation: false, on_ground: on_ground,
+    })
+}
+
+pub fn decode_move_entity_pos_rot(body: [u8]) -> Option<JavaMoveEntity> {
+    let r = R.new(body)
+    let entity_id = r.var_i32()?
+    let props = r.var_i32()?
+    let on_ground = (props & 1) != 0
+    let step_count = (props.cast_unsigned() >> 1u32).cast_signed()
+    let (dx, dy, dz) = decode_vec_delta_sum(mut r, step_count)?
+    let yaw = angle_to_degrees(r.u8()?)
+    let pitch = angle_to_degrees(r.u8()?)
+    .Some(JavaMoveEntity {
+        entity_id: entity_id, dx: dx, dy: dy, dz: dz,
+        yaw: yaw, pitch: pitch, has_rotation: true, on_ground: on_ground,
+    })
+}
+
+pub fn decode_move_entity_rot(body: [u8]) -> Option<JavaMoveEntity> {
+    let r = R.new(body)
+    let entity_id = r.var_i32()?
+    let on_ground = r.bool()?
+    let yaw = angle_to_degrees(r.u8()?)
+    let pitch = angle_to_degrees(r.u8()?)
+    .Some(JavaMoveEntity {
+        entity_id: entity_id, dx: 0.0f32, dy: 0.0f32, dz: 0.0f32,
+        yaw: yaw, pitch: pitch, has_rotation: true, on_ground: on_ground,
+    })
+}
+
+pub fn decode_rotate_head(body: [u8]) -> Option<(i32, f32)> {
+    let r = R.new(body)
+    let entity_id = r.var_i32()?
+    let head_yaw = angle_to_degrees(r.u8()?)
+    .Some((entity_id, head_yaw))
+}
+
+@derive(Copy)
+pub struct JavaEntitySync {
+    pub entity_id: i32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub head_yaw: f32
+    pub on_ground: bool
+}
+
+pub fn decode_entity_position_sync(body: [u8]) -> Option<JavaEntitySync> {
+    let r = R.new(body)
+    let entity_id = r.var_i32()?
+    let path_type = r.var_i32()?
+    let x = 0.0f64
+    let y = 0.0f64
+    let z = 0.0f64
+    if path_type == 1 {
+        let count = r.var_i32()?
+        if count < 0 || count.to_u64() > r.remaining() / 25u64 {
+            return .None
+        }
+        for _ in 0..count.to_u64() {
+            x = r.f64_be()?
+            y = r.f64_be()?
+            z = r.f64_be()?
+            let _tick_offset = r.var_i32()?
+        }
+        let _start_immediately = r.bool()?
+    } else {
+        x = r.f64_be()?
+        y = r.f64_be()?
+        z = r.f64_be()?
+    }
+    let yaw = r.f32_be()?
+    let pitch = r.f32_be()?
+    let head_yaw = r.f32_be()?
+    let on_ground = r.bool()?
+    .Some(JavaEntitySync {
+        entity_id: entity_id,
+        x: x, y: y, z: z,
+        yaw: yaw, pitch: pitch, head_yaw: head_yaw, on_ground: on_ground,
+    })
+}
+
+fn lp_unpack(bits: u64) -> f64 {
+    let q = bits & 0x7FFFu64
+    let clamped = if q > 32766u64 { 32766u64 } else { q }
+    clamped.to_f64() * 2.0f64 / 32766.0f64 - 1.0f64
+}
+
+fn read_java_lp_vec3(mut r: R) -> Option<(f64, f64, f64)> {
+    let lowest = r.u8()?.to_u64()
+    if lowest == 0u64 {
+        return .Some((0.0f64, 0.0f64, 0.0f64))
+    }
+    let middle = r.u8()?.to_u64()
+    let highest = r.u32_be()?.to_u64()
+    let packed = (highest << 16u64) | (middle << 8u64) | lowest
+    let scale = lowest & 3u64
+    if (lowest & 4u64) == 4u64 {
+        let extra = r.var_i32()?.cast_unsigned().to_u64()
+        scale |= extra << 2u64
+    }
+    let sf = scale.to_f64()
+    .Some((
+        lp_unpack(packed >> 3u64) * sf,
+        lp_unpack(packed >> 18u64) * sf,
+        lp_unpack(packed >> 33u64) * sf,
+    ))
+}
+
+@derive(Copy)
+pub struct JavaEntityMotion {
+    pub entity_id: i32
+    pub vx: f64
+    pub vy: f64
+    pub vz: f64
+}
+
+pub fn decode_set_entity_motion(body: [u8]) -> Option<JavaEntityMotion> {
+    let r = R.new(body)
+    let entity_id = r.var_i32()?
+    let (vx, vy, vz) = read_java_lp_vec3(mut r)?
+    .Some(JavaEntityMotion { entity_id: entity_id, vx: vx, vy: vy, vz: vz })
+}
+
+@derive(Copy)
+pub struct JavaTeleport {
+    pub entity_id: i32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub relatives: i32
+    pub on_ground: bool
+}
+
+pub fn decode_teleport_entity(body: [u8]) -> Option<JavaTeleport> {
+    let r = R.new(body)
+    let entity_id = r.var_i32()?
+    let x = r.f64_be()?
+    let y = r.f64_be()?
+    let z = r.f64_be()?
+    let _dx = r.f64_be()?
+    let _dy = r.f64_be()?
+    let _dz = r.f64_be()?
+    let yaw = r.f32_be()?
+    let pitch = r.f32_be()?
+    let relatives = r.i32_be()?
+    let on_ground = r.bool()?
+    .Some(JavaTeleport {
+        entity_id: entity_id, x: x, y: y, z: z,
+        yaw: yaw, pitch: pitch, relatives: relatives, on_ground: on_ground,
+    })
+}
+
+// ---- Serverbound inventory builders ----
+
+pub fn build_container_click(
+    container_id: i32,
+    state_id: i32,
+    slot_num: i16,
+    button_num: u8,
+    container_input: i32,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    xb_proxy_core.write_varint(mut out, container_id)
+    xb_proxy_core.write_varint(mut out, state_id)
+    out.push_u16_be(slot_num.to_u16())
+    out.push_byte(button_num)
+    xb_proxy_core.write_varint(mut out, container_input)
+    xb_proxy_core.write_varint(mut out, 0) // changed slots
+    out.push_byte(0u8) // carried item = Empty
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_place_recipe(container_id: i32, recipe: i32, use_max_items: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    xb_proxy_core.write_varint(mut out, container_id)
+    xb_proxy_core.write_varint(mut out, recipe)
+    out.push_byte(if use_max_items { 1u8 } else { 0u8 })
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_container_button_click(container_id: i32, button_id: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    xb_proxy_core.write_varint(mut out, container_id)
+    xb_proxy_core.write_varint(mut out, button_id)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_select_trade(item: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    xb_proxy_core.write_varint(mut out, item)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_set_creative_mode_slot(slot_num: i16, item_id: i32, count: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_u16_be(slot_num.to_u16())
+    if count <= 0 || item_id <= 0 {
+        xb_proxy_core.write_varint(mut out, 0)
+    } else {
+        xb_proxy_core.write_varint(mut out, count)
+        xb_proxy_core.write_varint(mut out, item_id)
+        xb_proxy_core.write_varint(mut out, 0) // added components
+        xb_proxy_core.write_varint(mut out, 0) // removed components
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_rename_item(name: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64 + name.len())
+    xb_proxy_core.write_string(mut out, name)
+    std.bytes.Bytes.into_vec(move out)
+}

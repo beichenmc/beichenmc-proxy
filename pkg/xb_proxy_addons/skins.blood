@@ -1,0 +1,188 @@
+/// Skin texture service: bounded local `skins.json` cache plus Mojang session-server
+/// texture lookup through `xb_ossl.https_get` when enabled.
+namespace xb_proxy_addons
+
+pub struct SkinTexture {
+    pub value: str
+    pub signature: str
+}
+
+pub struct SkinService {
+    pub enabled: bool
+    priv cache: Map<str, SkinTexture>
+    priv negative: Map<str, bool>
+    priv fetch_remote: bool
+}
+
+pub fn SkinService.new(enabled: bool) -> SkinService {
+    SkinService {
+        enabled: enabled,
+        cache: Map.new(),
+        negative: Map.new(),
+        fetch_remote: enabled,
+    }
+}
+
+pub fn SkinService.from_json(enabled: bool, text: str) -> SkinService {
+    let svc = SkinService.new(enabled)
+    if text.len() == 0 || text.len() > 1_048_576 {
+        return svc
+    }
+    let p = std.json.Pull.new(std.bytes.of_str(text).view_of())
+    let _: Option<()> = try {
+        p.enter_object()?
+        loop {
+            let key_opt = p.next_field_key()?
+            let .Some(key) = key_opt else { break }
+            let name = std.text.from_utf8_slice(key) ?? ""
+            let pk = p.peek_kind()?
+            if pk is .Null {
+                p.read_null()?
+                continue
+            }
+            p.enter_object()?
+            let value = ""
+            let signature = ""
+            loop {
+                let fk_opt = p.next_field_key()?
+                let .Some(fk) = fk_opt else { break }
+                let field = std.text.from_utf8_slice(fk) ?? ""
+                if field == "value" {
+                    value = p.read_str()?
+                } else if field == "signature" {
+                    signature = p.read_str()?
+                } else {
+                    p.skip_value()?
+                }
+            }
+            if value.len() > 0 && value.len() <= 32767 && signature.len() <= 32767 && name.len() <= 64 {
+                svc.cache.insert(name, SkinTexture { value: value, signature: signature })
+            }
+        }
+        .Some(())
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    svc
+}
+
+pub fn SkinService.cached(svc: SkinService, username: str) -> Option<SkinTexture> {
+    let key = std.text.ascii_lower_str(username)
+    match svc.cache.lookup(key) {
+        .Some(t) => .Some(SkinTexture { value: t.value.clone(), signature: t.signature.clone() }),
+        .None => .None,
+    }
+}
+
+/// Looks up a texture property. Local cache is checked first; when enabled and not
+/// negatively cached, the Mojang session server is queried via the TLS shim.
+pub fn SkinService.resolve(mut svc: SkinService, username: str, uuid: [u8]) -> Option<SkinTexture> needs { xb_ossl.Ossl } {
+    if !svc.enabled || username.len() == 0 || username.len() > 16 {
+        return .None
+    }
+    let key = std.text.ascii_lower_str(username)
+    if svc.cache.lookup(key) is .Some(t) {
+        return .Some(SkinTexture { value: t.value.clone(), signature: t.signature.clone() })
+    }
+    if (!svc.fetch_remote) || (svc.negative.lookup(key) is .Some(_)) {
+        return .None
+    }
+    if uuid.len() != 16 {
+        return .None
+    }
+    let hex = hex_of(uuid)
+    let path = "/session/minecraft/profile?uuid=$hex&unsigned=false"
+    let body_opt = xb_ossl.https_get("sessionserver.mojang.com", path, 262144)
+    let .Some(body) = body_opt else {
+        if svc.negative.len() > 65536 {
+            svc.negative.clear()
+        }
+        svc.negative.insert(key, true)
+        return .None
+    }
+    let parsed = parse_profile_textures(body.view_of())
+    match parsed {
+        .Some(t) => {
+            svc.cache.insert(key, SkinTexture { value: t.value.clone(), signature: t.signature.clone() })
+            .Some(t)
+        },
+        .None => {
+            if svc.negative.len() > 65536 {
+                svc.negative.clear()
+            }
+            svc.negative.insert(key, true)
+            .None
+        },
+    }
+}
+
+pub fn SkinService.invalidate(mut svc: SkinService, username: str) {
+    let key = std.text.ascii_lower_str(username)
+    let _ = svc.cache.remove(key.clone())
+    let _ = svc.negative.remove(key)
+}
+
+priv const HEX_DIGITS: str = "0123456789abcdef"
+
+pub fn hex_of(bytes: [u8]) -> str {
+    let out = ""
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let hi = (b >> 4) & 15
+        let lo = b & 15
+        out.push_byte(HEX_DIGITS.byte(hi.to_u64()) & 127)
+        out.push_byte(HEX_DIGITS.byte(lo.to_u64()) & 127)
+    }
+    out
+}
+
+/// Extracts the first `"value"`/`"signature"` pair from a session-server profile JSON.
+priv fn parse_profile_textures(bytes: [u8]) -> Option<SkinTexture> {
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return .None }
+    if text.len() > 262144 {
+        return .None
+    }
+    let p = std.json.Pull.new(bytes)
+    let res: Option<SkinTexture> = try {
+        p.enter_object()?
+        let found: Option<SkinTexture> = .None
+        loop {
+            let kopt = p.next_field_key()?
+            let .Some(k) = kopt else { break }
+            let key = std.text.from_utf8_slice(k) ?? ""
+            if key == "properties" {
+                p.enter_array()?
+                loop {
+                    let kind = p.next_elem_kind()?
+                    if kind is .None {
+                        break
+                    }
+                    p.enter_object()?
+                    let val = ""
+                    let sig = ""
+                    loop {
+                        let fkopt = p.next_field_key()?
+                        let .Some(fk) = fkopt else { break }
+                        let field = std.text.from_utf8_slice(fk) ?? ""
+                        if field == "value" {
+                            val = p.read_str()?
+                        } else if field == "signature" {
+                            sig = p.read_str()?
+                        } else {
+                            p.skip_value()?
+                        }
+                    }
+                    if val.len() > 0 && val.len() <= 32767 && sig.len() > 0 && sig.len() <= 32767 && (found is .None) {
+                        found = .Some(SkinTexture { value: val.clone(), signature: sig.clone() })
+                    }
+                }
+            } else {
+                p.skip_value()?
+            }
+        }
+        found
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    res
+}

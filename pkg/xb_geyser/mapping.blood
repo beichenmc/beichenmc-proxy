@@ -1,0 +1,463 @@
+/// Runtime loader for the `BCBM` v1 Bedrock mappings archive
+/// (`<data_dir>/bedrock/mappings.bin.zlib`, zlib-compressed).
+namespace xb_geyser
+
+pub const MAPPINGS_MAGIC: [u8; 4] = [66u8, 67u8, 66u8, 77u8]
+pub const MAPPINGS_FORMAT_VERSION: u32 = 1u32
+pub const MAX_MAPPING_BLOB_BYTES: u64 = 67_108_864u64
+pub const MAX_BLOCK_STATES: u64 = 262_144u64
+pub const MAX_ITEM_ENTRIES: u64 = 32_768u64
+pub const MAX_BIOME_ENTRIES: u64 = 1024u64
+
+pub struct ItemMap {
+    pub network_id: i16
+    pub name: str
+    pub block_runtime_id: i32
+    pub component_based: bool
+}
+
+pub struct ItemReg {
+    pub name: str
+    pub runtime_id: i16
+    pub component_based: bool
+    pub version: i32
+}
+
+pub struct BiomeMap {
+    pub java_name: str
+    pub bedrock_name: str
+    pub id: u32
+}
+
+pub struct Mapping {
+    pub bedrock_protocol: i32
+    pub bedrock_version: str
+    pub java_protocol: i32
+    pub block_states: Vec<u32>
+    pub waterlogged: Vec<bool>
+    pub item_registry: Vec<ItemReg>
+    pub java_items: Vec<ItemMap>
+    pub entities: Vec<str>
+    pub biomes: Vec<BiomeMap>
+    pub sounds: Vec<(str, str)>
+    pub particles: Vec<(str, str)>
+    pub effects: Vec<(str, u32)>
+    pub block_entities: Vec<(str, str)>
+    pub biome_definitions_blob: Vec<u8>
+    pub creative_content_blob: Vec<u8>
+    pub available_actor_identifiers_blob: Vec<u8>
+    pub recipes: Vec<RecipeEntry>
+    pub block_actor_ranges: Vec<BlockActorRange>
+}
+
+@derive(Copy)
+struct MReader {
+    data: [u8]
+    pos: u64
+}
+
+fn MReader.new(data: [u8]) -> MReader {
+    MReader { data: data, pos: 0u64 }
+}
+
+fn MReader.remaining(r: MReader) -> u64 {
+    if r.pos >= r.data.len() { 0u64 } else { r.data.len() - r.pos }
+}
+
+fn MReader.read_u8(mut r: MReader) -> Option<u8> {
+    if r.pos >= r.data.len() {
+        return .None
+    }
+    let v = r.data[r.pos]
+    r.pos += 1u64
+    .Some(v)
+}
+
+fn MReader.read_u16_le(mut r: MReader) -> Option<u16> {
+    let b0 = r.read_u8()?.to_u16()
+    let b1 = r.read_u8()?.to_u16()
+    .Some(b0 | (b1 << 8u16))
+}
+
+fn MReader.read_i16_le(mut r: MReader) -> Option<i16> {
+    .Some(r.read_u16_le()?.to_i16())
+}
+
+fn MReader.read_u32_le(mut r: MReader) -> Option<u32> {
+    let b0 = r.read_u8()?.to_u32()
+    let b1 = r.read_u8()?.to_u32()
+    let b2 = r.read_u8()?.to_u32()
+    let b3 = r.read_u8()?.to_u32()
+    .Some(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+fn MReader.read_i32_le(mut r: MReader) -> Option<i32> {
+    .Some(r.read_u32_le()?.to_i32())
+}
+
+fn MReader.read_str_u16(mut r: MReader) -> Option<str> {
+    let len = r.read_u16_le()?.to_u64()
+    if len > 4096u64 || r.remaining() < len {
+        return .None
+    }
+    let raw = r.data[r.pos..(r.pos + len)]
+    r.pos += len
+    let s_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    s_opt
+}
+
+fn MReader.read_blob_u32(mut r: MReader) -> Option<Vec<u8>> {
+    let len = r.read_u32_le()?.to_u64()
+    if len > 16_777_216u64 || r.remaining() < len {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        out.push(r.data[r.pos + i])
+    }
+    r.pos += len
+    .Some(out)
+}
+
+fn read_file_bounded(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let data_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(data) = data_opt else { return .None }
+    if data.len() == 0u64 || data.len() > 33_554_432u64 {
+        return .None
+    }
+    .Some(data)
+}
+
+fn load_archive(compressed: Vec<u8>, data_dir: str) -> Option<Mapping> needs { std.sys.Fs } {
+    let opts = std.compress.deflate.Options {
+        max_out: MAX_MAPPING_BLOB_BYTES,
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+        size_hint: 0u64,
+    }
+    let raw_opt: Option<Vec<u8>> = try {
+        .Some(std.compress.deflate.inflate_zlib(compressed.view_of(), opts)?)
+    } catch {
+        std.compress.deflate.Error.Malformed {} => .None,
+        std.compress.deflate.Error.Truncated {} => .None,
+        std.compress.deflate.Error.OutputTooLarge {} => .None,
+        std.compress.deflate.Error.ChecksumMismatch {} => .None,
+        std.compress.deflate.Error.BlockLimit {} => .None,
+        std.compress.deflate.Error.UnsupportedDictionary {} => .None,
+    }
+    let .Some(raw) = raw_opt else { return .None }
+    let decoded = decode_archive(raw.view_of())
+    let .Some(m) = decoded else { return .None }
+    let table = load_recipe_entries(m, data_dir)
+    m.recipes = table
+    m.block_actor_ranges = load_block_actor_ranges(data_dir)
+    .Some(m)
+}
+
+fn load_path(path: str, data_dir: str) -> Option<Mapping> needs { std.sys.Fs } {
+    let compressed_opt = read_file_bounded(path)
+    let .Some(compressed) = compressed_opt else { return .None }
+    load_archive(compressed, data_dir)
+}
+
+/// Load the mappings archive for an explicit Bedrock protocol, preferring
+/// `bedrock/mappings_<protocol>.bin.zlib` and falling back to `mappings.bin.zlib`.
+pub fn load_for_protocol(data_dir: str, protocol: u32) -> Option<Mapping> needs { std.sys.Fs } {
+    let base = if data_dir.is_empty() { "." } else { data_dir.clone() }
+    let versioned = "${base}/bedrock/mappings_${protocol}.bin.zlib"
+    let v_opt = load_path(versioned, data_dir)
+    if v_opt is .Some(m) {
+        return .Some(m)
+    }
+    load(data_dir)
+}
+
+/// Load the runtime mappings archive for `data_dir`, checking the canonical
+/// `bedrock/mappings.bin.zlib` path first and the flat fallback second.
+pub fn load(data_dir: str) -> Option<Mapping> needs { std.sys.Fs } {
+    let base = if data_dir.is_empty() { "." } else { data_dir.clone() }
+    let path_a = "${base}/bedrock/mappings.bin.zlib"
+    let path_b = "${base}/mappings.bin.zlib"
+    let file_a = read_file_bounded(path_a)
+    let compressed_opt: Option<Vec<u8>> = match file_a {
+        .Some(v) => .Some(v),
+        .None => read_file_bounded(path_b),
+    }
+    let .Some(compressed) = compressed_opt else { return .None }
+    load_archive(compressed, data_dir)
+}
+
+pub fn decode_archive(raw: [u8]) -> Option<Mapping> {
+    let r = MReader.new(raw)
+    for i in 0..4u64 {
+        let b = r.read_u8()?
+        if b != MAPPINGS_MAGIC[i] {
+            return .None
+        }
+    }
+    if r.read_u32_le()? != MAPPINGS_FORMAT_VERSION {
+        return .None
+    }
+    let bedrock_protocol = r.read_i32_le()?
+    let bedrock_version = r.read_str_u16()?
+    let java_protocol = r.read_i32_le()?
+
+    let block_count = r.read_u32_le()?.to_u64()
+    if block_count > MAX_BLOCK_STATES {
+        return .None
+    }
+    let block_states: Vec<u32> = Vec.with_capacity(block_count)
+    let waterlogged: Vec<bool> = Vec.with_capacity(block_count)
+    for _ in 0..block_count {
+        let rid = r.read_u32_le()?
+        let flags = r.read_u8()?
+        block_states.push(rid)
+        waterlogged.push((flags & 1u8) != 0u8)
+    }
+
+    let item_count = r.read_u32_le()?.to_u64()
+    if item_count > MAX_ITEM_ENTRIES {
+        return .None
+    }
+    let java_items: Vec<ItemMap> = Vec.with_capacity(item_count)
+    for _ in 0..item_count {
+        let network_id = r.read_i16_le()?
+        let block_runtime_id = r.read_i32_le()?
+        let component_based = r.read_u8()? != 0u8
+        let name = r.read_str_u16()?
+        java_items.push(ItemMap {
+            network_id: network_id,
+            name: name,
+            block_runtime_id: block_runtime_id,
+            component_based: component_based,
+        })
+    }
+
+    let reg_count = r.read_u32_le()?.to_u64()
+    if reg_count > MAX_ITEM_ENTRIES {
+        return .None
+    }
+    let item_registry: Vec<ItemReg> = Vec.with_capacity(reg_count)
+    let seen: Map<str, bool> = Map.new()
+    for _ in 0..reg_count {
+        let name = r.read_str_u16()?
+        let runtime_id = r.read_i16_le()?
+        let component_based = r.read_u8()? != 0u8
+        let version = r.read_i32_le()?
+        if !seen.contains(name) {
+            seen.insert(name.clone(), true)
+            item_registry.push(ItemReg {
+                name: name,
+                runtime_id: runtime_id,
+                component_based: component_based,
+                version: version,
+            })
+        }
+    }
+
+    let entity_count = r.read_u32_le()?.to_u64()
+    if entity_count > 4096u64 {
+        return .None
+    }
+    let entities: Vec<str> = Vec.with_capacity(entity_count)
+    for _ in 0..entity_count {
+        entities.push(r.read_str_u16()?)
+    }
+
+    let biome_count = r.read_u32_le()?.to_u64()
+    if biome_count > MAX_BIOME_ENTRIES {
+        return .None
+    }
+    let biomes: Vec<BiomeMap> = Vec.with_capacity(biome_count)
+    for _ in 0..biome_count {
+        let j = r.read_str_u16()?
+        let b = r.read_str_u16()?
+        let id = r.read_u32_le()?
+        biomes.push(BiomeMap { java_name: j, bedrock_name: b, id: id })
+    }
+
+    let sound_count = r.read_u32_le()?.to_u64()
+    if sound_count > 4096u64 {
+        return .None
+    }
+    let sounds: Vec<(str, str)> = Vec.with_capacity(sound_count)
+    for _ in 0..sound_count {
+        let k = r.read_str_u16()?
+        let v = r.read_str_u16()?
+        sounds.push((k, v))
+    }
+
+    let particle_count = r.read_u32_le()?.to_u64()
+    if particle_count > 4096u64 {
+        return .None
+    }
+    let particles: Vec<(str, str)> = Vec.with_capacity(particle_count)
+    for _ in 0..particle_count {
+        let k = r.read_str_u16()?
+        let v = r.read_str_u16()?
+        particles.push((k, v))
+    }
+
+    let effect_count = r.read_u32_le()?.to_u64()
+    if effect_count > 512u64 {
+        return .None
+    }
+    let effects: Vec<(str, u32)> = Vec.with_capacity(effect_count)
+    for _ in 0..effect_count {
+        let k = r.read_str_u16()?
+        let v = r.read_u32_le()?
+        effects.push((k, v))
+    }
+
+    let be_count = r.read_u32_le()?.to_u64()
+    if be_count > 512u64 {
+        return .None
+    }
+    let block_entities: Vec<(str, str)> = Vec.with_capacity(be_count)
+    for _ in 0..be_count {
+        let k = r.read_str_u16()?
+        let v = r.read_str_u16()?
+        block_entities.push((k, v))
+    }
+
+    let biome_definitions_blob = r.read_blob_u32()?
+    let creative_content_blob = r.read_blob_u32()?
+    let available_actor_identifiers_blob = r.read_blob_u32()?
+
+    .Some(Mapping {
+        bedrock_protocol: bedrock_protocol,
+        bedrock_version: bedrock_version,
+        java_protocol: java_protocol,
+        block_states: block_states,
+        waterlogged: waterlogged,
+        item_registry: item_registry,
+        java_items: java_items,
+        entities: entities,
+        biomes: biomes,
+        sounds: sounds,
+        particles: particles,
+        effects: effects,
+        block_entities: block_entities,
+        biome_definitions_blob: biome_definitions_blob,
+        creative_content_blob: creative_content_blob,
+        available_actor_identifiers_blob: available_actor_identifiers_blob,
+        recipes: Vec.new(),
+        block_actor_ranges: Vec.new(),
+    })
+}
+
+@overflow(wrap)
+fn fnv1a_32(data: [u8]) -> u32 {
+    let h: u32 = 0x811c9dc5u32
+    for i in 0..data.len() {
+        h = (h ^ data[i].to_u32()) * 0x01000193u32
+    }
+    h
+}
+
+fn push_disk_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u16_le(s.len().to_u16())
+    out.push_str(s)
+}
+
+/// Bedrock FNV-1a runtime ID of `minecraft:water` with `liquid_depth = 0`.
+pub fn water_runtime_id() -> u32 {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_byte(10u8) // root compound
+    b.push_u16_le(0u16)
+    b.push_byte(8u8)
+    push_disk_str(mut b, "name")
+    push_disk_str(mut b, "minecraft:water")
+    b.push_byte(10u8)
+    push_disk_str(mut b, "states")
+    b.push_byte(3u8)
+    push_disk_str(mut b, "liquid_depth")
+    b.push_u32_le(0u32)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    fnv1a_32(b.view_of())
+}
+
+pub fn Mapping.block_runtime_id(m: Mapping, java_state: u64) -> Option<u32> {
+    if java_state < m.block_states.len() {
+        return .Some(m.block_states[java_state])
+    }
+    .None
+}
+
+pub fn Mapping.is_waterlogged(m: Mapping, java_state: u64) -> Option<bool> {
+    if java_state < m.waterlogged.len() {
+        return .Some(m.waterlogged[java_state])
+    }
+    .None
+}
+
+pub fn Mapping.item_by_network_id(m: Mapping, net_id: i32) -> Option<ItemMap> {
+    for i in 0..m.java_items.len() {
+        let it = m.java_items[i]
+        if it.network_id.to_i32() == net_id {
+            return .Some(ItemMap {
+                network_id: it.network_id,
+                name: it.name.clone(),
+                block_runtime_id: it.block_runtime_id,
+                component_based: it.component_based,
+            })
+        }
+    }
+    .None
+}
+
+pub fn Mapping.item_reg_by_name(m: Mapping, name: str) -> Option<ItemReg> {
+    for i in 0..m.item_registry.len() {
+        let it = m.item_registry[i]
+        if it.name == name {
+            return .Some(ItemReg {
+                name: it.name.clone(),
+                runtime_id: it.runtime_id,
+                component_based: it.component_based,
+                version: it.version,
+            })
+        }
+    }
+    .None
+}
+
+pub fn Mapping.entity_name(m: Mapping, java_entity_type: u64) -> Option<str> {
+    if java_entity_type < m.entities.len() {
+        return .Some(m.entities[java_entity_type].clone())
+    }
+    .None
+}
+
+pub fn Mapping.biome_id(m: Mapping, java_biome_id: u64) -> Option<u32> {
+    if java_biome_id < m.biomes.len() {
+        let b = m.biomes[java_biome_id]
+        return .Some(b.id)
+    }
+    .None
+}
+
+pub fn Mapping.block_entity_name(m: Mapping, java_name: str) -> Option<str> {
+    for i in 0..m.block_entities.len() {
+        let pair = m.block_entities[i]
+        if pair.0 == java_name {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// Lookup Java `minecraft:mob_effect` protocol ID -> Bedrock effect ID (1-based fallback).
+pub fn Mapping.effect_id(m: Mapping, java_effect_id: i32) -> i32 {
+    if java_effect_id >= 0 && java_effect_id.to_u64() < m.effects.len() {
+        return m.effects[java_effect_id.to_u64()].1.to_i32()
+    }
+    java_effect_id + 1
+}

@@ -1,0 +1,1569 @@
+/// Translate Bedrock stack requests and publish the inventory state confirmed by Java.
+namespace xb_geyser
+
+fn Session.alloc_stack_id(mut s: Session) -> i32 {
+    let id = s.next_stack_id
+    if s.next_stack_id >= 2_000_000_000i32 {
+        s.next_stack_id = 1
+    } else {
+        s.next_stack_id += 1
+    }
+    id
+}
+
+fn same_item_stack(a: xb_bedrock_proto.ItemStack, b: xb_bedrock_proto.ItemStack) -> bool {
+    if a.network_id != b.network_id || a.count != b.count
+        || a.metadata != b.metadata || a.block_runtime_id != b.block_runtime_id {
+        return false
+    }
+    let n = a.extra_data.len()
+    if n != b.extra_data.len() {
+        return false
+    }
+    for i in 0..n {
+        if a.extra_data[i] != b.extra_data[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn state_id_advanced(prev: i32, next: i32) -> bool {
+    if prev < 0i32 {
+        return next >= 0i32
+    }
+    if next == prev { return false }
+    let delta = next - prev
+    if delta > 0i32 {
+        return delta <= 16384i32
+    }
+    let wrapped = delta + 32768i32
+    wrapped > 0i32 && wrapped <= 16384i32
+}
+
+/// Preserve the stack network ID the client already knows when Java re-sends an
+/// unchanged stack (open containers are refreshed every tick); allocate a fresh
+/// ID only when the stack contents actually change.
+fn Session.merge_stack_snid(
+    mut s: Session,
+    old: xb_bedrock_proto.ItemStack,
+    move fresh: xb_bedrock_proto.ItemStack,
+) -> xb_bedrock_proto.ItemStack {
+    if fresh.network_id == 0 {
+        return fresh
+    }
+    if old.network_id != 0 && old.stack_network_id != 0 && same_item_stack(old, fresh) {
+        fresh.stack_network_id = old.stack_network_id
+        return fresh
+    }
+    fresh.stack_network_id = s.alloc_stack_id()
+    fresh
+}
+
+fn java_menu_type_to_bedrock(menu_type: i32) -> u8 {
+    if menu_type >= 0 && menu_type <= 5 { return 0u8 }
+    if menu_type == 6 { return 6u8 }
+    if menu_type == 7 { return 36u8 }
+    if menu_type == 8 || menu_type == 21 { return 0u8 }
+    if menu_type == 9 { return 5u8 }
+    if menu_type == 10 { return 13u8 }
+    if menu_type == 11 { return 27u8 }
+    if menu_type == 12 { return 4u8 }
+    if menu_type == 13 { return 1u8 }
+    if menu_type == 14 { return 3u8 }
+    if menu_type == 15 { return 2u8 }
+    if menu_type == 16 { return 26u8 }
+    if menu_type == 17 { return 8u8 }
+    if menu_type == 18 { return 25u8 }
+    if menu_type == 19 { return 24u8 }
+    if menu_type == 20 { return 15u8 }
+    if menu_type == 22 { return 33u8 }
+    if menu_type == 23 { return 28u8 }
+    if menu_type == 24 { return 30u8 }
+    if menu_type == 25 { return 29u8 }
+    0u8
+}
+
+fn java_menu_local_count(menu_type: i32) -> u32 {
+    if menu_type == 0 { return 9u32 }
+    if menu_type == 1 { return 18u32 }
+    if menu_type == 2 || menu_type == 21 { return 27u32 }
+    if menu_type == 3 { return 36u32 }
+    if menu_type == 4 { return 45u32 }
+    if menu_type == 5 { return 54u32 }
+    if menu_type == 6 || menu_type == 7 { return 9u32 }
+    if menu_type == 9 || menu_type == 11 || menu_type == 15 || menu_type == 16 || menu_type == 20 || menu_type == 23 || menu_type == 24 { return 3u32 }
+    if menu_type == 8 || menu_type == 10 || menu_type == 18 { return 1u32 }
+    if menu_type == 12 || menu_type == 17 { return 5u32 }
+    if menu_type == 13 { return 10u32 }
+    if menu_type == 14 || menu_type == 25 { return 2u32 }
+    if menu_type == 19 || menu_type == 22 { return 4u32 }
+    0u32
+}
+
+fn java_gamemode_to_bedrock(gm: i32) -> i32 {
+    if gm == 0 { return 0 }
+    if gm == 1 { return 1 }
+    if gm == 2 { return 2 }
+    if gm == 3 { return 6 }
+    0
+}
+
+fn is_ui_workstation_container(ctype: u8) -> bool {
+    ctype == 1u8 || ctype == 3u8 || ctype == 5u8 || ctype == 13u8 || ctype == 15u8
+        || ctype == 24u8 || ctype == 25u8 || ctype == 26u8 || ctype == 29u8
+        || ctype == 30u8 || ctype == 33u8
+}
+
+fn Session.map_bedrock_slot(s: Session, info: StackSlot) -> Option<(i32, i16)> {
+    let kind_opt = container_kind(s.protocol, info.container_id)
+    let .Some(kind) = kind_opt else { return .None }
+    let slot = info.slot.to_u64()
+    if s.has_open_container {
+        let cid = s.open_container_id.to_i32()
+        let local = s.open_container_local_count.to_u64()
+        if kind == CE_HOTBAR && slot < 9u64 {
+            return .Some((cid, (local + 27u64 + slot).to_i16()))
+        }
+        if kind == CE_INVENTORY && slot >= 9u64 && slot < 36u64 {
+            return .Some((cid, (local + slot - 9u64).to_i16()))
+        }
+        if kind == CE_HOTBAR_AND_INVENTORY {
+            if slot < 9u64 {
+                return .Some((cid, (local + 27u64 + slot).to_i16()))
+            }
+            if slot < 36u64 {
+                return .Some((cid, (local + slot - 9u64).to_i16()))
+            }
+        }
+        if (kind == CE_CONTAINER || kind == CE_SHULKER || kind == CE_BARREL || kind == CE_CRAFTER) && slot < local {
+            return .Some((cid, slot.to_i16()))
+        }
+        if kind == CE_CRAFTING_INPUT && slot >= 32u64 && slot <= 40u64 {
+            return .Some((cid, (slot - 31u64).to_i16()))
+        }
+        if kind == CE_CRAFTING_OUTPUT || kind == CE_CREATED_OUTPUT {
+            return .Some((cid, 0i16))
+        }
+        if kind == CE_ANVIL_INPUT { return .Some((cid, 0i16)) }
+        if kind == CE_ANVIL_MATERIAL { return .Some((cid, 1i16)) }
+        if kind == CE_ANVIL_RESULT { return .Some((cid, 2i16)) }
+        if kind == CE_SMITHING_TEMPLATE { return .Some((cid, 0i16)) }
+        if kind == CE_SMITHING_INPUT { return .Some((cid, 1i16)) }
+        if kind == CE_SMITHING_MATERIAL { return .Some((cid, 2i16)) }
+        if kind == CE_SMITHING_RESULT { return .Some((cid, 3i16)) }
+        if kind == CE_BEACON { return .Some((cid, 0i16)) }
+        if kind == CE_BREWING_INPUT { return .Some((cid, 3i16)) }
+        if kind == CE_BREWING_RESULT && slot < 3u64 { return .Some((cid, slot.to_i16())) }
+        if kind == CE_BREWING_FUEL { return .Some((cid, 4i16)) }
+        if kind == CE_ENCHANTING_INPUT { return .Some((cid, 0i16)) }
+        if kind == CE_ENCHANTING_MATERIAL { return .Some((cid, 1i16)) }
+        if kind == CE_FURNACE_INGREDIENT || kind == CE_BLAST_FURNACE_INGREDIENT || kind == CE_SMOKER_INGREDIENT { return .Some((cid, 0i16)) }
+        if kind == CE_FURNACE_FUEL { return .Some((cid, 1i16)) }
+        if kind == CE_FURNACE_RESULT { return .Some((cid, 2i16)) }
+        if kind == CE_TRADE1 || kind == CE_TRADE2_1 { return .Some((cid, 0i16)) }
+        if kind == CE_TRADE2 || kind == CE_TRADE2_2 { return .Some((cid, 1i16)) }
+        if kind == CE_TRADE_RESULT || kind == CE_TRADE2_RESULT { return .Some((cid, 2i16)) }
+        if kind == CE_LOOM_INPUT { return .Some((cid, 0i16)) }
+        if kind == CE_LOOM_DYE { return .Some((cid, 1i16)) }
+        if kind == CE_LOOM_MATERIAL { return .Some((cid, 2i16)) }
+        if kind == CE_LOOM_RESULT { return .Some((cid, 3i16)) }
+        if kind == CE_GRINDSTONE_INPUT { return .Some((cid, 0i16)) }
+        if kind == CE_GRINDSTONE_ADDITIONAL { return .Some((cid, 1i16)) }
+        if kind == CE_GRINDSTONE_RESULT { return .Some((cid, 2i16)) }
+        if kind == CE_STONECUTTER_INPUT { return .Some((cid, 0i16)) }
+        if kind == CE_STONECUTTER_RESULT { return .Some((cid, 1i16)) }
+        if kind == CE_CARTOGRAPHY_INPUT { return .Some((cid, 0i16)) }
+        if kind == CE_CARTOGRAPHY_ADDITIONAL { return .Some((cid, 1i16)) }
+        if kind == CE_CARTOGRAPHY_RESULT { return .Some((cid, 2i16)) }
+    }
+    if kind == CE_HOTBAR && slot < 9u64 {
+        return .Some((0, (36u64 + slot).to_i16()))
+    }
+    if kind == CE_INVENTORY && slot >= 9u64 && slot < 36u64 {
+        return .Some((0, slot.to_i16()))
+    }
+    if kind == CE_HOTBAR_AND_INVENTORY {
+        if slot < 9u64 {
+            return .Some((0, (36u64 + slot).to_i16()))
+        }
+        if slot < 36u64 {
+            return .Some((0, slot.to_i16()))
+        }
+    }
+    if kind == CE_ARMOR && slot < 4u64 {
+        return .Some((0, (5u64 + slot).to_i16()))
+    }
+    if kind == CE_OFFHAND {
+        return .Some((0, 45i16))
+    }
+    if kind == CE_CRAFTING_INPUT && slot >= 28u64 && slot < 32u64 {
+        return .Some((0, (slot - 27u64).to_i16()))
+    }
+    if kind == CE_CRAFTING_OUTPUT || kind == CE_CREATED_OUTPUT {
+        return .Some((0i32, 0i16))
+    }
+    .None
+}
+
+fn Session.java_slot_item(s: Session, cid: i32, slot: i16) -> xb_bedrock_proto.ItemStack {
+    let idx = slot.to_i32()
+    if cid == 0 {
+        if idx >= 0 && idx < 46 {
+            return s.player_items[idx.to_u64()].clone()
+        }
+        return xb_bedrock_proto.ItemStack.air()
+    }
+    if s.has_open_container && cid == s.open_container_id.to_i32() {
+        let local = s.open_container_local_count.to_i32()
+        if idx >= 0 && idx < local {
+            if idx.to_u64() < s.open_items.len() {
+                return s.open_items[idx.to_u64()].clone()
+            }
+            return xb_bedrock_proto.ItemStack.air()
+        }
+        if idx >= local && idx < local + 27 {
+            let p = 9 + (idx - local)
+            if p >= 0 && p < 46 {
+                return s.player_items[p.to_u64()].clone()
+            }
+        }
+        if idx >= local + 27 && idx < local + 36 {
+            let p = 36 + (idx - local - 27)
+            if p >= 0 && p < 46 {
+                return s.player_items[p.to_u64()].clone()
+            }
+        }
+    }
+    xb_bedrock_proto.ItemStack.air()
+}
+
+fn Session.crafting_grid_size(s: Session) -> u8 {
+    if s.has_open_container {
+        if s.open_container_type == 1u8 { return 3u8 }
+        return 0u8
+    }
+    2u8
+}
+
+fn Session.consume_action_valid(s: Session, a: StackAction, grid: u8, allow_inventory: bool) -> bool {
+    if grid != 2u8 && grid != 3u8 { return false }
+    if a.count == 0u8 { return false }
+    let kind_opt = container_kind(s.protocol, a.source.container_id)
+    let .Some(kind) = kind_opt else { return false }
+    let mapped_opt = s.map_bedrock_slot(a.source)
+    let .Some(mapped) = mapped_opt else { return false }
+    if kind == CE_CRAFTING_INPUT {
+        let max_slot = grid.to_i32() * grid.to_i32()
+        if mapped.1.to_i32() < 1 || mapped.1.to_i32() > max_slot { return false }
+    } else if allow_inventory {
+        if kind != CE_HOTBAR && kind != CE_INVENTORY && kind != CE_HOTBAR_AND_INVENTORY {
+            return false
+        }
+    } else {
+        return false
+    }
+    let item = s.java_slot_item(mapped.0, mapped.1)
+    if item.count.to_u32() < a.count.to_u32() { return false }
+    true
+}
+
+fn Session.request_has_valid_consume(s: Session, req: StackRequest, grid: u8, allow_inventory: bool) -> bool {
+    for i in 0..req.actions.len() {
+        let a = req.actions[i]
+        if a.action_type == 5u8 && s.consume_action_valid(a, grid, allow_inventory) {
+            return true
+        }
+    }
+    false
+}
+
+fn is_result_container_kind(kind: u8) -> bool {
+    kind == CE_CREATED_OUTPUT || kind == CE_CRAFTING_OUTPUT
+        || kind == CE_ANVIL_RESULT || kind == CE_SMITHING_RESULT
+        || kind == CE_GRINDSTONE_RESULT || kind == CE_STONECUTTER_RESULT
+        || kind == CE_CARTOGRAPHY_RESULT || kind == CE_LOOM_RESULT
+        || kind == CE_TRADE_RESULT || kind == CE_TRADE2_RESULT
+}
+
+fn request_has_action(req: StackRequest, action_type: u8) -> bool {
+    for i in 0..req.actions.len() {
+        if req.actions[i].action_type == action_type {
+            return true
+        }
+    }
+    false
+}
+
+fn Session.validate_request_slot(s: Session, slot: StackSlot) -> bool {
+    let kind_opt = container_kind(s.protocol, slot.container_id)
+    let .Some(kind) = kind_opt else { return false }
+    if kind == CE_CURSOR { return true }
+    let mapped_opt = s.map_bedrock_slot(slot)
+    let .Some(mapped) = mapped_opt else { return false }
+    if is_result_container_kind(kind) { return true }
+    let item = s.java_slot_item(mapped.0, mapped.1)
+    slot.stack_network_id == item.stack_network_id
+}
+
+fn Session.slot_available_count(s: Session, slot: StackSlot) -> u32 {
+    let kind_opt = container_kind(s.protocol, slot.container_id)
+    let .Some(kind) = kind_opt else { return 0u32 }
+    if kind == CE_CURSOR { return s.cursor_item.count.to_u32() }
+    let mapped_opt = s.map_bedrock_slot(slot)
+    let .Some(mapped) = mapped_opt else { return 0u32 }
+    let item = s.java_slot_item(mapped.0, mapped.1)
+    item.count.to_u32()
+}
+
+fn Session.slot_item_for(s: Session, slot: StackSlot) -> xb_bedrock_proto.ItemStack {
+    let kind_opt = container_kind(s.protocol, slot.container_id)
+    match kind_opt {
+        .Some(kind) => {
+            if kind == CE_CURSOR {
+                return s.cursor_item.clone()
+            }
+        },
+        .None => {},
+    }
+    let mapped_opt = s.map_bedrock_slot(slot)
+    match mapped_opt {
+        .Some(mapped) => s.java_slot_item(mapped.0, mapped.1),
+        .None => xb_bedrock_proto.ItemStack.air(),
+    }
+}
+
+fn Session.response_for_slot(s: Session, slot: StackSlot) -> ResponseSlot {
+    let item = s.slot_item_for(slot)
+    let count = if item.count > 255u16 { 255u8 } else { item.count.to_u8() }
+    ResponseSlot {
+        container_id: slot.container_id,
+        slot: slot.slot,
+        hotbar_slot: slot.slot,
+        count: count,
+        stack_network_id: item.stack_network_id,
+    }
+}
+
+fn Session.send_player_inventory_sync(mut s: Session, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    let inv36: Vec<xb_bedrock_proto.ItemStack> = Vec.with_capacity(36u64)
+    for i in 36..45u64 {
+        inv36.push(s.player_items[i].clone())
+    }
+    for i in 9..36u64 {
+        inv36.push(s.player_items[i].clone())
+    }
+    s.send_full(xb_bedrock_proto.inventory_content(s.protocol, 0u32, inv36), mut out)
+    let armor: Vec<xb_bedrock_proto.ItemStack> = Vec.with_capacity(4u64)
+    for i in 5..9u64 {
+        armor.push(s.player_items[i].clone())
+    }
+    s.send_full(xb_bedrock_proto.inventory_content(s.protocol, 120u32, armor), mut out)
+    let off: Vec<xb_bedrock_proto.ItemStack> = Vec.with_capacity(1u64)
+    off.push(s.player_items[45].clone())
+    s.send_full(xb_bedrock_proto.inventory_content(s.protocol, 119u32, off), mut out)
+    s.send_full(xb_bedrock_proto.inventory_slot(s.protocol, 124u32, 0u32, s.cursor_item.clone()), mut out)
+}
+
+fn Session.send_open_container_sync(mut s: Session, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    if !s.has_open_container {
+        return
+    }
+    let ctype = s.open_container_type
+    if is_ui_workstation_container(ctype) {
+        return
+    }
+    let local = s.open_container_local_count.to_u64()
+    if local == 0u64 {
+        return
+    }
+    let items: Vec<xb_bedrock_proto.ItemStack> = Vec.with_capacity(local)
+    if ctype == 4u8 && local >= 5u64 {
+        // BrewingStand: Java [0..2=bottles, 3=ing, 4=fuel] -> Bedrock [0=ing, 1..3=bottles, 4=fuel].
+        let idxs: [u64; 5] = [3u64, 0u64, 1u64, 2u64, 4u64]
+        for i in 0..5u64 {
+            let idx = idxs[i]
+            if idx < s.open_items.len() {
+                items.push(s.open_items[idx].clone())
+            } else {
+                items.push(xb_bedrock_proto.ItemStack.air())
+            }
+        }
+    } else {
+        for i in 0..local {
+            if i < s.open_items.len() {
+                items.push(s.open_items[i].clone())
+            } else {
+                items.push(xb_bedrock_proto.ItemStack.air())
+            }
+        }
+        if ctype == 0u8 && local < 27u64 {
+            for _ in local..27u64 {
+                items.push(xb_bedrock_proto.ItemStack.air())
+            }
+        } else if ctype == 0u8 && local > 27u64 && local < 54u64 {
+            for _ in local..54u64 {
+                items.push(xb_bedrock_proto.ItemStack.air())
+            }
+        }
+    }
+    s.send_full(
+        xb_bedrock_proto.inventory_content(s.protocol, s.open_container_id.to_u32(), items),
+        mut out,
+    )
+}
+
+fn Session.send_resync(mut s: Session, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    s.send_player_inventory_sync(mut out)
+    s.send_open_container_sync(mut out)
+}
+
+fn Session.send_slot_resync(mut s: Session, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    s.send_full(
+        xb_bedrock_proto.inventory_slot(s.protocol, 124u32, 0u32, s.cursor_item.clone()),
+        mut out,
+    )
+    for i in 0..9u64 {
+        s.send_full(
+            xb_bedrock_proto.inventory_slot(s.protocol, 0u32, i.to_u32(), s.player_items[36u64 + i].clone()),
+            mut out,
+        )
+    }
+    for i in 9..36u64 {
+        s.send_full(
+            xb_bedrock_proto.inventory_slot(s.protocol, 0u32, i.to_u32(), s.player_items[i].clone()),
+            mut out,
+        )
+    }
+    s.send_full(
+        xb_bedrock_proto.inventory_slot(s.protocol, 119u32, 0u32, s.player_items[45].clone()),
+        mut out,
+    )
+    if s.has_open_container {
+        let local = s.open_container_local_count.to_u64()
+        let lim = if local < s.open_items.len() { local } else { s.open_items.len() }
+        for i in 0..lim {
+            s.send_full(
+                xb_bedrock_proto.inventory_slot(
+                    s.protocol, s.open_container_id.to_u32(), i.to_u32(), s.open_items[i].clone(),
+                ),
+                mut out,
+            )
+        }
+    }
+}
+
+fn Session.send_stack_response(
+    mut s: Session,
+    status: u8,
+    request_id: i32,
+    groups: Vec<ResponseContainer>,
+    mut out: Vec<Vec<u8>>,
+) needs { xb_ossl.Ossl } {
+    let pkt = item_stack_response_packet_groups(s.protocol, status, request_id, groups)
+    s.send_full(pkt, mut out)
+}
+
+fn Session.reject_stack_request(mut s: Session, request_id: i32, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    let groups: Vec<ResponseContainer> = Vec.new()
+    s.send_stack_response(1u8, request_id, groups, mut out)
+    s.send_slot_resync(mut out)
+}
+
+fn Session.reject_pending_requests(mut s: Session, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    if s.pending_requests.is_empty() {
+        return
+    }
+    let pend = std.mem.take(mut s.pending_requests)
+    for i in 0..pend.len() {
+        let groups: Vec<ResponseContainer> = Vec.new()
+        s.send_stack_response(1u8, pend[i].request_id, groups, mut out)
+    }
+    s.send_slot_resync(mut out)
+}
+
+fn Session.flush_ready_pending(mut s: Session, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    if s.pending_requests.is_empty() {
+        return
+    }
+    let pend = std.mem.take(mut s.pending_requests)
+    for i in 0..pend.len() {
+        let req = pend[i]
+        if req.remaining_syncs > 0u32 {
+            let kept = PendingStackRequest {
+                request_id: req.request_id,
+                affected: Vec.with_capacity(req.affected.len()),
+                remaining_syncs: req.remaining_syncs,
+                has_craft_result: req.has_craft_result,
+            }
+            for k in 0..req.affected.len() {
+                kept.affected.push(req.affected[k])
+            }
+            s.pending_requests.push(kept)
+            continue
+        }
+        let group_map: Map<u8, Vec<ResponseSlot>> = Map.new()
+        for j in 0..req.affected.len() {
+            let slot = req.affected[j]
+            let resp = s.response_for_slot(slot)
+            let held = group_map.remove(slot.container_id)
+            match held {
+                .Some(v) => {
+                    v.push(resp)
+                    group_map.insert(slot.container_id, move v)
+                },
+                .None => {
+                    let v: Vec<ResponseSlot> = Vec.with_capacity(2u64)
+                    v.push(resp)
+                    group_map.insert(slot.container_id, move v)
+                },
+            }
+        }
+        let keys_view = group_map.keys_view()
+        let keys: Vec<u8> = Vec.with_capacity(keys_view.len())
+        for k in 0..keys_view.len() {
+            keys.push(keys_view[k])
+        }
+        let groups: Vec<ResponseContainer> = Vec.with_capacity(keys.len())
+        for k in 0..keys.len() {
+            let cid = keys[k]
+            let held = group_map.remove(cid)
+            match held {
+                .Some(v) => groups.push(ResponseContainer { container_id: cid, slots: move v }),
+                .None => {},
+            }
+        }
+        s.send_stack_response(0u8, req.request_id, groups, mut out)
+    }
+}
+
+fn Session.confirm_pending(mut s: Session, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    if s.pending_requests.is_empty() {
+        return
+    }
+    let found = false
+    for i in 0..s.pending_requests.len() {
+        if s.pending_requests[i].remaining_syncs > 0u32 {
+            let cur = s.pending_requests[i].remaining_syncs
+            s.pending_requests[i].remaining_syncs = cur - 1u32
+            found = true
+            break
+        }
+    }
+    if found {
+        s.flush_ready_pending(mut out)
+    }
+}
+
+fn Session.confirm_zero_pending(mut s: Session, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    s.flush_ready_pending(mut out)
+}
+
+fn Session.flush_close_echo(mut s: Session, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    if s.pending_close_echo {
+        s.pending_close_echo = false
+        let wid = s.close_echo_wid
+        let ctype = s.close_echo_type
+        s.send_full(container_close_packet(wid, ctype, false), mut out)
+    }
+}
+
+fn Session.bump_slot_snid(mut s: Session, slot: StackSlot) {
+    let kind_opt = container_kind(s.protocol, slot.container_id)
+    let .Some(kind) = kind_opt else { return }
+    if kind == CE_CURSOR {
+        if s.cursor_item.network_id != 0 {
+            let fresh = s.alloc_stack_id()
+            s.cursor_item.stack_network_id = fresh
+        }
+        return
+    }
+    if is_result_container_kind(kind) { return }
+    let mapped_opt = s.map_bedrock_slot(slot)
+    let .Some(mapped) = mapped_opt else { return }
+    if mapped.0 == 0 {
+        let idx = mapped.1.to_i32()
+        if idx >= 0 && idx < 46 {
+            let u = idx.to_u64()
+            if s.player_items[u].network_id != 0 {
+                let fresh = s.alloc_stack_id()
+                s.player_items[u].stack_network_id = fresh
+            }
+        }
+        return
+    }
+    if s.has_open_container && mapped.0 == s.open_container_id.to_i32() {
+        let local = s.open_container_local_count.to_i32()
+        let idx = mapped.1.to_i32()
+        if idx >= 0 && idx < local {
+            let u = idx.to_u64()
+            if u < s.open_items.len() && s.open_items[u].network_id != 0 {
+                let fresh = s.alloc_stack_id()
+                s.open_items[u].stack_network_id = fresh
+            }
+        } else if idx >= local && idx < local + 27 {
+            let p = 9 + (idx - local)
+            if p >= 0 && p < 46 {
+                let u = p.to_u64()
+                if s.player_items[u].network_id != 0 {
+                    let fresh = s.alloc_stack_id()
+                    s.player_items[u].stack_network_id = fresh
+                }
+            }
+        } else if idx >= local + 27 && idx < local + 36 {
+            let p = 36 + (idx - local - 27)
+            if p >= 0 && p < 46 {
+                let u = p.to_u64()
+                if s.player_items[u].network_id != 0 {
+                    let fresh = s.alloc_stack_id()
+                    s.player_items[u].stack_network_id = fresh
+                }
+            }
+        }
+    }
+}
+
+fn Session.invalidate_request_slots(mut s: Session, req: StackRequest) {
+    for ai in 0..req.actions.len() {
+        let a = req.actions[ai]
+        let at = a.action_type
+        if at == 0u8 || at == 1u8 || at == 2u8 {
+            s.bump_slot_snid(a.source)
+            s.bump_slot_snid(a.destination)
+        } else if at == 3u8 || at == 4u8 || at == 5u8 {
+            s.bump_slot_snid(a.source)
+        }
+    }
+}
+
+fn Session.java_auto_craft_clicks(
+    mut s: Session,
+    req: StackRequest,
+    net_id: u32,
+    m: Mapping,
+    grid: u8,
+) -> u32 needs { std.sys.Net, std.sys.Clock } {
+    let ridx = -1i32
+    for i in 0..m.recipes.len() {
+        if m.recipes[i].network_id == net_id {
+            ridx = i.to_i32()
+            break
+        }
+    }
+    if ridx < 0 {
+        return 0u32
+    }
+    let r = m.recipes[ridx.to_u64()]
+    let grid_slots: Vec<u8> = Vec.new()
+    let input_ids: Vec<i32> = Vec.new()
+    for i in 0..r.inputs.len() {
+        if r.inputs[i].empty || r.inputs[i].network_id == 0i16 {
+            continue
+        }
+        let gs: u64 = 0u64
+        if r.kind == RECIPE_KIND_SHAPED {
+            let w = r.width.to_u64()
+            if w == 0u64 {
+                continue
+            }
+            let row = i / w
+            let col = i % w
+            gs = row * grid.to_u64() + col + 1u64
+        } else {
+            gs = grid_slots.len() + 1u64
+        }
+        let max_slot = grid.to_u64() * grid.to_u64()
+        if gs >= 1u64 && gs <= max_slot {
+            grid_slots.push(gs.to_u8())
+            input_ids.push(r.inputs[i].network_id.to_i32())
+        }
+    }
+    if grid_slots.is_empty() {
+        return 0u32
+    }
+    let filled: Vec<bool> = Vec.with_capacity(grid_slots.len())
+    for _ in 0..grid_slots.len() {
+        filled.push(false)
+    }
+    let used: Map<i64, u32> = Map.new()
+    let clicks: u32 = 0u32
+    let active_cid = if s.has_open_container { s.open_container_id.to_i32() } else { 0 }
+    for ai in 0..req.actions.len() {
+        let a = req.actions[ai]
+        if a.action_type != 5u8 {
+            continue
+        }
+        let kind_opt = container_kind(s.protocol, a.source.container_id)
+        let .Some(kind) = kind_opt else { continue }
+        if kind == CE_CRAFTING_INPUT {
+            continue
+        }
+        let mapped_opt = s.map_bedrock_slot(a.source)
+        let .Some(mapped) = mapped_opt else { continue }
+        let item = s.java_slot_item(mapped.0, mapped.1)
+        if item.count == 0u16 {
+            continue
+        }
+        let key: i64 = (mapped.0.to_i64() << 32i64) | (mapped.1.to_i32().to_i64() & 0xFFFF_FFFFi64)
+        let used_opt = used.lookup(key)
+        let used_so_far = match used_opt { .Some(v) => v, .None => 0u32 }
+        let avail = item.count.to_u32()
+        if avail <= used_so_far {
+            continue
+        }
+        let remaining_avail = avail - used_so_far
+        let want_total = if a.count == 0u8 { 1u32 } else { a.count.to_u32() }
+        let placed_count = 0u32
+        for gi in 0..grid_slots.len() {
+            if placed_count >= want_total {
+                break
+            }
+            if filled[gi] || input_ids[gi] != item.network_id {
+                continue
+            }
+            let b_pick = build_container_click(mapped.0, s.last_container_state_id, mapped.1, 0u8, 0)
+            let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b_pick.view_of())
+            clicks += 1u32
+            if remaining_avail <= 1u32 {
+                let b_place = build_container_click(
+                    active_cid, s.last_container_state_id, grid_slots[gi].to_i16(), 0u8, 0,
+                )
+                let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b_place.view_of())
+                clicks += 1u32
+            } else {
+                let b_place = build_container_click(
+                    active_cid, s.last_container_state_id, grid_slots[gi].to_i16(), 1u8, 0,
+                )
+                let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b_place.view_of())
+                clicks += 1u32
+                let b_ret = build_container_click(mapped.0, s.last_container_state_id, mapped.1, 0u8, 0)
+                let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b_ret.view_of())
+                clicks += 1u32
+            }
+            used.insert(key, used_so_far + 1u32)
+            used_so_far += 1u32
+            remaining_avail -= 1u32
+            filled[gi] = true
+            placed_count += 1u32
+        }
+    }
+    clicks
+}
+
+fn Session.handle_stack_requests(
+    mut s: Session,
+    reqs: Vec<StackRequest>,
+    m: Mapping,
+    mut out: Vec<Vec<u8>>,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, xb_ossl.Ossl } {
+    for r in 0..reqs.len() {
+        let req = reqs[r]
+        let grid = s.crafting_grid_size()
+        let has_craft_recipe = request_has_action(req, 12u8)
+        let has_auto_craft = request_has_action(req, 13u8)
+        let has_optional_craft = request_has_action(req, 15u8)
+        let has_craft = has_craft_recipe || has_auto_craft || has_optional_craft
+        let allow_inv_consume = has_auto_craft
+        let precheck_ok = true
+        for ai in 0..req.actions.len() {
+            let act = req.actions[ai]
+            let at = act.action_type
+            if at == 0u8 || at == 1u8 || at == 2u8 || at == 7u8 || at == 8u8 {
+                if !s.validate_request_slot(act.source) || !s.validate_request_slot(act.destination) {
+                    precheck_ok = false
+                }
+                let count = if act.count == 0u8 { 1u8 } else { act.count }
+                let sk_opt = container_kind(s.protocol, act.source.container_id)
+                let dk_opt = container_kind(s.protocol, act.destination.container_id)
+                let .Some(sk) = sk_opt else { precheck_ok = false; continue }
+                let .Some(dk) = dk_opt else { precheck_ok = false; continue }
+                if at == 0u8 {
+                    if sk == CE_CURSOR {
+                        precheck_ok = false
+                    } else if !is_result_container_kind(sk) {
+                        if s.slot_available_count(act.source) < count.to_u32() {
+                            precheck_ok = false
+                        }
+                    }
+                } else if at == 1u8 {
+                    if sk == CE_CURSOR && dk == CE_CURSOR {
+                        precheck_ok = false
+                    }
+                    if is_result_container_kind(dk) {
+                        precheck_ok = false
+                    }
+                    if is_result_container_kind(sk) {
+                        if !has_craft {
+                            precheck_ok = false
+                        }
+                    } else if sk != CE_CURSOR {
+                        if s.slot_available_count(act.source) < count.to_u32() {
+                            precheck_ok = false
+                        }
+                    }
+                } else if at == 2u8 {
+                    if sk == CE_CURSOR && dk == CE_CURSOR {
+                        precheck_ok = false
+                    }
+                    if sk != CE_CURSOR && dk != CE_CURSOR {
+                        let sm_opt = s.map_bedrock_slot(act.source)
+                        let dm_opt = s.map_bedrock_slot(act.destination)
+                        if sm_opt is .None || dm_opt is .None {
+                            precheck_ok = false
+                        } else {
+                            let sm = match sm_opt { .Some(v) => v, .None => (0i32, 0i16) }
+                            let dm = match dm_opt { .Some(v) => v, .None => (0i32, 0i16) }
+                            if sm.0 != dm.0 {
+                                precheck_ok = false
+                            }
+                        }
+                    }
+                }
+            } else if at == 3u8 || at == 4u8 || at == 5u8 {
+                if !s.validate_request_slot(act.source) {
+                    precheck_ok = false
+                }
+                if at == 3u8 || at == 4u8 {
+                    let count = if act.count == 0u8 { 1u8 } else { act.count }
+                    let sk_opt = container_kind(s.protocol, act.source.container_id)
+                    match sk_opt {
+                        .Some(sk) => {
+                            if sk != CE_CURSOR && !is_result_container_kind(sk) {
+                                if s.slot_available_count(act.source) < count.to_u32() {
+                                    precheck_ok = false
+                                }
+                            }
+                        },
+                        .None => { precheck_ok = false },
+                    }
+                } else {
+                    if !s.consume_action_valid(act, grid, allow_inv_consume) {
+                        precheck_ok = false
+                    }
+                }
+            } else if at == 6u8 || at == 17u8 || at == 18u8 || at == 19u8 || at == 20u8 {
+                // Auxiliary crafting / UI lifecycle markers; no Java packet, no item grant.
+            } else if at == 12u8 {
+                if grid == 0u8 || !recipe_grid_fits(m, act.recipe_network_id, grid) {
+                    precheck_ok = false
+                }
+                let java_opt = recipe_java_id(m, act.recipe_network_id)
+                match java_opt {
+                    .Some(java_id) => { if java_id < 0 { precheck_ok = false } },
+                    .None => { precheck_ok = false },
+                }
+                if !s.request_has_valid_consume(req, grid, false) {
+                    precheck_ok = false
+                }
+            } else if at == 13u8 {
+                if grid == 0u8 || !recipe_grid_fits(m, act.recipe_network_id, grid) {
+                    precheck_ok = false
+                }
+                let java_opt = recipe_java_id(m, act.recipe_network_id)
+                match java_opt {
+                    .Some(java_id) => { if java_id < 0 { precheck_ok = false } },
+                    .None => { precheck_ok = false },
+                }
+                if !s.request_has_valid_consume(req, grid, true) {
+                    precheck_ok = false
+                }
+            } else if at == 15u8 {
+                let java_opt = recipe_java_id(m, act.recipe_network_id)
+                match java_opt {
+                    .Some(java_id) => { if java_id < 0 { precheck_ok = false } },
+                    .None => { precheck_ok = false },
+                }
+            } else {
+                precheck_ok = false
+            }
+        }
+        if !precheck_ok {
+            std.sys.Stdio.eprintln("xb_geyser: forged crafting stack request rejected (transport=${s.transport} protocol=${s.protocol})")
+            s.reject_stack_request(req.request_id, mut out)
+            continue
+        }
+        let affected: Vec<StackSlot> = Vec.with_capacity(8u64)
+        let sent_java = false
+        let failed = false
+        let clicks = 0u32
+        let cursor_count = s.cursor_item.count.to_i32()
+        let has_craft_result = false
+        let active_cid = if s.has_open_container { s.open_container_id.to_i32() } else { 0 }
+        s.invalidate_request_slots(req)
+        for ai in 0..req.actions.len() {
+            let a = req.actions[ai]
+            let at = a.action_type
+            if at == 0u8 || at == 1u8 {
+                let count = if a.count == 0u8 { 1u8 } else { a.count }
+                let sk_opt = container_kind(s.protocol, a.source.container_id)
+                let dk_opt = container_kind(s.protocol, a.destination.container_id)
+                let .Some(src_kind) = sk_opt else { failed = true; break }
+                let .Some(dst_kind) = dk_opt else { failed = true; break }
+                let src_result = is_result_container_kind(src_kind)
+                if at == 0u8 && dst_kind == CE_CURSOR {
+                    let sm_opt = s.map_bedrock_slot(a.source)
+                    let .Some(sm) = sm_opt else { failed = true; break }
+                    let avail = s.slot_available_count(a.source)
+                    let b = build_container_click(sm.0, s.last_container_state_id, sm.1, 0u8, 0)
+                    let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b.view_of())
+                    sent_java = true
+                    clicks += 1u32
+                    if !src_result && avail > count.to_u32() {
+                        let extra = avail - count.to_u32()
+                        for _ in 0..extra {
+                            let bs = build_container_click(sm.0, s.last_container_state_id, sm.1, 1u8, 0)
+                            let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, bs.view_of())
+                            clicks += 1u32
+                        }
+                    }
+                    cursor_count = count.to_i32()
+                    affected.push(a.source)
+                } else if at == 1u8 && src_result {
+                    let sm_opt = s.map_bedrock_slot(a.source)
+                    let .Some(sm) = sm_opt else { failed = true; break }
+                    let b = build_container_click(sm.0, s.last_container_state_id, sm.1, 0u8, 0)
+                    let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b.view_of())
+                    sent_java = true
+                    clicks += 1u32
+                    affected.push(a.source)
+                    if dst_kind == CE_CURSOR {
+                        cursor_count = count.to_i32()
+                        affected.push(a.destination)
+                    } else {
+                        let dm_opt = s.map_bedrock_slot(a.destination)
+                        let .Some(dm) = dm_opt else { failed = true; break }
+                        let b2 = build_container_click(dm.0, s.last_container_state_id, dm.1, 0u8, 0)
+                        let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b2.view_of())
+                        clicks += 1u32
+                        cursor_count = 0
+                        has_craft_result = true
+                        affected.push(a.destination)
+                    }
+                } else if src_kind == CE_CURSOR && dst_kind != CE_CURSOR {
+                    if cursor_count <= 0 {
+                        failed = true
+                        break
+                    }
+                    let dm_opt = s.map_bedrock_slot(a.destination)
+                    let .Some(dm) = dm_opt else { failed = true; break }
+                    if cursor_count > count.to_i32() {
+                        for _ in 0..count.to_u32() {
+                            let b = build_container_click(dm.0, s.last_container_state_id, dm.1, 1u8, 0)
+                            let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b.view_of())
+                            clicks += 1u32
+                        }
+                        cursor_count -= count.to_i32()
+                    } else {
+                        let b = build_container_click(dm.0, s.last_container_state_id, dm.1, 0u8, 0)
+                        let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b.view_of())
+                        clicks += 1u32
+                        cursor_count = 0
+                    }
+                    sent_java = true
+                    affected.push(a.destination)
+                } else if src_kind != CE_CURSOR && dst_kind != CE_CURSOR {
+                    let sm_opt = s.map_bedrock_slot(a.source)
+                    let dm_opt = s.map_bedrock_slot(a.destination)
+                    if sm_opt is .None || dm_opt is .None { failed = true; break }
+                    let sm = match sm_opt { .Some(v) => v, .None => (0i32, 0i16) }
+                    let dm = match dm_opt { .Some(v) => v, .None => (0i32, 0i16) }
+                    if sm.0 != dm.0 { failed = true; break }
+                    let avail = s.slot_available_count(a.source)
+                    let b1 = build_container_click(sm.0, s.last_container_state_id, sm.1, 0u8, 0)
+                    let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b1.view_of())
+                    clicks += 1u32
+                    if !src_result && avail > count.to_u32() {
+                        let extra = avail - count.to_u32()
+                        for _ in 0..extra {
+                            let bs = build_container_click(sm.0, s.last_container_state_id, sm.1, 1u8, 0)
+                            let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, bs.view_of())
+                            clicks += 1u32
+                        }
+                    }
+                    let b2 = build_container_click(dm.0, s.last_container_state_id, dm.1, 0u8, 0)
+                    let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b2.view_of())
+                    clicks += 1u32
+                    sent_java = true
+                    cursor_count = 0
+                    affected.push(a.source)
+                    affected.push(a.destination)
+                } else {
+                    failed = true
+                    break
+                }
+            } else if at == 2u8 {
+                let sk_opt = container_kind(s.protocol, a.source.container_id)
+                let dk_opt = container_kind(s.protocol, a.destination.container_id)
+                let .Some(src_kind) = sk_opt else { failed = true; break }
+                let .Some(dst_kind) = dk_opt else { failed = true; break }
+                let src_empty = if src_kind == CE_CURSOR {
+                    cursor_count <= 0
+                } else {
+                    s.slot_available_count(a.source) == 0u32
+                }
+                let dst_empty = if dst_kind == CE_CURSOR {
+                    cursor_count <= 0
+                } else {
+                    s.slot_available_count(a.destination) == 0u32
+                }
+                if src_empty && dst_empty {
+                    failed = true
+                    break
+                }
+                if src_kind == CE_CURSOR {
+                    let dm_opt = s.map_bedrock_slot(a.destination)
+                    let .Some(dm) = dm_opt else { failed = true; break }
+                    let b = build_container_click(dm.0, s.last_container_state_id, dm.1, 0u8, 0)
+                    let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b.view_of())
+                    sent_java = true
+                    clicks += 1u32
+                    affected.push(a.destination)
+                } else if dst_kind == CE_CURSOR {
+                    let sm_opt = s.map_bedrock_slot(a.source)
+                    let .Some(sm) = sm_opt else { failed = true; break }
+                    let b = build_container_click(sm.0, s.last_container_state_id, sm.1, 0u8, 0)
+                    let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b.view_of())
+                    sent_java = true
+                    clicks += 1u32
+                    affected.push(a.source)
+                } else {
+                    let sm_opt = s.map_bedrock_slot(a.source)
+                    let dm_opt = s.map_bedrock_slot(a.destination)
+                    if sm_opt is .None || dm_opt is .None {
+                        failed = true
+                        break
+                    }
+                    let sm = match sm_opt { .Some(v) => v, .None => (0i32, 0i16) }
+                    let dm = match dm_opt { .Some(v) => v, .None => (0i32, 0i16) }
+                    if sm.0 != dm.0 {
+                        failed = true
+                        break
+                    }
+                    if dst_kind == CE_HOTBAR && a.destination.slot < 9u8 {
+                        let b = build_container_click(sm.0, s.last_container_state_id, sm.1, a.destination.slot, 2)
+                        let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b.view_of())
+                        clicks += 1u32
+                    } else if src_kind == CE_HOTBAR && a.source.slot < 9u8 {
+                        let b = build_container_click(dm.0, s.last_container_state_id, dm.1, a.source.slot, 2)
+                        let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b.view_of())
+                        clicks += 1u32
+                    } else {
+                        if !src_empty {
+                            let b1 = build_container_click(sm.0, s.last_container_state_id, sm.1, 0u8, 0)
+                            let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b1.view_of())
+                            clicks += 1u32
+                        }
+                        let b2 = build_container_click(dm.0, s.last_container_state_id, dm.1, 0u8, 0)
+                        let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b2.view_of())
+                        clicks += 1u32
+                        if !dst_empty {
+                            let b3 = build_container_click(sm.0, s.last_container_state_id, sm.1, 0u8, 0)
+                            let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b3.view_of())
+                            clicks += 1u32
+                        }
+                    }
+                    sent_java = true
+                    affected.push(a.source)
+                    affected.push(a.destination)
+                }
+            } else if at == 3u8 {
+                let sk_opt = container_kind(s.protocol, a.source.container_id)
+                let .Some(src_kind) = sk_opt else {
+                    failed = true
+                    break
+                }
+                if src_kind == CE_CURSOR {
+                    if cursor_count <= 0 {
+                        failed = true
+                        break
+                    }
+                    let button = if a.count == 1u8 { 1u8 } else { 0u8 }
+                    let b = build_container_click(active_cid, s.last_container_state_id, -999i16, button, 0)
+                    let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b.view_of())
+                    sent_java = true
+                    clicks += 1u32
+                    affected.push(a.source)
+                } else {
+                    let sm_opt = s.map_bedrock_slot(a.source)
+                    match sm_opt {
+                        .Some(sm) => {
+                            let button = if a.count == 1u8 { 0u8 } else { 1u8 }
+                            let b = build_container_click(sm.0, s.last_container_state_id, sm.1, button, 4)
+                            let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b.view_of())
+                            sent_java = true
+                            clicks += 1u32
+                            affected.push(a.source)
+                        },
+                        .None => {
+                            failed = true
+                            break
+                        },
+                    }
+                }
+            } else if at == 4u8 {
+                let sk_opt = container_kind(s.protocol, a.source.container_id)
+                let .Some(src_kind) = sk_opt else {
+                    failed = true
+                    break
+                }
+                if src_kind == CE_CURSOR {
+                    if cursor_count <= 0 {
+                        failed = true
+                        break
+                    }
+                    let b = build_container_click(active_cid, s.last_container_state_id, -999i16, 0u8, 0)
+                    let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b.view_of())
+                    sent_java = true
+                    clicks += 1u32
+                    affected.push(a.source)
+                } else {
+                    let sm_opt = s.map_bedrock_slot(a.source)
+                    match sm_opt {
+                        .Some(sm) => {
+                            if sm.0 == 0 {
+                                let b = build_set_creative_mode_slot(sm.1, 0, 0)
+                                let _ = s.java_send(PLAY_SB_SET_CREATIVE_MODE_SLOT, b.view_of())
+                                clicks += 1u32
+                            } else {
+                                let b = build_container_click(sm.0, s.last_container_state_id, sm.1, 1u8, 4)
+                                let _ = s.java_send(PLAY_SB_CONTAINER_CLICK, b.view_of())
+                                clicks += 1u32
+                            }
+                            sent_java = true
+                            affected.push(a.source)
+                        },
+                        .None => {
+                            failed = true
+                            break
+                        },
+                    }
+                }
+            } else if at == 5u8 {
+                if !s.consume_action_valid(a, grid, allow_inv_consume) {
+                    std.sys.Stdio.eprintln("xb_geyser: forged consume action rejected (transport=${s.transport} protocol=${s.protocol})")
+                    failed = true
+                    break
+                }
+                affected.push(a.source)
+            } else if at == 6u8 || at == 7u8 || at == 8u8
+                || at == 17u8 || at == 18u8 || at == 19u8 || at == 20u8 {
+                // Auxiliary crafting / UI lifecycle markers; no Java packet, no item grant.
+                let _ = a.action_type
+            } else if at == 12u8 {
+                // Manual crafting: the grid was already filled by prior stack requests.
+                // The result is taken through ContainerClick on the Place-from-result action.
+                let _ = a.recipe_network_id
+            } else if at == 13u8 {
+                let added = s.java_auto_craft_clicks(req, a.recipe_network_id, m, grid)
+                clicks += added
+                sent_java = true
+            } else if at == 15u8 {
+                // Optional (anvil/cartography) craft result is clicked from its result slot.
+                let _ = a.recipe_network_id
+            } else {
+                failed = true
+                break
+            }
+        }
+        if failed || !sent_java {
+            std.sys.Stdio.eprintln("xb_geyser: stack request rejected (transport=${s.transport} protocol=${s.protocol})")
+            s.reject_stack_request(req.request_id, mut out)
+        } else {
+            s.pending_requests.push(PendingStackRequest {
+                request_id: req.request_id,
+                affected: affected,
+                remaining_syncs: clicks,
+                has_craft_result: has_craft_result,
+            })
+            if clicks == 0u32 {
+                s.confirm_zero_pending(mut out)
+            }
+        }
+    }
+}
+
+// ---- Java -> Bedrock gameplay bridge handlers ----
+
+fn Session.on_java_set_content(
+    mut s: Session,
+    info: JavaSetContent,
+    m: Mapping,
+    mut out: Vec<Vec<u8>>,
+) needs { xb_ossl.Ossl } {
+    let bs_carried_opt = java_slot_to_bedrock(m, info.carried)
+    let .Some(bs_carried_raw) = bs_carried_opt else { return }
+    let active_cid = if s.has_open_container { s.open_container_id.to_i32() } else { 0 }
+    let matches_active = info.container_id == active_cid
+    let advanced = matches_active && state_id_advanced(s.last_container_state_id, info.state_id)
+    if matches_active && (advanced || info.state_id == s.last_container_state_id) {
+        s.last_container_state_id = info.state_id
+    }
+    let bs_carried = s.merge_stack_snid(s.cursor_item.clone(), move bs_carried_raw)
+    let changed = false
+    if !same_item_stack(s.cursor_item, bs_carried) {
+        changed = true
+    }
+    if info.container_id == 0 {
+        let n = info.items.len()
+        let lim = if n > 46u64 { 46u64 } else { n }
+        for i in 0..lim {
+            let bs_opt = java_slot_to_bedrock(m, info.items[i])
+            let .Some(bs_raw) = bs_opt else { return }
+            let old = s.player_items[i].clone()
+            let bs = s.merge_stack_snid(old, move bs_raw)
+            if !same_item_stack(s.player_items[i], bs) {
+                changed = true
+            }
+            s.player_items[i] = bs
+        }
+        s.cursor_item = bs_carried
+        if changed || advanced {
+            s.send_player_inventory_sync(mut out)
+        }
+    } else if s.has_open_container && info.container_id == s.open_container_id.to_i32() {
+        let local = s.open_container_local_count.to_u64()
+        let n = info.items.len()
+        let lim = if n > local { local } else { n }
+        let next_open: Vec<xb_bedrock_proto.ItemStack> = Vec.with_capacity(local)
+        for i in 0..lim {
+            let bs_opt = java_slot_to_bedrock(m, info.items[i])
+            let .Some(bs_raw) = bs_opt else { return }
+            let old = if i < s.open_items.len() {
+                s.open_items[i].clone()
+            } else {
+                xb_bedrock_proto.ItemStack.air()
+            }
+            let bs = s.merge_stack_snid(old, move bs_raw)
+            if i < s.open_items.len() {
+                if !same_item_stack(s.open_items[i], bs) {
+                    changed = true
+                }
+            } else if bs.network_id != 0 && bs.count != 0u16 {
+                changed = true
+            }
+            next_open.push(bs)
+        }
+        for i in lim..local {
+            if i < s.open_items.len() {
+                if !same_item_stack(s.open_items[i], xb_bedrock_proto.ItemStack.air()) {
+                    changed = true
+                }
+            }
+            next_open.push(xb_bedrock_proto.ItemStack.air())
+        }
+        s.open_items = next_open
+        if n >= local + 36u64 {
+            for i in 0..27u64 {
+                let bs_opt = java_slot_to_bedrock(m, info.items[local + i])
+                let .Some(bs_raw) = bs_opt else { return }
+                let old = s.player_items[9u64 + i].clone()
+                let bs = s.merge_stack_snid(old, move bs_raw)
+                if !same_item_stack(s.player_items[9u64 + i], bs) {
+                    changed = true
+                }
+                s.player_items[9u64 + i] = bs
+            }
+            for i in 0..9u64 {
+                let bs_opt = java_slot_to_bedrock(m, info.items[local + 27u64 + i])
+                let .Some(bs_raw) = bs_opt else { return }
+                let old = s.player_items[36u64 + i].clone()
+                let bs = s.merge_stack_snid(old, move bs_raw)
+                if !same_item_stack(s.player_items[36u64 + i], bs) {
+                    changed = true
+                }
+                s.player_items[36u64 + i] = bs
+            }
+        }
+        s.cursor_item = bs_carried
+        if changed || advanced {
+            s.send_open_container_sync(mut out)
+            s.send_player_inventory_sync(mut out)
+        }
+    } else {
+        s.cursor_item = bs_carried.clone()
+        s.send_full(xb_bedrock_proto.inventory_slot(s.protocol, 124u32, 0u32, bs_carried), mut out)
+        if !s.pending_requests.is_empty() {
+            let pend = std.mem.take(mut s.pending_requests)
+            for i in 0..pend.len() {
+                let groups: Vec<ResponseContainer> = Vec.new()
+                s.send_stack_response(1u8, pend[i].request_id, groups, mut out)
+            }
+            s.send_player_inventory_sync(mut out)
+            s.flush_close_echo(mut out)
+            return
+        }
+    }
+    if advanced {
+        if !s.pending_requests.is_empty() && s.pending_requests[0].has_craft_result {
+            let n_aff = s.pending_requests[0].affected.len()
+            if n_aff > 0u64 {
+                let dst = s.pending_requests[0].affected[n_aff - 1u64]
+                if s.slot_item_for(dst).network_id != 0 {
+                    s.pending_requests[0].remaining_syncs = 1u32
+                }
+            }
+        }
+        s.confirm_pending(mut out)
+    } else if matches_active && !s.has_open_container && !s.pending_requests.is_empty() {
+        // Window 0 has no periodic tick refresh, so matching content that did not
+        // advance state_id is a rejected click: fail the pending request instead of
+        // holding it forever.
+        s.reject_pending_requests(mut out)
+    }
+    s.flush_close_echo(mut out)
+}
+
+fn Session.on_java_set_slot(
+    mut s: Session,
+    info: JavaSetSlot,
+    m: Mapping,
+    mut out: Vec<Vec<u8>>,
+) needs { xb_ossl.Ossl } {
+    let bs_opt = java_slot_to_bedrock(m, info.item)
+    let .Some(bs_raw) = bs_opt else { return }
+    let active_cid = if s.has_open_container { s.open_container_id.to_i32() } else { 0 }
+    let matches_active = info.container_id == active_cid
+    let advanced = matches_active && state_id_advanced(s.last_container_state_id, info.state_id)
+    if matches_active && (advanced || info.state_id == s.last_container_state_id) {
+        s.last_container_state_id = info.state_id
+    }
+    let slot_i = info.slot.to_i32()
+    let old: xb_bedrock_proto.ItemStack = if info.container_id == -1 {
+        s.cursor_item.clone()
+    } else if info.container_id == 0 {
+        if slot_i >= 0 && slot_i < 46 {
+            s.player_items[slot_i.to_u64()].clone()
+        } else {
+            xb_bedrock_proto.ItemStack.air()
+        }
+    } else if s.has_open_container && info.container_id == s.open_container_id.to_i32() {
+        let local = s.open_container_local_count.to_i32()
+        if slot_i >= 0 && slot_i < local {
+            if slot_i.to_u64() < s.open_items.len() {
+                s.open_items[slot_i.to_u64()].clone()
+            } else {
+                xb_bedrock_proto.ItemStack.air()
+            }
+        } else if slot_i >= local && slot_i < local + 27 {
+            let p = 9 + (slot_i - local)
+            if p >= 0 && p < 46 {
+                s.player_items[p.to_u64()].clone()
+            } else {
+                xb_bedrock_proto.ItemStack.air()
+            }
+        } else if slot_i >= local + 27 && slot_i < local + 36 {
+            let hb = slot_i - local - 27
+            let p = 36 + hb
+            if p >= 0 && p < 46 {
+                s.player_items[p.to_u64()].clone()
+            } else {
+                xb_bedrock_proto.ItemStack.air()
+            }
+        } else {
+            xb_bedrock_proto.ItemStack.air()
+        }
+    } else {
+        xb_bedrock_proto.ItemStack.air()
+    }
+    let bs = s.merge_stack_snid(old, move bs_raw)
+    if info.container_id == -1 {
+        s.cursor_item = bs.clone()
+        s.send_full(xb_bedrock_proto.inventory_slot(s.protocol, 124u32, 0u32, bs), mut out)
+    } else if info.container_id == 0 {
+        if slot_i >= 0 && slot_i < 46 {
+            s.player_items[slot_i.to_u64()] = bs.clone()
+        }
+        if slot_i >= 5 && slot_i <= 8 {
+            s.send_full(xb_bedrock_proto.inventory_slot(s.protocol, 120u32, (slot_i - 5).to_u32(), bs), mut out)
+        } else if slot_i >= 9 && slot_i <= 35 {
+            s.send_full(xb_bedrock_proto.inventory_slot(s.protocol, 0u32, slot_i.to_u32(), bs), mut out)
+        } else if slot_i >= 36 && slot_i <= 44 {
+            s.send_full(xb_bedrock_proto.inventory_slot(s.protocol, 0u32, (slot_i - 36).to_u32(), bs), mut out)
+        } else if slot_i == 45 {
+            s.send_full(xb_bedrock_proto.inventory_slot(s.protocol, 119u32, 0u32, bs), mut out)
+        } else if slot_i == 0 {
+            // Java slot 0 is the 2x2 crafting output, not Bedrock UI cursor (124, 0).
+            let _ = bs
+        } else if slot_i >= 1 && slot_i <= 4 {
+            s.send_full(xb_bedrock_proto.inventory_slot(s.protocol, 124u32, (27u32 + slot_i.to_u32()), bs), mut out)
+        }
+    } else if s.has_open_container && info.container_id == s.open_container_id.to_i32() {
+        let local = s.open_container_local_count.to_i32()
+        if slot_i >= 0 && slot_i < local {
+            if slot_i.to_u64() < s.open_items.len() {
+                s.open_items[slot_i.to_u64()] = bs.clone()
+            }
+            let bslot = slot_i.to_u32()
+            if s.open_container_type == 4u8 && local >= 5 {
+                if slot_i == 3 { bslot = 0u32 }
+                else if slot_i == 0 { bslot = 1u32 }
+                else if slot_i == 1 { bslot = 2u32 }
+                else if slot_i == 2 { bslot = 3u32 }
+                else if slot_i == 4 { bslot = 4u32 }
+            }
+            s.send_full(xb_bedrock_proto.inventory_slot(s.protocol, info.container_id.to_u32(), bslot, bs), mut out)
+        } else if slot_i >= local && slot_i < local + 27 {
+            let p = 9 + (slot_i - local)
+            if p >= 0 && p < 46 {
+                s.player_items[p.to_u64()] = bs.clone()
+            }
+            s.send_full(xb_bedrock_proto.inventory_slot(s.protocol, 0u32, p.to_u32(), bs), mut out)
+        } else if slot_i >= local + 27 && slot_i < local + 36 {
+            let hb = slot_i - local - 27
+            let p = 36 + hb
+            if p >= 0 && p < 46 {
+                s.player_items[p.to_u64()] = bs.clone()
+            }
+            s.send_full(xb_bedrock_proto.inventory_slot(s.protocol, 0u32, hb.to_u32(), bs), mut out)
+        }
+    }
+    let in_crafting_menu = info.container_id == 0
+        || (s.has_open_container
+            && info.container_id == s.open_container_id.to_i32()
+            && s.open_container_type == 1u8)
+    let is_crafting_output = slot_i == 0 && in_crafting_menu
+    let head_result_craft = !s.pending_requests.is_empty() && s.pending_requests[0].has_craft_result
+    let is_craft_grid_side_effect = head_result_craft && in_crafting_menu && (
+        (info.container_id == 0 && slot_i >= 1 && slot_i <= 4)
+            || (info.container_id != 0 && slot_i >= 1 && slot_i <= 9)
+    )
+    if advanced && !is_crafting_output && !is_craft_grid_side_effect {
+        s.confirm_pending(mut out)
+    }
+    if matches_active && s.pending_requests.is_empty() && !is_crafting_output {
+        s.flush_close_echo(mut out)
+    }
+}
+
+fn Session.on_java_open_screen(mut s: Session, cid: i32, menu_type: i32, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    if !s.pending_requests.is_empty() {
+        s.reject_pending_requests(mut out)
+    }
+    let wid_i = if cid < 1 { 1 } else if cid > 100 { 100 } else { cid }
+    let wid = wid_i.to_u8()
+    let ctype = java_menu_type_to_bedrock(menu_type)
+    let local = java_menu_local_count(menu_type)
+    s.has_open_container = true
+    s.open_container_id = wid
+    s.open_container_type = ctype
+    s.open_container_local_count = local
+    s.open_container_menu_type = menu_type
+    s.last_container_state_id = -1i32
+    s.open_items = Vec.with_capacity(local.to_u64())
+    for _ in 0..local.to_u64() {
+        s.open_items.push(xb_bedrock_proto.ItemStack.air())
+    }
+    let cx = s.pos_x.to_i32()
+    let cy = s.pos_y.to_i32()
+    let cz = s.pos_z.to_i32()
+    if s.last_clicked_valid {
+        cx = s.last_clicked_x
+        cy = s.last_clicked_y
+        cz = s.last_clicked_z
+    }
+    let pkt = xb_bedrock_proto.container_open(
+        s.protocol, wid, ctype, cx, cy, cz, -1i64,
+    )
+    s.send_full(pkt, mut out)
+}
+
+fn Session.on_java_container_close(mut s: Session, cid: i32, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    let wid_i = if cid < 0 { 0 } else if cid > 127 { 127 } else { cid }
+    let wid = wid_i.to_u8()
+    let ctype = if s.has_open_container && s.open_container_id == wid { s.open_container_type } else { 0xFFu8 }
+    if s.has_open_container && s.open_container_id == wid {
+        s.has_open_container = false
+        s.open_container_local_count = 0u32
+        s.open_items.clear()
+    }
+    if !s.pending_requests.is_empty() {
+        let pend = std.mem.take(mut s.pending_requests)
+        for i in 0..pend.len() {
+            let groups: Vec<ResponseContainer> = Vec.new()
+            s.send_stack_response(1u8, pend[i].request_id, groups, mut out)
+        }
+        s.send_resync(mut out)
+    }
+    s.send_full(container_close_packet(wid, ctype, true), mut out)
+}
+
+fn Session.on_java_container_set_data(
+    mut s: Session,
+    cid: i32,
+    prop: i16,
+    value: i16,
+    mut out: Vec<Vec<u8>>,
+) needs { xb_ossl.Ossl } {
+    let wid_i = if cid < 0 { 0 } else if cid > 127 { 127 } else { cid }
+    let wid = wid_i.to_u8()
+    let ctype = if s.has_open_container && s.open_container_id == wid { s.open_container_type } else { 0u8 }
+    let p = prop.to_i32()
+    let v = value.to_i32()
+    if ctype == 2u8 || ctype == 27u8 || ctype == 28u8 {
+        let bp: i32 = if p == 0 { 1 } else if p == 1 { 2 } else if p == 2 { 0 } else if p == 3 { 3 } else { -1 }
+        if bp >= 0 {
+            s.send_full(xb_bedrock_proto.container_set_data(wid, bp, v), mut out)
+        }
+    } else if ctype == 4u8 {
+        if p == 0 {
+            s.send_full(xb_bedrock_proto.container_set_data(wid, 0, v), mut out)
+        } else if p == 1 {
+            s.send_full(xb_bedrock_proto.container_set_data(wid, 1, v), mut out)
+            s.send_full(xb_bedrock_proto.container_set_data(wid, 2, 20), mut out)
+        }
+    } else if ctype == 13u8 {
+        // Beacon data travels in BlockEntityData.
+        let _ = v
+    } else {
+        s.send_full(xb_bedrock_proto.container_set_data(wid, p, v), mut out)
+    }
+}
+
+fn Session.on_java_set_cursor(mut s: Session, item: JavaItemStack, m: Mapping, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    let bs_opt = java_slot_to_bedrock(m, item)
+    let .Some(bs_raw) = bs_opt else { return }
+    let old = s.cursor_item.clone()
+    let bs = s.merge_stack_snid(old, move bs_raw)
+    s.cursor_item = bs.clone()
+    s.send_full(xb_bedrock_proto.inventory_slot(s.protocol, 124u32, 0u32, bs), mut out)
+}
+
+fn Session.on_java_set_player_inventory(
+    mut s: Session,
+    slot: i32,
+    item: JavaItemStack,
+    m: Mapping,
+    mut out: Vec<Vec<u8>>,
+) needs { xb_ossl.Ossl } {
+    let bs_opt = java_slot_to_bedrock(m, item)
+    let .Some(bs_raw) = bs_opt else { return }
+    if slot >= 0 && slot <= 8 {
+        let old = s.player_items[(36 + slot).to_u64()].clone()
+        let bs = s.merge_stack_snid(old, move bs_raw)
+        s.player_items[(36 + slot).to_u64()] = bs.clone()
+        s.send_full(xb_bedrock_proto.inventory_slot(s.protocol, 0u32, slot.to_u32(), bs), mut out)
+    } else if slot >= 9 && slot <= 35 {
+        let old = s.player_items[slot.to_u64()].clone()
+        let bs = s.merge_stack_snid(old, move bs_raw)
+        s.player_items[slot.to_u64()] = bs.clone()
+        s.send_full(xb_bedrock_proto.inventory_slot(s.protocol, 0u32, slot.to_u32(), bs), mut out)
+    } else if slot >= 36 && slot <= 39 {
+        let armor_idx = 44 - slot
+        let old = s.player_items[armor_idx.to_u64()].clone()
+        let bs = s.merge_stack_snid(old, move bs_raw)
+        s.player_items[armor_idx.to_u64()] = bs.clone()
+        s.send_full(xb_bedrock_proto.inventory_slot(s.protocol, 120u32, (39 - slot).to_u32(), bs), mut out)
+    } else if slot == 40 {
+        let old = s.player_items[45].clone()
+        let bs = s.merge_stack_snid(old, move bs_raw)
+        s.player_items[45] = bs.clone()
+        s.send_full(xb_bedrock_proto.inventory_slot(s.protocol, 119u32, 0u32, bs), mut out)
+    }
+}
+
+fn Session.on_java_set_held_slot(mut s: Session, slot: i32, mut out: Vec<Vec<u8>>) needs { xb_ossl.Ossl } {
+    let clamped = if slot < 0 { 0 } else if slot > 8 { 8 } else { slot }
+    s.selected_hotbar = clamped
+    let pkt = xb_bedrock_proto.player_hotbar(clamped.to_u32(), 0u8, true)
+    s.send_full(pkt, mut out)
+}

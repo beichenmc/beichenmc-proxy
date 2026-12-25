@@ -1,0 +1,727 @@
+/// Velocity-compatible configuration loader (`velocity.toml` / `proxy.toml`).
+/// Supports the standard Velocity keys plus the XBeichen `[via]`, `[auth]`,
+/// `[geyser]`, `[antibot]`, `[limbo]`, `[skins]`, `[luckperms]`, `[plhide]`,
+/// and `[telemetry]` sections. Fails closed on unsupported auth/bans modes.
+namespace xb_proxy_core
+
+pub const DEFAULT_EULA_TXT: str = "# By changing the setting below to TRUE you are indicating your agreement to the Minecraft EULA (https://aka.ms/MinecraftEULA).\n# XBeichen Proxy is an independent, unofficial Minecraft proxy implementation and is not affiliated with Mojang AB or Microsoft.\neula=false\n"
+
+pub const USAGE: str = "XBeichen Proxy\nUSAGE:\n  xbeichen_proxy [--config <proxy.toml|velocity.toml>] [--data-dir <dir>] [--accept-eula] [--check-config]\n\nOptions:\n  --config, -c <path>   Configuration file (default: proxy.toml, then velocity.toml)\n  --data-dir <dir>      Runtime data directory (default: $$BEICHEN_DATA_DIR or vanilla-data)\n  --accept-eula         Accept the Minecraft EULA for this run\n  --check-config        Validate the configuration and exit\n  --help, -h            Show this help\n"
+
+pub struct Config {
+    pub backend: str
+    pub secret: str
+    pub data_dir: str
+    pub bedrock_bind: str
+    pub bedrock_online: bool
+    pub bedrock_transport: str
+    pub bedrock_username_prefix: str
+    pub bedrock_replace_spaces: str
+    pub bedrock_enabled: bool
+
+    pub bind: str
+    pub motd: str
+    pub max_players: u64
+    pub online_mode: bool
+    pub force_key_authentication: bool
+    pub forwarding_mode: str
+    pub compression_threshold: i32
+    pub compression_level: u8
+    pub login_ratelimit_ms: u64
+    pub connection_timeout_ms: u64
+    pub read_timeout_ms: u64
+    pub haproxy_protocol: bool
+    pub haproxy_trusted: Vec<str>
+    pub accepts_transfers: bool
+    pub strip_chat_signing: bool
+    pub bungee_plugin_message_channel: bool
+
+    pub via_enabled: bool
+    pub via_min_protocol: u32
+    pub via_max_protocol: u32
+    pub via_default_backend_protocol: u32
+    pub via_backend_protocols: Map<str, u32>
+
+    pub backends: Map<str, str>
+    pub try_order: Vec<str>
+    pub server_name: str
+    pub forced_hosts: Map<str, str>
+    pub config_dir: str
+    pub favicon_path: str
+    pub secret_file: str
+
+    pub auth_mode: str
+    pub bans_enabled: bool
+    pub bans_file: str
+
+    pub antibot_enabled: bool
+    pub antibot_max_per_ip: u64
+    pub antibot_max_global: u64
+    pub antibot_connections_per_minute: u64
+    pub antibot_ping_before_join: bool
+    pub antibot_ping_ttl_secs: u64
+    pub antibot_blocked_ips: Vec<str>
+
+    pub limbo_enabled: bool
+    pub limbo_reconnect: bool
+    pub limbo_verify_timeout_secs: u64
+    pub limbo_verify_cache_ttl_secs: u64
+    pub limbo_reconnect_max_wait_secs: u64
+    pub limbo_brand: str
+
+    pub skins_enabled: bool
+    pub luckperms_enabled: bool
+    pub luckperms_default_group: str
+    pub plhide_enabled: bool
+    pub plhide_mode: str
+    pub plhide_commands: Vec<str>
+    pub plhide_bypass_permission: str
+    pub telemetry_tcp_info_enabled: bool
+    pub telemetry_channel: str
+    pub telemetry_metrics_bind: str
+}
+
+pub fn Config.defaults() -> Config {
+    Config {
+        backend: "",
+        secret: "",
+        data_dir: "vanilla-data",
+        bedrock_bind: "0.0.0.0:19132",
+        bedrock_online: true,
+        bedrock_transport: "both",
+        bedrock_username_prefix: "B_",
+        bedrock_replace_spaces: "_",
+        bedrock_enabled: false,
+
+        bind: "0.0.0.0:25577",
+        motd: "<#e14b5a>XBeichen <#ffffff>Proxy",
+        max_players: 500,
+        online_mode: false,
+        force_key_authentication: false,
+        forwarding_mode: "modern",
+        compression_threshold: 256,
+        compression_level: 2u8,
+        login_ratelimit_ms: 3000,
+        connection_timeout_ms: 5000,
+        read_timeout_ms: 30000,
+        haproxy_protocol: false,
+        haproxy_trusted: [],
+        accepts_transfers: false,
+        strip_chat_signing: false,
+        bungee_plugin_message_channel: true,
+
+        via_enabled: true,
+        via_min_protocol: 763,
+        via_max_protocol: 779,
+        via_default_backend_protocol: 778,
+        via_backend_protocols: Map.new(),
+
+        backends: Map.new(),
+        try_order: [],
+        server_name: "",
+        forced_hosts: Map.new(),
+        config_dir: ".",
+        favicon_path: "",
+        secret_file: "forwarding.secret",
+
+        auth_mode: "disabled",
+        bans_enabled: false,
+        bans_file: "punishments.json",
+
+        antibot_enabled: false,
+        antibot_max_per_ip: 16,
+        antibot_max_global: 2000,
+        antibot_connections_per_minute: 30,
+        antibot_ping_before_join: false,
+        antibot_ping_ttl_secs: 120,
+        antibot_blocked_ips: [],
+
+        limbo_enabled: false,
+        limbo_reconnect: true,
+        limbo_verify_timeout_secs: 60,
+        limbo_verify_cache_ttl_secs: 3600,
+        limbo_reconnect_max_wait_secs: 180,
+        limbo_brand: "XBeichen Proxy",
+
+        skins_enabled: false,
+        luckperms_enabled: false,
+        luckperms_default_group: "default",
+        plhide_enabled: false,
+        plhide_mode: "blacklist",
+        plhide_commands: [],
+        plhide_bypass_permission: "beichen.plhide.bypass",
+        telemetry_tcp_info_enabled: false,
+        telemetry_channel: "beichen:client_meta",
+        telemetry_metrics_bind: "",
+    }
+}
+
+pub fn parent_dir(path: str) -> str {
+    let bytes = std.bytes.of_str(path)
+    let cut = bytes.len()
+    for i in 0..bytes.len() {
+        if bytes[i] == '/' {
+            cut = i
+        }
+    }
+    if cut == bytes.len() {
+        return "."
+    }
+    if cut == 0 {
+        return "/"
+    }
+    path[0..cut].clone()
+}
+
+pub fn join_path(dir: str, name: str) -> str {
+    if name.starts_with("/") {
+        return name.clone()
+    }
+    if dir.is_empty() || dir == "." {
+        return name.clone()
+    }
+    if dir.ends_with("/") {
+        return "$dir$name"
+    }
+    "$dir/$name"
+}
+
+priv fn strip_comment(line: str) -> str {
+    let bytes = std.bytes.of_str(line)
+    let in_quote = false
+    let escaped = false
+    let cut = bytes.len()
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if in_quote {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_quote = false
+            }
+        } else if b == '"' {
+            in_quote = true
+        } else if b == '#' {
+            cut = i
+            break
+        }
+    }
+    line[0..cut].trim().clone()
+}
+
+pub fn unquote(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        let inner = t[1..t.len() - 1]
+        let out = ""
+        let i = 0u64
+        while i < inner.len() {
+            let b = inner.byte(i)
+            if b == '\\' && i + 1 < inner.len() {
+                let n = inner.byte(i + 1)
+                if n < 128 {
+                    if n == 'n' {
+                        out.push("\n")
+                    } else if n == 't' {
+                        out.push("\t")
+                    } else if n == 'r' {
+                        out.push("\r")
+                    } else {
+                        out.push(inner[i + 1..i + 2])
+                    }
+                    i += 2
+                    continue
+                }
+                out.push("\\")
+                i += 1
+                continue
+            }
+            let d = std.text.decode_char(inner, i)
+            out.push_char(d.c)
+            i += d.len
+        }
+        return out
+    }
+    t.clone()
+}
+
+priv fn parse_i64(s: str, fallback: i64) -> i64 {
+    let t = s.trim()
+    try {
+        std.num.parse_i64(t)?
+    } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn parse_u64(s: str, fallback: u64) -> u64 {
+    let t = s.trim()
+    try {
+        std.num.parse_u64(t)?
+    } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn valid_username_config_part(s: str) -> bool {
+    if s.len() > 16u64 {
+        return false
+    }
+    for c in s.chars() {
+        if c > 127u32 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_bool(s: str, fallback: bool) -> bool {
+    let t = std.text.ascii_lower_str(s.trim())
+    if t == "true" || t == "1" || t == "yes" {
+        true
+    } else if t == "false" || t == "0" || t == "no" {
+        false
+    } else {
+        fallback
+    }
+}
+
+pub fn parse_string_array(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(4)
+    let t = s.trim()
+    if !t.starts_with("[") || !t.ends_with("]") {
+        return out
+    }
+    let inner = t[1..t.len() - 1].trim()
+    if inner.is_empty() {
+        return out
+    }
+    let parts = inner.split(",")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() {
+            out.push(unquote(p))
+        }
+    }
+    out
+}
+
+/// Parses TOML text into a `Config` without touching the filesystem.
+pub fn parse_config_text(text: str, config_dir: str) -> Config {
+    let cfg = Config.defaults()
+    cfg.config_dir = config_dir.clone()
+    let section = ""
+    for line in text.lines() {
+        let clean = strip_comment(line)
+        if clean.is_empty() {
+            continue
+        }
+        if clean.starts_with("[") && clean.ends_with("]") {
+            section = std.text.ascii_lower_str(clean[1..clean.len() - 1].trim())
+            continue
+        }
+        let eq = try {
+            clean.find("=")?
+        } catch {
+            std.NotFound {} => continue
+        }
+        let key = std.text.ascii_lower_str(clean[0..eq].trim())
+        let val = clean[eq + 1..clean.len()].trim()
+        if section == "" {
+            if key == "bind" {
+                cfg.bind = unquote(val)
+            } else if key == "motd" {
+                cfg.motd = unquote(val)
+            } else if key == "show-max-players" {
+                cfg.max_players = parse_u64(val, cfg.max_players)
+            } else if key == "online-mode" {
+                cfg.online_mode = parse_bool(val, cfg.online_mode)
+            } else if key == "force-key-authentication" {
+                cfg.force_key_authentication = parse_bool(val, cfg.force_key_authentication)
+            } else if key == "player-info-forwarding-mode" {
+                cfg.forwarding_mode = std.text.ascii_lower_str(unquote(val))
+            } else if key == "forwarding-secret" {
+                cfg.secret = unquote(val)
+            } else if key == "forwarding-secret-file" {
+                cfg.secret_file = unquote(val)
+            }
+        } else if section == "servers" {
+            if key == "try" {
+                cfg.try_order = parse_string_array(val)
+            } else {
+                cfg.backends.insert(key, unquote(val))
+            }
+        } else if section == "forced-hosts" {
+            let routes = parse_string_array(val)
+            if routes.len() > 0 {
+                cfg.forced_hosts.insert(key, routes[0].clone())
+            }
+        } else if section == "advanced" {
+            if key == "compression-threshold" {
+                cfg.compression_threshold = parse_i64(val, cfg.compression_threshold.to_i64()).to_i32()
+            } else if key == "compression-level" {
+                let lvl = parse_u64(val, cfg.compression_level.to_u64())
+                cfg.compression_level = if lvl > 9 { 9u8 } else { lvl.to_u8() }
+            } else if key == "login-ratelimit" {
+                cfg.login_ratelimit_ms = parse_u64(val, cfg.login_ratelimit_ms)
+            } else if key == "connection-timeout" {
+                cfg.connection_timeout_ms = parse_u64(val, cfg.connection_timeout_ms)
+            } else if key == "read-timeout" {
+                cfg.read_timeout_ms = parse_u64(val, cfg.read_timeout_ms)
+            } else if key == "haproxy-protocol" {
+                cfg.haproxy_protocol = parse_bool(val, cfg.haproxy_protocol)
+            } else if key == "haproxy-trusted-proxies" {
+                cfg.haproxy_trusted = parse_string_array(val)
+            } else if key == "accepts-transfers" {
+                cfg.accepts_transfers = parse_bool(val, cfg.accepts_transfers)
+            } else if key == "strip-chat-signing" {
+                cfg.strip_chat_signing = parse_bool(val, cfg.strip_chat_signing)
+            } else if key == "bungee-plugin-message-channel" {
+                cfg.bungee_plugin_message_channel = parse_bool(val, cfg.bungee_plugin_message_channel)
+            }
+        } else if section == "via" {
+            if key == "enabled" {
+                cfg.via_enabled = parse_bool(val, cfg.via_enabled)
+            } else if key == "min-protocol" {
+                cfg.via_min_protocol = parse_u64(val, cfg.via_min_protocol.to_u64()).to_u32()
+            } else if key == "max-protocol" {
+                cfg.via_max_protocol = parse_u64(val, cfg.via_max_protocol.to_u64()).to_u32()
+            } else if key == "default-backend-protocol" {
+                cfg.via_default_backend_protocol = parse_u64(val, cfg.via_default_backend_protocol.to_u64()).to_u32()
+            }
+        } else if section == "via.backend-protocols" {
+            cfg.via_backend_protocols.insert(key, parse_u64(val, cfg.via_default_backend_protocol.to_u64()).to_u32())
+        } else if section == "auth" {
+            if key == "mode" {
+                cfg.auth_mode = std.text.ascii_lower_str(unquote(val))
+            }
+        } else if section == "bans" {
+            if key == "enabled" {
+                cfg.bans_enabled = parse_bool(val, cfg.bans_enabled)
+            } else if key == "file" {
+                let f = unquote(val)
+                if f.len() > 0 && f.len() <= 256 {
+                    cfg.bans_file = f
+                }
+            }
+        } else if section == "geyser" {
+            if key == "enabled" {
+                cfg.bedrock_enabled = parse_bool(val, cfg.bedrock_enabled)
+            } else if key == "bind" {
+                cfg.bedrock_bind = unquote(val)
+            } else if key == "online-mode" {
+                cfg.bedrock_online = parse_bool(val, cfg.bedrock_online)
+            } else if key == "transport" {
+                cfg.bedrock_transport = std.text.ascii_lower_str(unquote(val))
+            } else if key == "username-prefix" {
+                cfg.bedrock_username_prefix = unquote(val)
+            } else if key == "replace-spaces" {
+                cfg.bedrock_replace_spaces = unquote(val)
+            } else if key == "auth-type" {
+                let at = std.text.ascii_lower_str(unquote(val))
+                if at == "offline" {
+                    cfg.bedrock_online = false
+                } else if at == "online" {
+                    cfg.bedrock_online = true
+                }
+            }
+        } else if section == "antibot" || section == "anti-bot" {
+            if key == "enabled" {
+                cfg.antibot_enabled = parse_bool(val, cfg.antibot_enabled)
+            } else if key == "max-connections-per-ip" {
+                cfg.antibot_max_per_ip = parse_u64(val, cfg.antibot_max_per_ip)
+            } else if key == "max-global-connections" {
+                cfg.antibot_max_global = parse_u64(val, cfg.antibot_max_global)
+            } else if key == "connections-per-ip-per-minute" {
+                cfg.antibot_connections_per_minute = parse_u64(val, cfg.antibot_connections_per_minute)
+            } else if key == "ping-before-join" {
+                cfg.antibot_ping_before_join = parse_bool(val, cfg.antibot_ping_before_join)
+            } else if key == "ping-ttl-secs" {
+                cfg.antibot_ping_ttl_secs = parse_u64(val, cfg.antibot_ping_ttl_secs)
+            } else if key == "blocked-ips" {
+                cfg.antibot_blocked_ips = parse_string_array(val)
+            }
+        } else if section == "limbo" {
+            if key == "enabled" {
+                cfg.limbo_enabled = parse_bool(val, cfg.limbo_enabled)
+            } else if key == "reconnect-on-backend-drop" {
+                cfg.limbo_reconnect = parse_bool(val, cfg.limbo_reconnect)
+            } else if key == "verify-timeout-secs" {
+                cfg.limbo_verify_timeout_secs = parse_u64(val, cfg.limbo_verify_timeout_secs)
+            } else if key == "verify-cache-ttl-secs" {
+                cfg.limbo_verify_cache_ttl_secs = parse_u64(val, cfg.limbo_verify_cache_ttl_secs)
+            } else if key == "reconnect-max-wait-secs" {
+                cfg.limbo_reconnect_max_wait_secs = parse_u64(val, cfg.limbo_reconnect_max_wait_secs)
+            } else if key == "brand" {
+                cfg.limbo_brand = unquote(val)
+            }
+        } else if section == "skins" {
+            if key == "enabled" {
+                cfg.skins_enabled = parse_bool(val, cfg.skins_enabled)
+            }
+        } else if section == "luckperms" {
+            if key == "enabled" {
+                cfg.luckperms_enabled = parse_bool(val, cfg.luckperms_enabled)
+            } else if key == "default-group" {
+                cfg.luckperms_default_group = unquote(val)
+            }
+        } else if section == "plhide" {
+            if key == "enabled" {
+                cfg.plhide_enabled = parse_bool(val, cfg.plhide_enabled)
+            } else if key == "mode" {
+                cfg.plhide_mode = std.text.ascii_lower_str(unquote(val))
+            } else if key == "commands" {
+                cfg.plhide_commands = parse_string_array(val)
+            } else if key == "bypass-permission" {
+                cfg.plhide_bypass_permission = unquote(val)
+            }
+        } else if section == "telemetry" {
+            if key == "tcp-info-enabled" {
+                cfg.telemetry_tcp_info_enabled = parse_bool(val, cfg.telemetry_tcp_info_enabled)
+            } else if key == "tcp-info-channel" {
+                cfg.telemetry_channel = unquote(val)
+            } else if key == "metrics-bind" {
+                cfg.telemetry_metrics_bind = unquote(val)
+            }
+        }
+    }
+    cfg
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn is_truthy_env(v: str) -> bool {
+    let t = std.text.ascii_lower_str(v.trim())
+    t == "1" || t == "true" || t == "yes"
+}
+
+priv fn eula_accepted_file(config_dir: str) -> bool needs { std.sys.Fs } {
+    let path = join_path(config_dir, "eula.txt")
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else { return false }
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("eula=") {
+            let v = std.text.ascii_lower_str(t[5..t.len()].trim())
+            if v == "true" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Loads configuration from CLI args (`--config`, `--data-dir`, `--accept-eula`,
+/// `--check-config`, `--help`). Returns `None` after printing a diagnostic on any
+/// missing/invalid file, refused EULA, or unsupported security configuration.
+pub fn load_config(args: Vec<str>) -> Option<Config> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let config_path = ""
+    let data_dir_arg = ""
+    let accept_eula_arg = false
+    let check_only = false
+    let start = if args.len() > 0 && !args[0].starts_with("-") { 1u64 } else { 0u64 }
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if a == "--config" || a == "-c" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: --config requires a file path")
+                return .None
+            }
+            config_path = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if a == "--data-dir" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: --data-dir requires a directory path")
+                return .None
+            }
+            data_dir_arg = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if a == "--accept-eula" {
+            accept_eula_arg = true
+            i += 1
+            continue
+        }
+        if a == "--check-config" {
+            check_only = true
+            i += 1
+            continue
+        }
+        if a == "--help" || a == "-h" {
+            let _ = try { std.sys.Stdio.write_out(USAGE)? } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: failed to write usage to stdout") },
+            }
+            return .None
+        }
+        std.sys.Stdio.eprintln("error: unknown argument: $a")
+        return .None
+    }
+
+    let path = if config_path.len() > 0 {
+        config_path
+    } else if fs_exists("proxy.toml") {
+        "proxy.toml"
+    } else if fs_exists("velocity.toml") {
+        "velocity.toml"
+    } else {
+        std.sys.Stdio.eprintln("error: config file proxy.toml/velocity.toml not found (use --config <path>)")
+        return .None
+    }
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else {
+        std.sys.Stdio.eprintln("error: failed to read config file $path")
+        return .None
+    }
+    let config_dir = parent_dir(path.clone())
+    let cfg = parse_config_text(text, config_dir)
+
+    let env_eula = std.sys.Env.var("BEICHEN_ACCEPT_EULA") ?? ""
+    let accepted = accept_eula_arg || is_truthy_env(env_eula) || eula_accepted_file(cfg.config_dir)
+    if !accepted {
+        let eula_path = join_path(cfg.config_dir, "eula.txt")
+        if !fs_exists(eula_path.clone()) {
+            let _ = try { std.sys.Fs.write(eula_path.clone(), std.bytes.of_str(DEFAULT_EULA_TXT))?; true } catch { std.sys.IoError { .. } => false }
+        }
+        std.sys.Stdio.eprintln("You need to agree to the Minecraft EULA (https://aka.ms/MinecraftEULA) in order to run XBeichen Proxy.")
+        std.sys.Stdio.eprintln("Edit $eula_path and set `eula=true` (or pass --accept-eula / BEICHEN_ACCEPT_EULA=1).")
+        return .None
+    }
+
+    let data_dir = if data_dir_arg.len() > 0 {
+        data_dir_arg
+    } else {
+        let env_data = std.sys.Env.var("BEICHEN_DATA_DIR") ?? ""
+        if env_data.trim().len() > 0 {
+            env_data.trim().clone()
+        } else {
+            join_path(cfg.config_dir, "vanilla-data")
+        }
+    }
+    cfg.data_dir = data_dir
+
+    // Resolve the forwarding secret (inline or relative to the config file).
+    if cfg.secret.trim().len() == 0 && cfg.secret_file.trim().len() > 0 {
+        let secret_path = join_path(cfg.config_dir, cfg.secret_file)
+        let secret_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(secret_path.clone())?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        match secret_opt {
+            .Some(secret_text) => {
+                cfg.secret = secret_text.trim().clone()
+            },
+            .None => {
+                if cfg.forwarding_mode == "modern" || cfg.forwarding_mode == "legacy" {
+                    std.sys.Stdio.eprintln("error: forwarding secret file not found or unreadable: $secret_path")
+                    return .None
+                }
+            },
+        }
+    }
+
+    if cfg.forwarding_mode == "modern" && cfg.secret.trim().len() == 0 {
+        std.sys.Stdio.eprintln("error: modern forwarding requires forwarding-secret or forwarding-secret-file")
+        return .None
+    }
+    if cfg.forwarding_mode != "modern" && cfg.forwarding_mode != "legacy" && cfg.forwarding_mode != "none" {
+        std.sys.Stdio.eprintln("error: unsupported player-info-forwarding-mode `${cfg.forwarding_mode}`")
+        return .None
+    }
+    if cfg.auth_mode != "disabled" {
+        std.sys.Stdio.eprintln("error: auth.mode `${cfg.auth_mode}` is not supported by this build (only \"disabled\")")
+        return .None
+    }
+    if cfg.bans_enabled && cfg.bans_file.trim().is_empty() {
+        std.sys.Stdio.eprintln("error: bans.file cannot be empty when bans.enabled = true")
+        return .None
+    }
+    if cfg.haproxy_protocol && cfg.haproxy_trusted.len() == 0 {
+        std.sys.Stdio.eprintln("error: advanced.haproxy-protocol requires non-empty haproxy-trusted-proxies (fail closed against IP spoofing)")
+        return .None
+    }
+    if !valid_username_config_part(cfg.bedrock_username_prefix) {
+        std.sys.Stdio.eprintln("error: invalid [geyser].username-prefix `${cfg.bedrock_username_prefix}`: must be ASCII and at most 16 bytes")
+        return .None
+    }
+    if !valid_username_config_part(cfg.bedrock_replace_spaces) {
+        std.sys.Stdio.eprintln("error: invalid [geyser].replace-spaces `${cfg.bedrock_replace_spaces}`: must be ASCII and at most 16 bytes")
+        return .None
+    }
+
+    // Select the primary backend from `try` order or the first configured server.
+    if cfg.try_order.len() > 0 {
+        for i in 0..cfg.try_order.len() {
+            let name = cfg.try_order[i].clone()
+            let addr_opt = cfg.backends.lookup(name.clone())
+            if addr_opt is .Some(addr) {
+                let a = addr.clone()
+                cfg.server_name = name
+                cfg.backend = a
+                break
+            }
+        }
+    } else if cfg.backends.len() > 0 {
+        let names: Vec<str> = Vec.with_capacity(cfg.backends.len())
+        let keys = cfg.backends.keys_view()
+        for i in 0..keys.len() {
+            names.push(keys[i].clone())
+        }
+        if names.len() > 0 {
+            let name = names[0].clone()
+            let addr_opt = cfg.backends.lookup(name.clone())
+            if addr_opt is .Some(addr) {
+                let a = addr.clone()
+                cfg.server_name = name
+                cfg.backend = a
+            }
+        }
+    }
+    if cfg.backend.trim().len() == 0 {
+        std.sys.Stdio.eprintln("error: no backend server configured under [servers]")
+        return .None
+    }
+
+    // Optional favicon next to the config or in the data directory.
+    let icon_a = join_path(cfg.config_dir, "server-icon.png")
+    let icon_b = join_path(cfg.data_dir, "server-icon.png")
+    if fs_exists(icon_a.clone()) {
+        cfg.favicon_path = icon_a
+    } else if fs_exists(icon_b.clone()) {
+        cfg.favicon_path = icon_b
+    }
+
+    if check_only {
+        let msg = "Config OK: bind=${cfg.bind} backend=${cfg.backend} forwarding=${cfg.forwarding_mode} via=${cfg.via_min_protocol}-${cfg.via_max_protocol} geyser=${cfg.bedrock_enabled}\n"
+        let _ = try { std.sys.Stdio.write_out(msg)? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: failed to write config status to stdout") },
+        }
+        return .None
+    }
+    .Some(cfg)
+}

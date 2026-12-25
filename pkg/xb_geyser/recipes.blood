@@ -1,0 +1,1244 @@
+/// Runtime vanilla recipe projection for Bedrock `CraftingData`.
+///
+/// Reads `menu/recipes.json`, `menu/cooking.json`, `menu/stonecutting.json`,
+/// `data/items.json` and `data/tags.json` from the runtime data directory. No
+/// recipe assets are embedded: every shaped/shapeless recipe is resolved
+/// against the loaded Bedrock mapping (`java_items` indexed by Java item ID,
+/// `item_registry` for network IDs) and the Java recipe-book display order
+/// (`RecipeDisplayId.index` from the sorted recipe table).
+namespace xb_geyser
+
+pub const RECIPE_MAX_FILE_BYTES: u64 = 8_388_608u64
+pub const RECIPE_MAX_REGISTRY_BYTES: u64 = 16_777_216u64
+pub const RECIPE_MAX_ROWS: u64 = 8192u64
+pub const RECIPE_MAX_ENTRIES: u64 = 8192u64
+pub const RECIPE_MAX_EXPANSIONS: u64 = 32u64
+pub const RECIPE_MAX_OPTIONS: u64 = 64u64
+pub const RECIPE_MAX_ITEMS: u64 = 32_768u64
+pub const RECIPE_MAX_TAGS: u64 = 2048u64
+pub const RECIPE_MAX_TAG_IDS: u64 = 1024u64
+
+pub const RECIPE_KIND_SHAPED: u8 = 0u8
+pub const RECIPE_KIND_SHAPELESS: u8 = 1u8
+
+pub struct RecipeSlot {
+    pub name: str
+    pub network_id: i16
+    pub metadata: u32
+    pub empty: bool
+}
+
+pub struct RecipeEntry {
+    pub network_id: u32
+    pub java_id: i32
+    pub kind: u8
+    pub width: u8
+    pub height: u8
+    pub inputs: Vec<RecipeSlot>
+    pub output_name: str
+    pub output_network_id: i16
+    pub output_metadata: u32
+    pub output_block_runtime_id: i32
+    pub output_count: u16
+    pub output_is_shield: bool
+    pub symmetric: bool
+    pub recipe_id: str
+}
+
+priv struct RecipeOption {
+    name: str
+    network_id: i16
+    metadata: u32
+}
+
+priv struct ResolvedItem {
+    name: str
+    network_id: i16
+    metadata: u32
+    block_runtime_id: i32
+    is_shield: bool
+}
+
+priv struct RawKey {
+    ch: u8
+    names: Vec<str>
+}
+
+priv struct RawRecipe {
+    kind: u8
+    id: str
+    width: u8
+    height: u8
+    rows: Vec<str>
+    keys: Vec<RawKey>
+    slots: Vec<Vec<str>>
+    output_name: str
+    output_count: u16
+}
+
+priv struct DisplayRow {
+    id: str
+    displays: u32
+}
+
+priv struct ParsedRecipes {
+    rows: Vec<RawRecipe>
+    displays: Vec<DisplayRow>
+}
+
+priv struct TagEntry {
+    name: str
+    ids: Vec<u32>
+}
+
+priv fn key_eq(key: [u8], want: str) -> bool {
+    let n = want.len()
+    if key.len() != n {
+        return false
+    }
+    for i in 0..n {
+        if key[i] != want.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn normalize_java_name(name: str) -> str {
+    if name.contains(":") {
+        name.clone()
+    } else {
+        "minecraft:${name}"
+    }
+}
+
+priv fn wool_color_index(color: str) -> Option<u32> {
+    if color == "white" {
+        return .Some(0u32)
+    }
+    if color == "orange" {
+        return .Some(1u32)
+    }
+    if color == "magenta" {
+        return .Some(2u32)
+    }
+    if color == "light_blue" {
+        return .Some(3u32)
+    }
+    if color == "yellow" {
+        return .Some(4u32)
+    }
+    if color == "lime" {
+        return .Some(5u32)
+    }
+    if color == "pink" {
+        return .Some(6u32)
+    }
+    if color == "gray" {
+        return .Some(7u32)
+    }
+    if color == "light_gray" {
+        return .Some(8u32)
+    }
+    if color == "cyan" {
+        return .Some(9u32)
+    }
+    if color == "purple" {
+        return .Some(10u32)
+    }
+    if color == "blue" {
+        return .Some(11u32)
+    }
+    if color == "brown" {
+        return .Some(12u32)
+    }
+    if color == "green" {
+        return .Some(13u32)
+    }
+    if color == "red" {
+        return .Some(14u32)
+    }
+    if color == "black" {
+        return .Some(15u32)
+    }
+    .None
+}
+
+/// Bedrock bed/banner color metadata (same table as vanilla BDS projection).
+priv fn color_meta(java_name: str) -> Option<u32> {
+    let short = if java_name.starts_with("minecraft:") {
+        java_name[10u64..java_name.len()].clone()
+    } else {
+        java_name.clone()
+    }
+    if short == "straw_bed" {
+        return .None
+    }
+    if short.ends_with("_bed") && short.len() >= 4u64 {
+        let color = short[0u64..(short.len() - 4u64)].clone()
+        return wool_color_index(color)
+    }
+    if short.ends_with("_banner") && short.len() >= 7u64 {
+        let color = short[0u64..(short.len() - 7u64)].clone()
+        match wool_color_index(color) {
+            .Some(idx) => return .Some(15u32 - idx),
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+priv fn read_bounded_file(path: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let data_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(data) = data_opt else { return .None }
+    if data.len() == 0u64 || data.len() > max_bytes {
+        return .None
+    }
+    .Some(data)
+}
+
+priv fn parse_items_json(bytes: [u8]) -> Option<Map<str, u32>> fails { std.json.Bad } {
+    let p = std.json.Pull.new(bytes)
+    p.enter_object()?
+    let map: Map<str, u32> = Map.new()
+    let count: u64 = 0u64
+    loop {
+        let ko = p.next_field_key()?
+        let .Some(key) = ko else { break }
+        if key_eq(key, "items") {
+            p.enter_array()?
+            loop {
+                let ek = p.next_elem_kind()?
+                if ek.is_none() {
+                    break
+                }
+                if ek is .Some(std.json.Kind.Object) {
+                    p.enter_object()?
+                    let id: i64 = -1i64
+                    let name = ""
+                    loop {
+                        let fo = p.next_field_key()?
+                        let .Some(fkey) = fo else { break }
+                        if key_eq(fkey, "id") {
+                            id = p.read_i64()?
+                        } else if key_eq(fkey, "name") {
+                            name = p.read_str()?
+                        } else {
+                            p.skip_value()?
+                        }
+                    }
+                    if id >= 0i64 && !name.is_empty() && count < RECIPE_MAX_ITEMS {
+                        if !map.contains_str(name) {
+                            map.insert(name.clone(), id.to_u32())
+                            count += 1u64
+                        }
+                    }
+                } else {
+                    p.skip_value()?
+                }
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    .Some(map)
+}
+
+priv fn parse_item_tags_json(bytes: [u8]) -> Option<Vec<TagEntry>> fails { std.json.Bad } {
+    let p = std.json.Pull.new(bytes)
+    p.enter_object()?
+    let tags: Vec<TagEntry> = Vec.new()
+    loop {
+        let ko = p.next_field_key()?
+        let .Some(key) = ko else { break }
+        if key_eq(key, "minecraft:item") {
+            p.enter_object()?
+            loop {
+                let to = p.next_field_key()?
+                let .Some(tkey) = to else { break }
+                if tags.len() >= RECIPE_MAX_TAGS {
+                    p.skip_value()?
+                } else {
+                    let name_opt: Option<str> = try {
+                        .Some(std.text.from_utf8_slice(tkey)?)
+                    } catch {
+                        std.Malformed { .. } => .None,
+                    }
+                    match name_opt {
+                        .Some(tname) => {
+                            let ids: Vec<u32> = Vec.new()
+                            if p.peek_kind()? is .Array {
+                                p.enter_array()?
+                                loop {
+                                    let ek = p.next_elem_kind()?
+                                    if ek.is_none() {
+                                        break
+                                    }
+                                    if ek is .Some(std.json.Kind.Number) && ids.len() < RECIPE_MAX_TAG_IDS {
+                                        let v = p.read_u64()?
+                                        ids.push(v.to_u32())
+                                    } else {
+                                        p.skip_value()?
+                                    }
+                                }
+                            } else {
+                                p.skip_value()?
+                            }
+                            if !ids.is_empty() {
+                                tags.push(TagEntry { name: tname, ids: ids })
+                            }
+                        },
+                        .None => {
+                            p.skip_value()?
+                        },
+                    }
+                }
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    .Some(tags)
+}
+
+priv fn parse_ing_names(mut p: std.json.Pull) -> Option<Vec<str>> fails { std.json.Bad } {
+    let names: Vec<str> = Vec.new()
+    let k = p.peek_kind()?
+    if k is .Str {
+        names.push(p.read_str()?)
+    } else if k is .Array {
+        p.enter_array()?
+        loop {
+            let ek = p.next_elem_kind()?
+            if ek.is_none() {
+                break
+            }
+            if ek is .Some(std.json.Kind.Str) && names.len() < RECIPE_MAX_OPTIONS {
+                names.push(p.read_str()?)
+            } else {
+                p.skip_value()?
+            }
+        }
+    } else {
+        p.skip_value()?
+        return .None
+    }
+    .Some(names)
+}
+
+priv fn parse_result(mut p: std.json.Pull) -> Option<(str, u16)> fails { std.json.Bad } {
+    let k = p.peek_kind()?
+    if k is .Str {
+        let id = p.read_str()?
+        if id.is_empty() {
+            return .None
+        }
+        return .Some((id, 1u16))
+    }
+    if !(k is .Object) {
+        p.skip_value()?
+        return .None
+    }
+    p.enter_object()?
+    let id = ""
+    let count: u16 = 1u16
+    loop {
+        let fo = p.next_field_key()?
+        let .Some(fkey) = fo else { break }
+        if key_eq(fkey, "id") {
+            id = p.read_str()?
+        } else if key_eq(fkey, "count") {
+            let v = p.read_u64()?
+            count = if v == 0u64 {
+                1u16
+            } else if v > 65535u64 {
+                65535u16
+            } else {
+                v.to_u16()
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    if id.is_empty() {
+        return .None
+    }
+    .Some((id, count))
+}
+
+priv fn shrink_pattern(rows: Vec<str>) -> Option<(Vec<str>, u8, u8)> {
+    if rows.is_empty() {
+        return .None
+    }
+    let max_cols: u64 = 0u64
+    for i in 0..rows.len() {
+        if rows[i].len() > max_cols {
+            max_cols = rows[i].len()
+        }
+    }
+    if max_cols == 0u64 {
+        return .None
+    }
+    let top: u64 = rows.len()
+    let bottom: u64 = 0u64
+    let left: u64 = max_cols
+    let right: u64 = 0u64
+    for y in 0..rows.len() {
+        let row = rows[y]
+        for x in 0..row.len() {
+            let c = row.byte(x)
+            if c != 32u8 {
+                if y < top {
+                    top = y
+                }
+                if y + 1u64 > bottom {
+                    bottom = y + 1u64
+                }
+                if x < left {
+                    left = x
+                }
+                if x + 1u64 > right {
+                    right = x + 1u64
+                }
+            }
+        }
+    }
+    if top >= bottom || left >= right {
+        return .None
+    }
+    let w = right - left
+    let h = bottom - top
+    if w == 0u64 || h == 0u64 || w > 3u64 || h > 3u64 {
+        return .None
+    }
+    let out: Vec<str> = Vec.with_capacity(h)
+    for y in top..bottom {
+        let row = rows[y]
+        let s = std.text.with_capacity(w)
+        for x in left..right {
+            let c = if x < row.len() { row.byte(x) } else { 32u8 }
+            if c >= 128u8 {
+                return .None
+            }
+            s.push_byte(c)
+        }
+        out.push(move s)
+    }
+    .Some((out, w.to_u8(), h.to_u8()))
+}
+
+priv fn has_key_char(keys: Vec<RawKey>, ch: u8) -> bool {
+    for i in 0..keys.len() {
+        if keys[i].ch == ch {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_recipes_json(bytes: [u8]) -> Option<ParsedRecipes> fails { std.json.Bad } {
+    let p = std.json.Pull.new(bytes)
+    p.enter_array()?
+    let rows: Vec<RawRecipe> = Vec.new()
+    let displays: Vec<DisplayRow> = Vec.new()
+    loop {
+        let ek = p.next_elem_kind()?
+        if ek.is_none() {
+            break
+        }
+        if !(ek is .Some(std.json.Kind.Object)) {
+            p.skip_value()?
+        } else {
+            p.enter_object()?
+            let id = ""
+            let rtype = ""
+            let pattern: Vec<str> = Vec.new()
+            let keys: Vec<RawKey> = Vec.new()
+            let ingredients: Vec<Vec<str>> = Vec.new()
+            let result_opt: Option<(str, u16)> = .None
+            let mat_min: i64 = 1i64
+            let mat_max: i64 = 1i64
+            let saw_mat = false
+            let bad_ing = false
+            loop {
+                let fo = p.next_field_key()?
+                let .Some(fkey) = fo else { break }
+                if key_eq(fkey, "_id") {
+                    id = p.read_str()?
+                } else if key_eq(fkey, "type") {
+                    rtype = p.read_str()?
+                } else if key_eq(fkey, "pattern") {
+                    if p.peek_kind()? is .Array {
+                        p.enter_array()?
+                        loop {
+                            let pe = p.next_elem_kind()?
+                            if pe.is_none() {
+                                break
+                            }
+                            if pe is .Some(std.json.Kind.Str) && pattern.len() < 8u64 {
+                                pattern.push(p.read_str()?)
+                            } else {
+                                p.skip_value()?
+                            }
+                        }
+                    } else {
+                        p.skip_value()?
+                    }
+                } else if key_eq(fkey, "key") {
+                    if p.peek_kind()? is .Object {
+                        p.enter_object()?
+                        loop {
+                            let ko = p.next_field_key()?
+                            let .Some(kbytes) = ko else { break }
+                            if keys.len() >= 16u64 {
+                                p.skip_value()?
+                            } else {
+                                let ch = if kbytes.len() > 0u64 { kbytes[0] } else { 32u8 }
+                                let names_opt = parse_ing_names(mut p)?
+                                match names_opt {
+                                    .Some(names) => keys.push(RawKey { ch: ch, names: names }),
+                                    .None => bad_ing = true,
+                                }
+                            }
+                        }
+                    } else {
+                        p.skip_value()?
+                    }
+                } else if key_eq(fkey, "ingredients") {
+                    if p.peek_kind()? is .Array {
+                        p.enter_array()?
+                        loop {
+                            let ie = p.next_elem_kind()?
+                            if ie.is_none() {
+                                break
+                            }
+                            if ingredients.len() >= 16u64 {
+                                p.skip_value()?
+                            } else {
+                                let names_opt = parse_ing_names(mut p)?
+                                match names_opt {
+                                    .Some(names) => ingredients.push(move names),
+                                    .None => bad_ing = true,
+                                }
+                            }
+                        }
+                    } else {
+                        p.skip_value()?
+                    }
+                } else if key_eq(fkey, "result") {
+                    result_opt = parse_result(mut p)?
+                } else if key_eq(fkey, "material_count") {
+                    let mk = p.peek_kind()?
+                    if mk is .Object {
+                        p.enter_object()?
+                        mat_min = 1i64
+                        mat_max = 8i64
+                        saw_mat = true
+                        loop {
+                            let mo = p.next_field_key()?
+                            let .Some(mkey) = mo else { break }
+                            if key_eq(mkey, "min") {
+                                mat_min = p.read_i64()?
+                            } else if key_eq(mkey, "max") {
+                                mat_max = p.read_i64()?
+                            } else {
+                                p.skip_value()?
+                            }
+                        }
+                    } else if mk is .Number {
+                        let v = p.read_i64()?
+                        mat_min = v
+                        mat_max = v
+                        saw_mat = true
+                    } else {
+                        p.skip_value()?
+                    }
+                } else {
+                    p.skip_value()?
+                }
+            }
+
+            if !id.is_empty() && !rtype.is_empty() && rows.len() < RECIPE_MAX_ROWS {
+                if rtype == "minecraft:crafting_shaped" {
+                    let shrunk_opt = shrink_pattern(pattern)
+                    let .Some((shrunk, width, height)) = shrunk_opt else {
+                        continue
+                    }
+                    let .Some((out_name, out_count)) = result_opt else {
+                        continue
+                    }
+                    if bad_ing {
+                        continue
+                    }
+                    let keys_ok = true
+                    for yi in 0..shrunk.len() {
+                        let r = shrunk[yi]
+                        for xi in 0..r.len() {
+                            let ch = r.byte(xi)
+                            if ch != 32u8 && !has_key_char(keys, ch) {
+                                keys_ok = false
+                                break
+                            }
+                        }
+                        if !keys_ok {
+                            break
+                        }
+                    }
+                    if keys_ok {
+                        displays.push(DisplayRow { id: id.clone(), displays: 1u32 })
+                        rows.push(RawRecipe {
+                            kind: RECIPE_KIND_SHAPED,
+                            id: id.clone(),
+                            width: width,
+                            height: height,
+                            rows: shrunk,
+                            keys: keys,
+                            slots: Vec.new(),
+                            output_name: out_name,
+                            output_count: out_count,
+                        })
+                    }
+                } else if rtype == "minecraft:crafting_shapeless" {
+                    let .Some((out_name, out_count)) = result_opt else {
+                        continue
+                    }
+                    if bad_ing || ingredients.is_empty() {
+                        continue
+                    }
+                    displays.push(DisplayRow { id: id.clone(), displays: 1u32 })
+                    rows.push(RawRecipe {
+                        kind: RECIPE_KIND_SHAPELESS,
+                        id: id.clone(),
+                        width: 0u8,
+                        height: 0u8,
+                        rows: Vec.new(),
+                        keys: Vec.new(),
+                        slots: ingredients,
+                        output_name: out_name,
+                        output_count: out_count,
+                    })
+                } else if rtype == "minecraft:crafting_transmute" {
+                    let d = if saw_mat {
+                        if mat_max >= mat_min {
+                            (mat_max - mat_min + 1i64).to_u32()
+                        } else {
+                            0u32
+                        }
+                    } else {
+                        1u32
+                    }
+                    displays.push(DisplayRow { id: id.clone(), displays: d })
+                } else if rtype == "minecraft:crafting_dye"
+                    || rtype == "minecraft:crafting_imbue"
+                    || rtype == "minecraft:smithing_transform"
+                    || rtype == "minecraft:smithing_trim"
+                {
+                    displays.push(DisplayRow { id: id.clone(), displays: 1u32 })
+                }
+            }
+        }
+    }
+    .Some(ParsedRecipes { rows: rows, displays: displays })
+}
+
+priv fn parse_display_only_json(bytes: [u8]) -> Option<Vec<DisplayRow>> fails { std.json.Bad } {
+    let p = std.json.Pull.new(bytes)
+    p.enter_array()?
+    let out: Vec<DisplayRow> = Vec.new()
+    loop {
+        let ek = p.next_elem_kind()?
+        if ek.is_none() {
+            break
+        }
+        if ek is .Some(std.json.Kind.Object) {
+            p.enter_object()?
+            let id = ""
+            loop {
+                let fo = p.next_field_key()?
+                let .Some(fkey) = fo else { break }
+                if key_eq(fkey, "_id") {
+                    id = p.read_str()?
+                } else {
+                    p.skip_value()?
+                }
+            }
+            if !id.is_empty() && out.len() < RECIPE_MAX_ROWS {
+                out.push(DisplayRow { id: id.clone(), displays: 1u32 })
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    .Some(out)
+}
+
+priv fn load_items_map(base: str, m: Mapping) -> Map<str, u32> needs { std.sys.Fs } {
+    let map: Map<str, u32> = Map.new()
+    let bytes_opt = read_bounded_file("${base}/data/items.json", RECIPE_MAX_REGISTRY_BYTES)
+    if bytes_opt is .Some(bytes) {
+        let parsed: Option<Map<str, u32>> = try {
+            parse_items_json(bytes.view_of())?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if parsed is .Some(found) {
+            return found
+        }
+    }
+    for i in 0..m.java_items.len() {
+        let nm = m.java_items[i].name
+        if !nm.is_empty() && !map.contains_str(nm) && map.len() < RECIPE_MAX_ITEMS {
+            map.insert(nm.clone(), i.to_u32())
+        }
+    }
+    map
+}
+
+priv fn load_tags(base: str) -> Vec<TagEntry> needs { std.sys.Fs } {
+    let bytes_opt = read_bounded_file("${base}/data/tags.json", RECIPE_MAX_REGISTRY_BYTES)
+    let .Some(bytes) = bytes_opt else { return Vec.new() }
+    let parsed: Option<Vec<TagEntry>> = try {
+        parse_item_tags_json(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => v,
+        .None => Vec.new(),
+    }
+}
+
+priv fn load_display_rows(path: str) -> Vec<DisplayRow> needs { std.sys.Fs } {
+    let bytes_opt = read_bounded_file(path, RECIPE_MAX_FILE_BYTES)
+    let .Some(bytes) = bytes_opt else { return Vec.new() }
+    let parsed: Option<Vec<DisplayRow>> = try {
+        parse_display_only_json(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => v,
+        .None => Vec.new(),
+    }
+}
+
+priv fn load_parsed_recipes(base: str) -> Option<ParsedRecipes> needs { std.sys.Fs } {
+    let bytes_opt = read_bounded_file("${base}/menu/recipes.json", RECIPE_MAX_FILE_BYTES)
+    let .Some(bytes) = bytes_opt else { return .None }
+    let parsed: Option<ParsedRecipes> = try {
+        parse_recipes_json(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    parsed
+}
+
+priv fn resolve_java_item(
+    m: Mapping,
+    items_map: Map<str, u32>,
+    reg_map: Map<str, i16>,
+    java_name: str,
+    default_meta: u32,
+    shield_nid: i16,
+) -> Option<ResolvedItem> {
+    let full = normalize_java_name(java_name)
+    let .Some(jid) = items_map.lookup_str(full) else { return .None }
+    let idx = jid.to_u64()
+    if idx >= m.java_items.len() {
+        return .None
+    }
+    let it = m.java_items[idx]
+    if it.network_id == 0i16 {
+        return .None
+    }
+    let .Some(reg_nid) = reg_map.lookup_str(it.name) else { return .None }
+    if reg_nid != it.network_id {
+        return .None
+    }
+    let meta = match color_meta(full) {
+        .Some(v) => v,
+        .None => default_meta,
+    }
+    let is_shield = shield_nid != 0i16 && it.network_id == shield_nid
+    .Some(ResolvedItem {
+        name: it.name.clone(),
+        network_id: it.network_id,
+        metadata: meta,
+        block_runtime_id: it.block_runtime_id,
+        is_shield: is_shield,
+    })
+}
+
+priv fn option_exists(options: Vec<RecipeOption>, name: str, nid: i16, meta: u32) -> bool {
+    for i in 0..options.len() {
+        if options[i].network_id == nid && options[i].metadata == meta && options[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_ingredient_options(
+    m: Mapping,
+    items_map: Map<str, u32>,
+    reg_map: Map<str, i16>,
+    tags: Vec<TagEntry>,
+    shield_nid: i16,
+    names: Vec<str>,
+) -> Vec<RecipeOption> {
+    let out: Vec<RecipeOption> = Vec.new()
+    for ni in 0..names.len() {
+        if out.len() >= RECIPE_MAX_OPTIONS {
+            break
+        }
+        let raw = names[ni]
+        if raw.starts_with("#") && raw.len() > 1u64 {
+            let tag_name = raw[1u64..raw.len()].clone()
+            for ti in 0..tags.len() {
+                if tags[ti].name == tag_name {
+                    let ids = tags[ti].ids
+                    for ii in 0..ids.len() {
+                        if out.len() >= RECIPE_MAX_OPTIONS {
+                            break
+                        }
+                        let idx = ids[ii].to_u64()
+                        if idx < m.java_items.len() {
+                            let it = m.java_items[idx]
+                            if it.network_id != 0i16 {
+                                if reg_map.lookup_str(it.name) is .Some(reg_nid) {
+                                    if reg_nid == it.network_id {
+                                        if !option_exists(out, it.name, it.network_id, 0x7FFFu32) {
+                                            out.push(RecipeOption {
+                                                name: it.name.clone(),
+                                                network_id: it.network_id,
+                                                metadata: 0x7FFFu32,
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+        } else {
+            let opt_opt = resolve_java_item(m, items_map, reg_map, raw, 0x7FFFu32, shield_nid)
+            match opt_opt {
+                .Some(opt) => {
+                    if !option_exists(out, opt.name, opt.network_id, opt.metadata) {
+                        out.push(RecipeOption {
+                            name: opt.name.clone(),
+                            network_id: opt.network_id,
+                            metadata: opt.metadata,
+                        })
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    out
+}
+
+priv fn char_index(chars: Vec<u8>, ch: u8) -> u64 {
+    for i in 0..chars.len() {
+        if chars[i] == ch {
+            return i
+        }
+    }
+    0u64
+}
+
+priv fn cartesian_combos(lengths: Vec<u64>) -> Vec<Vec<u64>> {
+    let combos: Vec<Vec<u64>> = Vec.new()
+    if lengths.is_empty() {
+        return combos
+    }
+    for i in 0..lengths.len() {
+        if lengths[i] == 0u64 {
+            return combos
+        }
+    }
+    let empty: Vec<u64> = Vec.new()
+    combos.push(move empty)
+    for li in 0..lengths.len() {
+        let len = lengths[li]
+        let next: Vec<Vec<u64>> = Vec.new()
+        let stop = false
+        for bi in 0..combos.len() {
+            if stop {
+                break
+            }
+            let base = combos[bi]
+            for idx in 0..len {
+                if next.len() >= RECIPE_MAX_EXPANSIONS {
+                    stop = true
+                    break
+                }
+                let row: Vec<u64> = Vec.with_capacity(base.len() + 1u64)
+                for k in 0..base.len() {
+                    row.push(base[k])
+                }
+                row.push(idx)
+                next.push(move row)
+            }
+        }
+        combos = next
+    }
+    combos
+}
+
+priv fn unique_recipe_id(base: str, mut used: Map<str, bool>) -> str {
+    if !used.contains_str(base) {
+        used.insert(base.clone(), true)
+        return base.clone()
+    }
+    let suffix: u32 = 2u32
+    loop {
+        let candidate = "${base}_${suffix}"
+        if !used.contains_str(candidate) {
+            used.insert(candidate.clone(), true)
+            return candidate
+        }
+        suffix += 1u32
+    }
+}
+
+priv fn project_shaped(
+    m: Mapping,
+    row: RawRecipe,
+    java_id: i32,
+    items_map: Map<str, u32>,
+    reg_map: Map<str, i16>,
+    tags: Vec<TagEntry>,
+    shield_nid: i16,
+    mut used_ids: Map<str, bool>,
+    mut entries: Vec<RecipeEntry>,
+) {
+    let out_opt = resolve_java_item(m, items_map, reg_map, row.output_name, 0u32, shield_nid)
+    let .Some(out) = out_opt else { return }
+
+    let chars: Vec<u8> = Vec.new()
+    let opts: Vec<Vec<RecipeOption>> = Vec.new()
+    for yi in 0..row.rows.len() {
+        let r = row.rows[yi]
+        for xi in 0..r.len() {
+            let ch = r.byte(xi)
+            if ch != 32u8 {
+                let seen = false
+                for ci in 0..chars.len() {
+                    if chars[ci] == ch {
+                        seen = true
+                        break
+                    }
+                }
+                if !seen {
+                    let found = false
+                    let key_names: Vec<str> = Vec.new()
+                    for ki in 0..row.keys.len() {
+                        if row.keys[ki].ch == ch {
+                            for ni in 0..row.keys[ki].names.len() {
+                                key_names.push(row.keys[ki].names[ni].clone())
+                            }
+                            found = true
+                            break
+                        }
+                    }
+                    if !found {
+                        return
+                    }
+                    let resolved = resolve_ingredient_options(
+                        m, items_map, reg_map, tags, shield_nid, key_names,
+                    )
+                    if resolved.is_empty() {
+                        return
+                    }
+                    chars.push(ch)
+                    opts.push(move resolved)
+                }
+            }
+        }
+    }
+    if opts.is_empty() {
+        return
+    }
+
+    let symmetric = true
+    for yi in 0..row.rows.len() {
+        let r = row.rows[yi]
+        let w = r.len()
+        for x in 0..(w / 2u64) {
+            if r.byte(x) != r.byte(w - 1u64 - x) {
+                symmetric = false
+                break
+            }
+        }
+        if !symmetric {
+            break
+        }
+    }
+
+    let lengths: Vec<u64> = Vec.with_capacity(opts.len())
+    for ci in 0..opts.len() {
+        lengths.push(opts[ci].len())
+    }
+    let combos = cartesian_combos(lengths)
+    if combos.is_empty() {
+        return
+    }
+    let multi = combos.len() > 1u64
+
+    for vi in 0..combos.len() {
+        if entries.len() >= RECIPE_MAX_ENTRIES {
+            break
+        }
+        let combo = combos[vi]
+        let inputs: Vec<RecipeSlot> = Vec.with_capacity(row.width.to_u64() * row.height.to_u64())
+        for yi in 0..row.height.to_u64() {
+            let r = row.rows[yi]
+            for xi in 0..row.width.to_u64() {
+                let ch = if xi < r.len() { r.byte(xi) } else { 32u8 }
+                if ch == 32u8 {
+                    inputs.push(RecipeSlot {
+                        name: "",
+                        network_id: 0i16,
+                        metadata: 0x7FFFu32,
+                        empty: true,
+                    })
+                } else {
+                    let ci = char_index(chars, ch)
+                    let oi = combo[ci]
+                    let opt = opts[ci][oi]
+                    inputs.push(RecipeSlot {
+                        name: opt.name.clone(),
+                        network_id: opt.network_id,
+                        metadata: opt.metadata,
+                        empty: false,
+                    })
+                }
+            }
+        }
+        let recipe_id = if multi {
+            unique_recipe_id("${row.id}_v${vi}", mut used_ids)
+        } else {
+            unique_recipe_id(row.id, mut used_ids)
+        }
+        entries.push(RecipeEntry {
+            network_id: 0u32,
+            java_id: java_id,
+            kind: RECIPE_KIND_SHAPED,
+            width: row.width,
+            height: row.height,
+            inputs: inputs,
+            output_name: out.name.clone(),
+            output_network_id: out.network_id,
+            output_metadata: out.metadata,
+            output_block_runtime_id: out.block_runtime_id,
+            output_count: row.output_count,
+            output_is_shield: out.is_shield,
+            symmetric: symmetric,
+            recipe_id: recipe_id,
+        })
+    }
+}
+
+priv fn project_shapeless(
+    m: Mapping,
+    row: RawRecipe,
+    java_id: i32,
+    items_map: Map<str, u32>,
+    reg_map: Map<str, i16>,
+    tags: Vec<TagEntry>,
+    shield_nid: i16,
+    mut used_ids: Map<str, bool>,
+    mut entries: Vec<RecipeEntry>,
+) {
+    let out_opt = resolve_java_item(m, items_map, reg_map, row.output_name, 0u32, shield_nid)
+    let .Some(out) = out_opt else { return }
+
+    let opts: Vec<Vec<RecipeOption>> = Vec.new()
+    for si in 0..row.slots.len() {
+        let resolved = resolve_ingredient_options(
+            m, items_map, reg_map, tags, shield_nid, row.slots[si],
+        )
+        if resolved.is_empty() {
+            return
+        }
+        opts.push(move resolved)
+    }
+    if opts.is_empty() {
+        return
+    }
+
+    let lengths: Vec<u64> = Vec.with_capacity(opts.len())
+    for si in 0..opts.len() {
+        lengths.push(opts[si].len())
+    }
+    let combos = cartesian_combos(lengths)
+    if combos.is_empty() {
+        return
+    }
+    let multi = combos.len() > 1u64
+
+    for vi in 0..combos.len() {
+        if entries.len() >= RECIPE_MAX_ENTRIES {
+            break
+        }
+        let combo = combos[vi]
+        let inputs: Vec<RecipeSlot> = Vec.with_capacity(opts.len())
+        for si in 0..opts.len() {
+            let oi = combo[si]
+            let opt = opts[si][oi]
+            inputs.push(RecipeSlot {
+                name: opt.name.clone(),
+                network_id: opt.network_id,
+                metadata: opt.metadata,
+                empty: false,
+            })
+        }
+        let recipe_id = if multi {
+            unique_recipe_id("${row.id}_v${vi}", mut used_ids)
+        } else {
+            unique_recipe_id(row.id, mut used_ids)
+        }
+        entries.push(RecipeEntry {
+            network_id: 0u32,
+            java_id: java_id,
+            kind: RECIPE_KIND_SHAPELESS,
+            width: 0u8,
+            height: 0u8,
+            inputs: inputs,
+            output_name: out.name.clone(),
+            output_network_id: out.network_id,
+            output_metadata: out.metadata,
+            output_block_runtime_id: out.block_runtime_id,
+            output_count: row.output_count,
+            output_is_shield: out.is_shield,
+            symmetric: false,
+            recipe_id: recipe_id,
+        })
+    }
+}
+
+/// Load the runtime Java recipe table from `data_dir` and project it into
+/// Bedrock `CraftingData` entries mapped against `m`.
+pub fn load_recipe_entries(m: Mapping, data_dir: str) -> Vec<RecipeEntry> needs { std.sys.Fs } {
+    let base = if data_dir.is_empty() { "." } else { data_dir.clone() }
+    let parsed_opt = load_parsed_recipes(base)
+    let .Some(parsed) = parsed_opt else { return Vec.new() }
+
+    let items_map = load_items_map(base, m)
+    let tags = load_tags(base)
+
+    let reg_map: Map<str, i16> = Map.new()
+    for i in 0..m.item_registry.len() {
+        let nm = m.item_registry[i].name
+        if !nm.is_empty() && !reg_map.contains_str(nm) {
+            reg_map.insert(nm.clone(), m.item_registry[i].runtime_id)
+        }
+    }
+    let shield_nid: i16 = match reg_map.lookup_str("minecraft:shield") {
+        .Some(v) => v,
+        .None => 0i16,
+    }
+
+    let displays: Vec<DisplayRow> = Vec.with_capacity(
+        parsed.displays.len() + 512u64,
+    )
+    for i in 0..parsed.displays.len() {
+        displays.push(DisplayRow {
+            id: parsed.displays[i].id.clone(),
+            displays: parsed.displays[i].displays,
+        })
+    }
+    let cooking = load_display_rows("${base}/menu/cooking.json")
+    for i in 0..cooking.len() {
+        displays.push(DisplayRow {
+            id: cooking[i].id.clone(),
+            displays: cooking[i].displays,
+        })
+    }
+    let stonecutting = load_display_rows("${base}/menu/stonecutting.json")
+    for i in 0..stonecutting.len() {
+        displays.push(DisplayRow {
+            id: stonecutting[i].id.clone(),
+            displays: stonecutting[i].displays,
+        })
+    }
+    displays.sort_by { a, b => std.text.cmp(a.id, b.id) }
+
+    let display_map: Map<str, i32> = Map.new()
+    let running: u64 = 0u64
+    for i in 0..displays.len() {
+        let d = displays[i]
+        if !display_map.contains_str(d.id) {
+            display_map.insert(d.id.clone(), running.to_i32())
+        }
+        running += d.displays.to_u64()
+    }
+
+    let entries: Vec<RecipeEntry> = Vec.new()
+    let used_ids: Map<str, bool> = Map.new()
+    for i in 0..parsed.rows.len() {
+        if entries.len() >= RECIPE_MAX_ENTRIES {
+            break
+        }
+        let row = parsed.rows[i]
+        let java_id = match display_map.lookup_str(row.id) {
+            .Some(v) => v,
+            .None => 0i32,
+        }
+        if row.kind == RECIPE_KIND_SHAPED {
+            project_shaped(
+                m, row, java_id, items_map, reg_map, tags, shield_nid,
+                mut used_ids, mut entries,
+            )
+        } else if row.kind == RECIPE_KIND_SHAPELESS {
+            project_shapeless(
+                m, row, java_id, items_map, reg_map, tags, shield_nid,
+                mut used_ids, mut entries,
+            )
+        }
+    }
+    for i in 0..entries.len() {
+        entries[i].network_id = i.to_u32() + 1u32
+    }
+    entries
+}
+
+/// Resolve a Bedrock recipe network ID back to the Java `RecipeDisplayId.index`
+/// (the sorted backend recipe-book display order).
+pub fn recipe_java_id(m: Mapping, net_id: u32) -> Option<i32> {
+    if net_id == 0u32 {
+        return .None
+    }
+    for i in 0..m.recipes.len() {
+        if m.recipes[i].network_id == net_id {
+            return .Some(m.recipes[i].java_id)
+        }
+    }
+    .None
+}
+
+/// Whether the recipe identified by `net_id` fits a `grid`×`grid` crafting grid
+/// (2 for the inventory grid, 3 for a crafting table).
+pub fn recipe_grid_fits(m: Mapping, net_id: u32, grid: u8) -> bool {
+    if net_id == 0u32 || grid == 0u8 {
+        return false
+    }
+    for i in 0..m.recipes.len() {
+        if m.recipes[i].network_id == net_id {
+            if m.recipes[i].kind == RECIPE_KIND_SHAPED {
+                return m.recipes[i].width.to_u64() <= grid.to_u64()
+                    && m.recipes[i].height.to_u64() <= grid.to_u64()
+            }
+            return m.recipes[i].inputs.len() <= grid.to_u64() * grid.to_u64()
+        }
+    }
+    false
+}
